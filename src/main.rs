@@ -15,8 +15,8 @@ mod viewport;
 use app::LumeView;
 use config::AppConfig;
 use gpui::{
-    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, px, size,
+    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions, px, size,
 };
 use gpui_platform::application;
 use std::path::PathBuf;
@@ -37,6 +37,7 @@ fn main() {
                 traffic_light_position: None,
             }),
             window_decorations: Some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Opaque,
             window_min_size: Some(size(px(560.0), px(380.0))),
             focus: true,
             ..Default::default()

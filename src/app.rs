@@ -1,20 +1,31 @@
 use crate::cache::ImageCacheManager;
+use crate::compare::{
+    CompareLayout, CompareLayoutMode, CompareSelection, CompareSyncedTileRect, CompareViewMode,
+    CompareViewport, MAX_COMPARE_ZOOM, MIN_COMPARE_ZOOM, recommended_video_max_dim,
+};
 use crate::config::AppConfig;
 use crate::decoder::{
     DecodedImage, ViewTransform, apply_view_transform, encode_frame_to_png_bytes, rgb_to_hsl,
     sample_bgra_frame, save_frame_to_path,
 };
-use crate::folder::{ImageEntry, is_supported_image, scan_directory, sort_entries};
+use crate::folder::{
+    ImageEntry, is_supported_media, is_supported_video, scan_directory, sort_entries,
+};
 use crate::theme::Palette;
+use crate::video::{VideoMeta, VideoPlayer, VideoTools, missing_video_tools_message};
 use crate::viewport::{Viewport, ZoomMode};
 use gpui::{
     ClipboardItem, Context, ExternalPaths, FocusHandle, Image, ImageFormat, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Window,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Window,
 };
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const VIDEO_SPEED_STEPS: &[f64] = &[0.5, 1.0, 1.5, 2.0];
+const MAX_COMPARE_ITEMS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct SampledColor {
@@ -62,6 +73,7 @@ pub struct LumeView {
 
     pub show_help: bool,
     pub show_clean_mode: bool,
+    pub expected_fullscreen: bool,
     pub is_dragging_files: bool,
 
     pub gallery_scroll_offset: f32,
@@ -71,6 +83,43 @@ pub struct LumeView {
     pub cache: ImageCacheManager,
     pub poll_task_running: bool,
     pub last_rect: (f32, f32, f32, f32, f32),
+
+    // Single-viewport video playback state.
+    pub video_tools: Option<VideoTools>,
+    pub active_video: Option<VideoPlayer>,
+    pub video_frame: Option<(Arc<RenderImage>, u32, u32)>,
+    pub video_error: Option<String>,
+    pub video_speed: f64,
+    pub video_poll_running: bool,
+    video_awaiting_frame: bool,
+
+    // Batch multi-select & compare mode state.
+    pub compare_active: bool,
+    pub compare_selection: CompareSelection,
+    pub selection_anchor: Option<PathBuf>,
+    pub compare_layout_mode: CompareLayoutMode,
+    pub compare_view_mode: CompareViewMode,
+    pub compare_viewport: CompareViewport,
+    pub compare_synced_zoom: f32,
+    pub compare_synced_pan: (f32, f32),
+    pub compare_viewport_origin: Point<Pixels>,
+    pub compare_viewport_size: (f32, f32),
+    pub compare_dragging: bool,
+    pub compare_drag_start_pos: (f32, f32),
+    pub compare_drag_start_pan: (f32, f32),
+    pub compare_playing: bool,
+    pub compare_looping: bool,
+    pub compare_speed: f64,
+    pub compare_players: HashMap<PathBuf, VideoPlayer>,
+    pub compare_video_frames: HashMap<PathBuf, (Arc<RenderImage>, u32, u32)>,
+    pub compare_video_errors: HashMap<PathBuf, String>,
+    pub compare_anim_frames: HashMap<PathBuf, usize>,
+    pub compare_last_layout: CompareLayout,
+    pub compare_last_synced_tiles: Vec<CompareSyncedTileRect>,
+    pub compare_poll_running: bool,
+    pub compare_anim_running: bool,
+    compare_awaiting_videos: HashSet<PathBuf>,
+    compare_anim_deadlines: HashMap<PathBuf, Instant>,
 }
 
 impl LumeView {
@@ -79,7 +128,13 @@ impl LumeView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let cache = ImageCacheManager::new(config.max_cache_mb);
+        let cache = ImageCacheManager::new_with_video(
+            config.max_cache_mb,
+            config.ffmpeg_path.as_deref(),
+        );
+        let video_tools = cache.video_tools();
+        let compare_looping = config.video_loop;
+        let expected_fullscreen = window.is_fullscreen();
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
 
@@ -119,6 +174,7 @@ impl LumeView {
 
             show_help: false,
             show_clean_mode: false,
+            expected_fullscreen,
             is_dragging_files: false,
 
             gallery_scroll_offset: 0.0,
@@ -128,6 +184,47 @@ impl LumeView {
             cache,
             poll_task_running: false,
             last_rect: (0.0, 0.0, 0.0, 0.0, 1.0),
+
+            video_tools,
+            active_video: None,
+            video_frame: None,
+            video_error: None,
+            video_speed: 1.0,
+            video_poll_running: false,
+            video_awaiting_frame: false,
+
+            compare_active: false,
+            compare_selection: CompareSelection::new(),
+            selection_anchor: None,
+            compare_layout_mode: CompareLayoutMode::Auto,
+            compare_view_mode: CompareViewMode::Collage,
+            compare_viewport: CompareViewport::default(),
+            compare_synced_zoom: 1.0,
+            compare_synced_pan: (0.0, 0.0),
+            compare_viewport_origin: Point::default(),
+            compare_viewport_size: (1280.0, 720.0),
+            compare_dragging: false,
+            compare_drag_start_pos: (0.0, 0.0),
+            compare_drag_start_pan: (0.0, 0.0),
+            compare_playing: true,
+            compare_looping,
+            compare_speed: 1.0,
+            compare_players: HashMap::new(),
+            compare_video_frames: HashMap::new(),
+            compare_video_errors: HashMap::new(),
+            compare_anim_frames: HashMap::new(),
+            compare_last_layout: CompareLayout {
+                canvas_w: 0.0,
+                canvas_h: 0.0,
+                cells: Vec::new(),
+                rows: 0,
+                utilization: 0.0,
+            },
+            compare_last_synced_tiles: Vec::new(),
+            compare_poll_running: false,
+            compare_anim_running: false,
+            compare_awaiting_videos: HashSet::new(),
+            compare_anim_deadlines: HashMap::new(),
         };
 
         if let Some(path) = initial_path {
@@ -138,14 +235,43 @@ impl LumeView {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::for_theme(self.config.theme, self.config.checker)
+        Palette::for_theme_with_glass(
+            self.config.theme,
+            self.config.checker,
+            self.config.liquid_glass,
+        )
+    }
+
+    pub fn toggle_liquid_glass(&mut self, cx: &mut Context<Self>) {
+        self.config.liquid_glass = !self.config.liquid_glass;
+        self.config.save();
+        self.show_toast(
+            if self.config.liquid_glass {
+                "液态玻璃: 开"
+            } else {
+                "液态玻璃: 关"
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn current_entry(&self) -> Option<&ImageEntry> {
         self.current_index.and_then(|i| self.entries.get(i))
     }
 
+    pub fn is_active_video(&self) -> bool {
+        self.active_video.is_some() || self.current_entry().is_some_and(ImageEntry::is_video)
+    }
+
+    pub fn active_video_meta(&self) -> Option<&VideoMeta> {
+        self.active_video.as_ref().map(VideoPlayer::meta)
+    }
+
     pub fn displayed_image(&self) -> Option<(Arc<RenderImage>, u32, u32)> {
+        if self.active_video.is_some() {
+            return self.video_frame.clone();
+        }
         if let Some(ov) = &self.transformed_override {
             return Some(ov.clone());
         }
@@ -155,10 +281,26 @@ impl LumeView {
     }
 
     pub fn update_window_title(&self, window: &mut Window) {
+        if self.compare_active {
+            window.set_window_title(&format!(
+                "对比模式 ({} 项) — LumeView",
+                self.compare_selection.len()
+            ));
+            return;
+        }
         if let Some(entry) = self.current_entry() {
             let idx = self.current_index.unwrap_or(0) + 1;
             let total = self.entries.len();
-            let title = if let Some(img) = &self.active_image {
+            let title = if let Some(player) = &self.active_video {
+                let meta = player.meta();
+                format!(
+                    "{} ({idx}/{total}) · {}×{} · {} — LumeView",
+                    entry.name,
+                    meta.display_width,
+                    meta.display_height,
+                    format_duration_short(meta.duration)
+                )
+            } else if let Some(img) = &self.active_image {
                 format!(
                     "{} ({idx}/{total}) · {}×{} — LumeView",
                     entry.name, img.meta.orig_width, img.meta.orig_height
@@ -192,10 +334,41 @@ impl LumeView {
         .detach();
     }
 
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut media_paths = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &paths {
+            if p.is_file() && is_supported_media(p) && seen.insert(p.clone()) {
+                media_paths.push(p.clone());
+            }
+        }
+        if media_paths.len() > 1 {
+            if let Some(parent) = media_paths[0].parent().map(Path::to_path_buf) {
+                self.current_dir = Some(parent.clone());
+                self.entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
+                self.current_index = self.entries.iter().position(|e| e.path == media_paths[0]);
+                if let Some(idx) = self.current_index {
+                    self.request_visible_thumbs(idx);
+                    self.center_gallery_on(idx);
+                }
+            }
+            self.enter_compare_with_paths(media_paths, window, cx);
+            return;
+        }
+        if let Some(first) = paths.into_iter().next() {
+            self.open_path(first, window, cx);
+        }
+    }
+
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !path.exists() {
             self.show_toast("路径不存在", cx);
             return;
+        }
+        if self.compare_active {
+            self.compare_active = false;
+            self.compare_dragging = false;
+            self.release_all_compare_resources(window, cx);
         }
         if path.is_dir() {
             let entries = scan_directory(&path, self.config.sort_by, self.config.sort_desc);
@@ -204,7 +377,8 @@ impl LumeView {
             if self.entries.is_empty() {
                 self.current_index = None;
                 self.clear_active_image(window, cx);
-                self.load_error = Some("此文件夹中没有找到支持的图片文件".to_string());
+                self.clear_active_video(window, cx);
+                self.load_error = Some("此文件夹中没有找到支持的图片或视频文件".to_string());
                 self.update_window_title(window);
                 cx.notify();
                 return;
@@ -226,7 +400,7 @@ impl LumeView {
 
         if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
             self.select_index(idx, window, cx);
-        } else if is_supported_image(&path) {
+        } else if is_supported_media(&path) {
             // File might have been added since last scan; rescan once.
             self.entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
             if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
@@ -264,7 +438,7 @@ impl LumeView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开图片".into()),
+            prompt: Some("打开图片或视频".into()),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -273,6 +447,28 @@ impl LumeView {
                     let _ = weak_win.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |this, cx| {
                             this.open_path(path, window, cx);
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_multiple_files_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择多个图片或视频进行对比".into()),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if !paths.is_empty() {
+                    let _ = weak_win.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.open_paths(paths, window, cx);
                         });
                     });
                 }
@@ -363,6 +559,23 @@ impl LumeView {
         self.sampled_color = None;
     }
 
+    fn clear_active_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let frame = self.video_frame.take().map(|(img, _, _)| img);
+        if let Some(mut player) = self.active_video.take() {
+            if let Some(pimg) = player.take_current_image() {
+                if frame.as_ref().is_none_or(|f| !Arc::ptr_eq(f, &pimg)) {
+                    cx.drop_image(pimg, Some(window));
+                }
+            }
+            drop(player);
+        }
+        if let Some(img) = frame {
+            cx.drop_image(img, Some(window));
+        }
+        self.video_error = None;
+        self.video_awaiting_frame = false;
+    }
+
     pub fn select_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.entries.len() {
             return;
@@ -376,6 +589,7 @@ impl LumeView {
         }
         self.current_index = Some(index);
         self.load_error = None;
+        self.video_error = None;
         self.current_frame = 0;
         self.sampled_color = None;
 
@@ -389,15 +603,49 @@ impl LumeView {
         }
 
         let target_path = self.entries[index].path.clone();
+        let is_video = self.entries[index].is_video();
         let gen_id = self.cache.bump_generation();
 
-        if let Some(cached) = self.cache.get(&target_path) {
+        if is_video {
+            self.active_image = None;
             self.loading_active = false;
-            self.active_image = Some(cached);
-            self.ensure_animation_loop(window, cx);
+            self.clear_active_video(window, cx);
+            if let Some(tools) = self.video_tools.clone() {
+                match VideoPlayer::open(
+                    target_path,
+                    tools,
+                    recommended_video_max_dim(1),
+                    self.config.video_loop,
+                ) {
+                    Ok(mut player) => {
+                        player.set_speed(self.video_speed);
+                        if self.compare_active {
+                            player.pause();
+                        } else {
+                            self.video_awaiting_frame = true;
+                        }
+                        self.active_video = Some(player);
+                        if !self.compare_active {
+                            self.ensure_video_poll_loop(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.video_error = Some(format!("{err:#}"));
+                    }
+                }
+            } else {
+                self.video_error = Some(missing_video_tools_message().to_string());
+            }
         } else {
-            self.loading_active = true;
-            self.cache.request_full(&target_path, 0, gen_id);
+            self.clear_active_video(window, cx);
+            if let Some(cached) = self.cache.get(&target_path) {
+                self.loading_active = false;
+                self.active_image = Some(cached);
+                self.ensure_animation_loop(window, cx);
+            } else {
+                self.loading_active = true;
+                self.cache.request_full(&target_path, 0, gen_id);
+            }
         }
 
         self.schedule_prefetch(index, gen_id);
@@ -432,7 +680,7 @@ impl LumeView {
             } else {
                 break;
             };
-            if idx != index {
+            if idx != index && !self.entries[idx].is_video() {
                 let p = self.entries[idx].path.clone();
                 self.cache.request_full(&p, prio, gen_id);
                 prio = prio.saturating_add(1);
@@ -446,7 +694,7 @@ impl LumeView {
             } else {
                 break;
             };
-            if idx != index {
+            if idx != index && !self.entries[idx].is_video() {
                 let p = self.entries[idx].path.clone();
                 self.cache.request_full(&p, prio, gen_id);
                 prio = prio.saturating_add(1);
@@ -499,18 +747,39 @@ impl LumeView {
                 let res = weak_win.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
                         let active_path = this.current_entry().map(|e| e.path.clone());
+                        let mut pinned_owned: Vec<PathBuf> = Vec::new();
+                        if let Some(p) = &active_path {
+                            if !is_supported_video(p) {
+                                pinned_owned.push(p.clone());
+                            }
+                        }
+                        if this.compare_active {
+                            for p in this.compare_selection.paths() {
+                                if !is_supported_video(p) && !pinned_owned.contains(p) {
+                                    pinned_owned.push(p.clone());
+                                }
+                            }
+                        }
+                        let pinned_refs: Vec<&Path> =
+                            pinned_owned.iter().map(PathBuf::as_path).collect();
                         let (updated, evicted, active_err) =
-                            this.cache.drain_completed(active_path.as_deref());
+                            this.cache.drain_completed_pinned(&pinned_refs);
 
                         for img in evicted {
                             cx.drop_image(img, Some(window));
                         }
 
                         if let Some((err_path, msg)) = active_err {
-                            if active_path.as_ref() == Some(&err_path) {
+                            if !this.compare_active && active_path.as_ref() == Some(&err_path) {
                                 this.loading_active = false;
                                 this.active_image = None;
                                 this.load_error = Some(msg);
+                            } else if this.compare_active {
+                                let name = err_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                this.show_toast(format!("对比图片加载失败: {name}: {msg}"), cx);
                             }
                         }
 
@@ -524,6 +793,22 @@ impl LumeView {
                                     this.update_window_title(window);
                                     this.ensure_animation_loop(window, cx);
                                 }
+                            }
+                        }
+
+                        if this.compare_active && updated {
+                            let mut any_new_anim = false;
+                            for p in this.compare_selection.paths() {
+                                if !is_supported_video(p)
+                                    && this.cache.is_cached_animated(p)
+                                    && !this.compare_anim_frames.contains_key(p)
+                                {
+                                    this.compare_anim_frames.insert(p.clone(), 0);
+                                    any_new_anim = true;
+                                }
+                            }
+                            if any_new_anim {
+                                this.ensure_compare_anim_loop(window, cx);
                             }
                         }
 
@@ -546,6 +831,1158 @@ impl LumeView {
             }
         })
         .detach();
+    }
+
+    fn poll_active_video_once(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(player) = self.active_video.as_mut() else {
+            self.video_awaiting_frame = false;
+            return false;
+        };
+        let poll = player.poll_frame();
+        let mut changed = false;
+
+        if let Some(new_img) = poll.new_frame {
+            let (w, h) = poll.frame_size;
+            if let Some((old, _, _)) = self.video_frame.replace((Arc::clone(&new_img), w, h)) {
+                if !Arc::ptr_eq(&old, &new_img)
+                    && !poll.dropped_images.iter().any(|d| Arc::ptr_eq(d, &old))
+                {
+                    cx.drop_image(old, Some(window));
+                }
+            }
+            for dropped in poll.dropped_images {
+                if !Arc::ptr_eq(&dropped, &new_img) {
+                    cx.drop_image(dropped, Some(window));
+                }
+            }
+            self.video_awaiting_frame = false;
+            self.video_error = None;
+            changed = true;
+        } else {
+            let cur_img = self.video_frame.as_ref().map(|(img, _, _)| img);
+            for dropped in poll.dropped_images {
+                if cur_img.is_none_or(|c| !Arc::ptr_eq(c, &dropped)) {
+                    cx.drop_image(dropped, Some(window));
+                }
+            }
+        }
+
+        if poll.eof {
+            self.video_awaiting_frame = false;
+            changed = true;
+        }
+        if let Some(err) = poll.error {
+            self.video_awaiting_frame = false;
+            self.video_error = Some(err);
+            changed = true;
+        }
+        changed
+    }
+
+    fn ensure_video_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.video_poll_running || self.compare_active {
+            return;
+        }
+        let should_run = self
+            .active_video
+            .as_ref()
+            .is_some_and(|p| (p.is_playing() && !p.is_ended()) || self.video_awaiting_frame);
+        if !should_run {
+            return;
+        }
+        self.video_poll_running = true;
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+
+                let mut keep_going = false;
+                let res = weak_win.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.compare_active {
+                            this.video_poll_running = false;
+                            return;
+                        }
+                        if this.poll_active_video_once(window, cx) {
+                            cx.notify();
+                        }
+                        keep_going = this.active_video.as_ref().is_some_and(|p| {
+                            (p.is_playing() && !p.is_ended()) || this.video_awaiting_frame
+                        });
+                        if !keep_going {
+                            this.video_poll_running = false;
+                        }
+                    });
+                });
+                if res.is_err() || !keep_going {
+                    let _ = this.update(cx, |this, _| {
+                        this.video_poll_running = false;
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn video_toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(player) = self.active_video.as_mut() else {
+            return;
+        };
+        let was_ended = player.is_ended();
+        let playing = player.toggle_play();
+        if playing {
+            if was_ended {
+                self.video_awaiting_frame = true;
+            }
+            self.ensure_video_poll_loop(window, cx);
+            self.show_toast("播放视频", cx);
+        } else {
+            self.show_toast("已暂停视频", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn video_step_frame(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(player) = self.active_video.as_mut() else {
+            return;
+        };
+        player.step_frame(delta);
+        if !player.is_ended() {
+            self.video_awaiting_frame = true;
+        }
+        let _ = self.poll_active_video_once(window, cx);
+        if self.video_awaiting_frame {
+            self.ensure_video_poll_loop(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn video_seek(&mut self, pos: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(player) = self.active_video.as_mut() else {
+            return;
+        };
+        player.seek(pos);
+        self.video_awaiting_frame = true;
+        self.video_error = None;
+        self.ensure_video_poll_loop(window, cx);
+        cx.notify();
+    }
+
+    pub fn video_seek_ratio(&mut self, ratio: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if !ratio.is_finite() {
+            return;
+        }
+        let Some(dur) = self.active_video.as_ref().map(VideoPlayer::duration) else {
+            return;
+        };
+        if dur.is_zero() {
+            return;
+        }
+        let target = Duration::from_secs_f64(dur.as_secs_f64() * ratio.clamp(0.0, 1.0) as f64);
+        self.video_seek(target, window, cx);
+    }
+
+    pub fn video_seek_by(&mut self, delta_secs: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if !delta_secs.is_finite() {
+            return;
+        }
+        let Some((cur, dur)) = self
+            .active_video
+            .as_ref()
+            .map(|p| (p.position().as_secs_f64(), p.duration().as_secs_f64()))
+        else {
+            return;
+        };
+        let target = if dur > 0.0 {
+            (cur + delta_secs).clamp(0.0, dur)
+        } else {
+            (cur + delta_secs).max(0.0)
+        };
+        self.video_seek(Duration::from_secs_f64(target), window, cx);
+    }
+
+    pub fn video_cycle_speed(&mut self, cx: &mut Context<Self>) {
+        let next = next_speed_value(self.video_speed);
+        self.video_speed = next;
+        if let Some(player) = self.active_video.as_mut() {
+            player.set_speed(next);
+        }
+        self.show_toast(format!("倍速: {next:.1}x"), cx);
+        cx.notify();
+    }
+
+    pub fn video_step_speed(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = step_speed_value(self.video_speed, delta);
+        self.video_speed = next;
+        if let Some(player) = self.active_video.as_mut() {
+            player.set_speed(next);
+        }
+        self.show_toast(format!("倍速: {next:.1}x"), cx);
+        cx.notify();
+    }
+
+    pub fn video_toggle_loop(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.config.video_loop = !self.config.video_loop;
+        self.config.save();
+        if let Some(player) = self.active_video.as_mut() {
+            player.set_looping(self.config.video_loop);
+        }
+        self.show_toast(
+            if self.config.video_loop {
+                "循环播放: 开"
+            } else {
+                "循环播放: 关"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn video_toggle_muted_hint(&mut self, cx: &mut Context<Self>) {
+        self.config.video_muted = !self.config.video_muted;
+        self.config.save();
+        self.show_toast(
+            if self.config.video_muted {
+                "已静音（轻量视频后端默认无音轨输出）"
+            } else {
+                "提示：轻量视频后端为纯画面静音播放"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    // ---- Batch multi-select & compare mode ----
+
+    pub fn gallery_click_entry(
+        &mut self,
+        index: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.entries.len() {
+            return;
+        }
+        let target = self.entries[index].path.clone();
+        if modifiers.control {
+            if self.compare_selection.contains(&target) {
+                self.compare_selection.remove(&target);
+            } else if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
+                self.show_toast(format!("最多支持同时对比 {MAX_COMPARE_ITEMS} 项"), cx);
+                return;
+            } else {
+                self.compare_selection.add(target.clone());
+            }
+            self.selection_anchor = Some(target);
+            if self.compare_active {
+                self.compare_sync_resources(window, cx);
+            }
+            self.show_toast(format!("对比选区: {} 项", self.compare_selection.len()), cx);
+            cx.notify();
+        } else if modifiers.shift {
+            let anchor = self
+                .selection_anchor
+                .clone()
+                .or_else(|| self.current_entry().map(|e| e.path.clone()))
+                .unwrap_or_else(|| target.clone());
+            let a_idx = self.entries.iter().position(|e| e.path == anchor).unwrap_or(index);
+            let (start, end) = if a_idx <= index {
+                (a_idx, index)
+            } else {
+                (index, a_idx)
+            };
+            let mut capped = false;
+            for entry in &self.entries[start..=end] {
+                if !self.compare_selection.contains(&entry.path) {
+                    if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
+                        capped = true;
+                        break;
+                    }
+                    self.compare_selection.add(entry.path.clone());
+                }
+            }
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(target);
+            }
+            if self.compare_active {
+                self.compare_sync_resources(window, cx);
+            }
+            if capped {
+                self.show_toast(
+                    format!(
+                        "选区已达上限 {MAX_COMPARE_ITEMS} 项（当前 {} 项）",
+                        self.compare_selection.len()
+                    ),
+                    cx,
+                );
+            } else {
+                self.show_toast(format!("对比选区: {} 项", self.compare_selection.len()), cx);
+            }
+            cx.notify();
+        } else {
+            self.selection_anchor = Some(target);
+            if self.compare_active {
+                self.compare_active = false;
+                self.compare_dragging = false;
+                self.release_all_compare_resources(window, cx);
+            }
+            self.select_index(index, window, cx);
+        }
+    }
+
+    pub fn compare_toggle_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare_selection.contains(path) {
+            self.compare_selection.remove(path);
+        } else if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
+            self.show_toast(format!("最多支持同时对比 {MAX_COMPARE_ITEMS} 项"), cx);
+            return;
+        } else {
+            self.compare_selection.add(path.to_path_buf());
+            self.selection_anchor = Some(path.to_path_buf());
+        }
+        if self.compare_active {
+            self.compare_sync_resources(window, cx);
+        }
+        self.show_toast(format!("对比选区: {} 项", self.compare_selection.len()), cx);
+        cx.notify();
+    }
+
+    pub fn compare_toggle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        self.compare_toggle_path(&path, window, cx);
+    }
+
+    pub fn compare_add_all_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        for entry in &self.entries {
+            if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
+                break;
+            }
+            if self.compare_selection.add(entry.path.clone()) {
+                added += 1;
+            }
+        }
+        if self.compare_active {
+            self.compare_sync_resources(window, cx);
+        }
+        if self.entries.len() > MAX_COMPARE_ITEMS {
+            self.show_toast(
+                format!(
+                    "媒体较多，已保留上限 {MAX_COMPARE_ITEMS} 项（共 {} 项，新增 {added} 项）",
+                    self.entries.len()
+                ),
+                cx,
+            );
+        } else {
+            self.show_toast(format!("已加入对比选区（共 {} 项）", self.compare_selection.len()), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn compare_clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_selection.clear();
+        self.selection_anchor = None;
+        if self.compare_active {
+            self.compare_sync_resources(window, cx);
+        }
+        self.show_toast("已清空对比选区", cx);
+        cx.notify();
+    }
+
+    pub fn compare_remove_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.compare_selection.remove(path) {
+            return;
+        }
+        if self.selection_anchor.as_deref() == Some(path) {
+            self.selection_anchor = None;
+        }
+        if self.compare_active {
+            self.compare_sync_resources(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn compare_move_item(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if self.compare_selection.move_item(from, to) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_compare_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare_active {
+            self.exit_compare_mode(window, cx);
+            return;
+        }
+        if self.compare_selection.is_empty() && !self.entries.is_empty() {
+            let idx = self.current_index.unwrap_or(0).min(self.entries.len() - 1);
+            self.compare_selection.add(self.entries[idx].path.clone());
+            if self.entries.len() > 1 {
+                let next_idx = (idx + 1) % self.entries.len();
+                self.compare_selection.add(self.entries[next_idx].path.clone());
+            }
+        }
+        if self.compare_selection.is_empty() {
+            self.show_toast("请先打开至少 1 个图片或视频", cx);
+            return;
+        }
+        self.compare_active = true;
+        self.compare_looping = self.config.video_loop;
+        self.compare_reset_view_internal();
+        if let Some(player) = self.active_video.as_mut() {
+            player.pause();
+        }
+        self.compare_sync_resources(window, cx);
+        self.show_toast(format!("已进入对比模式 ({} 项)", self.compare_selection.len()), cx);
+        cx.notify();
+    }
+
+    pub fn enter_compare_with_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compare_selection.clear();
+        let mut total_valid = 0usize;
+        for p in paths {
+            if is_supported_media(&p) {
+                total_valid += 1;
+                if self.compare_selection.len() < MAX_COMPARE_ITEMS {
+                    self.compare_selection.add(p);
+                }
+            }
+        }
+        if self.compare_selection.is_empty() {
+            self.show_toast("没有可用于对比的图片或视频", cx);
+            return;
+        }
+        self.selection_anchor = self.compare_selection.paths().first().cloned();
+        self.compare_active = true;
+        self.compare_looping = self.config.video_loop;
+        self.compare_reset_view_internal();
+        if let Some(player) = self.active_video.as_mut() {
+            player.pause();
+        }
+        self.compare_sync_resources(window, cx);
+        if total_valid > MAX_COMPARE_ITEMS {
+            self.show_toast(
+                format!(
+                    "已进入对比模式：已载入前 {MAX_COMPARE_ITEMS} 项（共 {total_valid} 项）"
+                ),
+                cx,
+            );
+        } else {
+            self.show_toast(format!("已进入对比模式 ({} 项)", self.compare_selection.len()), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn exit_compare_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.compare_active {
+            return;
+        }
+        self.compare_active = false;
+        self.compare_dragging = false;
+        self.release_all_compare_resources(window, cx);
+
+        if let Some(idx) = self.current_index {
+            let is_vid = self.entries.get(idx).is_some_and(ImageEntry::is_video);
+            if is_vid {
+                if let Some(player) = self.active_video.as_mut() {
+                    player.play();
+                    self.video_awaiting_frame = true;
+                    self.ensure_video_poll_loop(window, cx);
+                } else if self.video_error.is_none() {
+                    self.select_index(idx, window, cx);
+                }
+            } else if self.active_image.is_none() && self.load_error.is_none() {
+                self.select_index(idx, window, cx);
+            }
+        }
+        self.update_window_title(window);
+        self.show_toast("已退出对比模式", cx);
+        cx.notify();
+    }
+
+    fn release_compare_video_entry(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let frame = self.compare_video_frames.remove(path).map(|(img, _, _)| img);
+        if let Some(mut player) = self.compare_players.remove(path) {
+            if let Some(pimg) = player.take_current_image() {
+                if frame.as_ref().is_none_or(|f| !Arc::ptr_eq(f, &pimg)) {
+                    cx.drop_image(pimg, Some(window));
+                }
+            }
+            drop(player);
+        }
+        if let Some(img) = frame {
+            cx.drop_image(img, Some(window));
+        }
+        self.compare_video_errors.remove(path);
+        self.compare_awaiting_videos.remove(path);
+    }
+
+    fn release_all_compare_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let player_paths: Vec<PathBuf> = self.compare_players.keys().cloned().collect();
+        for path in player_paths {
+            self.release_compare_video_entry(&path, window, cx);
+        }
+        for (_, (img, _, _)) in self.compare_video_frames.drain() {
+            cx.drop_image(img, Some(window));
+        }
+        self.compare_video_errors.clear();
+        self.compare_anim_frames.clear();
+        self.compare_anim_deadlines.clear();
+        self.compare_awaiting_videos.clear();
+        self.compare_last_layout.cells.clear();
+        self.compare_last_synced_tiles.clear();
+    }
+
+    pub fn compare_sync_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected: Vec<PathBuf> = self.compare_selection.paths().to_vec();
+        let selected_set: HashSet<PathBuf> = selected.iter().cloned().collect();
+
+        let stale_videos: Vec<PathBuf> = self
+            .compare_players
+            .keys()
+            .filter(|p| !selected_set.contains(*p))
+            .cloned()
+            .collect();
+        for path in stale_videos {
+            self.release_compare_video_entry(&path, window, cx);
+        }
+        self.compare_video_frames.retain(|p, (img, _, _)| {
+            if selected_set.contains(p) {
+                true
+            } else {
+                cx.drop_image(Arc::clone(img), Some(window));
+                false
+            }
+        });
+        self.compare_video_errors.retain(|p, _| selected_set.contains(p));
+        self.compare_awaiting_videos.retain(|p| selected_set.contains(p));
+        self.compare_anim_frames.retain(|p, _| selected_set.contains(p));
+        self.compare_anim_deadlines.retain(|p, _| selected_set.contains(p));
+
+        let video_count = selected.iter().filter(|p| is_supported_video(p)).count();
+        let max_dim = recommended_video_max_dim(video_count);
+        let gen_id = self.cache.bump_generation();
+        let mut need_img_poll = false;
+
+        for path in &selected {
+            if is_supported_video(path) {
+                if let Some(player) = self.compare_players.get_mut(path) {
+                    player.set_max_dim(max_dim);
+                    player.set_looping(self.compare_looping);
+                    player.set_speed(self.compare_speed);
+                } else if !self.compare_video_errors.contains_key(path) {
+                    if let Some(tools) = self.video_tools.clone() {
+                        match VideoPlayer::open(
+                            path.clone(),
+                            tools,
+                            max_dim,
+                            self.compare_looping,
+                        ) {
+                            Ok(mut player) => {
+                                player.set_speed(self.compare_speed);
+                                if !self.compare_playing {
+                                    player.pause();
+                                }
+                                self.compare_awaiting_videos.insert(path.clone());
+                                self.compare_players.insert(path.clone(), player);
+                            }
+                            Err(err) => {
+                                self.compare_video_errors
+                                    .insert(path.clone(), format!("{err:#}"));
+                            }
+                        }
+                    } else {
+                        self.compare_video_errors
+                            .insert(path.clone(), missing_video_tools_message().to_string());
+                    }
+                }
+            } else if self.cache.get(path).is_some() {
+                if self.cache.is_cached_animated(path) {
+                    self.compare_anim_frames.entry(path.clone()).or_insert(0);
+                }
+            } else {
+                self.cache.request_full(path, 0, gen_id);
+                need_img_poll = true;
+            }
+        }
+
+        if need_img_poll || self.cache.has_in_flight() || self.cache.has_pending_done() {
+            self.ensure_poll_loop(window, cx);
+        }
+        self.ensure_compare_poll_loop(window, cx);
+        self.ensure_compare_anim_loop(window, cx);
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    fn poll_compare_videos_once(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let paths: Vec<PathBuf> = self.compare_players.keys().cloned().collect();
+        let mut changed = false;
+
+        for path in paths {
+            let Some(player) = self.compare_players.get_mut(&path) else {
+                continue;
+            };
+            let poll = player.poll_frame();
+            if let Some(new_img) = poll.new_frame {
+                let (w, h) = poll.frame_size;
+                if let Some((old, _, _)) = self
+                    .compare_video_frames
+                    .insert(path.clone(), (Arc::clone(&new_img), w, h))
+                {
+                    if !Arc::ptr_eq(&old, &new_img)
+                        && !poll.dropped_images.iter().any(|d| Arc::ptr_eq(d, &old))
+                    {
+                        cx.drop_image(old, Some(window));
+                    }
+                }
+                for dropped in poll.dropped_images {
+                    if !Arc::ptr_eq(&dropped, &new_img) {
+                        cx.drop_image(dropped, Some(window));
+                    }
+                }
+                self.compare_awaiting_videos.remove(&path);
+                self.compare_video_errors.remove(&path);
+                changed = true;
+            } else {
+                let cur_img = self
+                    .compare_video_frames
+                    .get(&path)
+                    .map(|(img, _, _)| img);
+                for dropped in poll.dropped_images {
+                    if cur_img.is_none_or(|c| !Arc::ptr_eq(c, &dropped)) {
+                        cx.drop_image(dropped, Some(window));
+                    }
+                }
+            }
+
+            if poll.eof {
+                self.compare_awaiting_videos.remove(&path);
+                changed = true;
+            }
+            if let Some(err) = poll.error {
+                self.compare_awaiting_videos.remove(&path);
+                self.compare_video_errors.insert(path, err);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn compare_videos_need_polling(&self) -> bool {
+        self.compare_active
+            && self.compare_players.iter().any(|(path, p)| {
+                (self.compare_playing && p.is_playing() && !p.is_ended())
+                    || self.compare_awaiting_videos.contains(path)
+            })
+    }
+
+    fn ensure_compare_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare_poll_running || !self.compare_videos_need_polling() {
+            return;
+        }
+        self.compare_poll_running = true;
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+
+                let mut keep_going = false;
+                let res = weak_win.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.compare_active {
+                            this.compare_poll_running = false;
+                            return;
+                        }
+                        if this.poll_compare_videos_once(window, cx) {
+                            cx.notify();
+                        }
+                        keep_going = this.compare_videos_need_polling();
+                        if !keep_going {
+                            this.compare_poll_running = false;
+                        }
+                    });
+                });
+                if res.is_err() || !keep_going {
+                    let _ = this.update(cx, |this, _| {
+                        this.compare_poll_running = false;
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn ensure_compare_anim_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare_anim_running || !self.compare_active || !self.compare_playing {
+            return;
+        }
+        let has_anim = self
+            .compare_selection
+            .paths()
+            .iter()
+            .any(|p| !is_supported_video(p) && self.cache.is_cached_animated(p));
+        if !has_anim {
+            return;
+        }
+        self.compare_anim_running = true;
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next_wait_ms = this
+                    .read_with(cx, |this, _| {
+                        if !this.compare_active || !this.compare_playing {
+                            return None;
+                        }
+                        let now = Instant::now();
+                        let mut min_ms: Option<u64> = None;
+                        for p in this.compare_selection.paths() {
+                            if is_supported_video(p) || !this.cache.is_cached_animated(p) {
+                                continue;
+                            }
+                            let wait = match this.compare_anim_deadlines.get(p) {
+                                Some(&deadline) if deadline > now => {
+                                    deadline.duration_since(now).as_millis() as u64
+                                }
+                                _ => 20,
+                            };
+                            min_ms = Some(min_ms.map_or(wait, |m| m.min(wait)));
+                        }
+                        min_ms.map(|m| m.max(16))
+                    })
+                    .unwrap_or(None);
+
+                let Some(wait_ms) = next_wait_ms else {
+                    let _ = this.update(cx, |this, _| this.compare_anim_running = false);
+                    break;
+                };
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+
+                let res = weak_win.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.compare_active || !this.compare_playing {
+                            this.compare_anim_running = false;
+                            return;
+                        }
+                        let now = Instant::now();
+                        let mut changed = false;
+                        let paths: Vec<PathBuf> = this.compare_selection.paths().to_vec();
+                        for p in paths {
+                            if is_supported_video(&p) {
+                                continue;
+                            }
+                            let Some(img) = this.cache.get(&p) else {
+                                continue;
+                            };
+                            if !img.meta.is_animated {
+                                continue;
+                            }
+                            let due = this.compare_anim_deadlines.get(&p).copied();
+                            if due.is_none() {
+                                let cur = *this.compare_anim_frames.get(&p).unwrap_or(&0);
+                                let d = img.frame_delays_ms.get(cur).copied().unwrap_or(100).max(20);
+                                this.compare_anim_deadlines
+                                    .insert(p, now + Duration::from_millis(d as u64));
+                                continue;
+                            }
+                            if let Some(deadline) = due {
+                                if now >= deadline {
+                                    let count = img.meta.frame_count.max(1);
+                                    let next_frame =
+                                        (this.compare_anim_frames.get(&p).copied().unwrap_or(0) + 1)
+                                            % count;
+                                    this.compare_anim_frames.insert(p.clone(), next_frame);
+                                    let d = img
+                                        .frame_delays_ms
+                                        .get(next_frame)
+                                        .copied()
+                                        .unwrap_or(100)
+                                        .max(20);
+                                    this.compare_anim_deadlines
+                                        .insert(p, now + Duration::from_millis(d as u64));
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                });
+                if res.is_err() {
+                    let _ = this.update(cx, |this, _| this.compare_anim_running = false);
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn compare_reset_view_internal(&mut self) {
+        self.compare_viewport.reset();
+        self.compare_synced_zoom = 1.0;
+        self.compare_synced_pan = (0.0, 0.0);
+    }
+
+    pub fn compare_cycle_layout(&mut self, cx: &mut Context<Self>) {
+        self.compare_layout_mode = self.compare_layout_mode.next();
+        self.compare_reset_view_internal();
+        self.show_toast(format!("对比布局: {}", self.compare_layout_mode.label()), cx);
+        cx.notify();
+    }
+
+    pub fn compare_set_layout(&mut self, mode: CompareLayoutMode, cx: &mut Context<Self>) {
+        self.compare_layout_mode = mode;
+        self.compare_reset_view_internal();
+        self.show_toast(format!("对比布局: {}", mode.label()), cx);
+        cx.notify();
+    }
+
+    pub fn compare_toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+        self.compare_view_mode = self.compare_view_mode.toggle();
+        self.compare_reset_view_internal();
+        self.show_toast(format!("对比视图: {}", self.compare_view_mode.label()), cx);
+        cx.notify();
+    }
+
+    pub fn compare_reset_view(&mut self, cx: &mut Context<Self>) {
+        self.compare_reset_view_internal();
+        cx.notify();
+    }
+
+    pub fn compare_zoom_by(
+        &mut self,
+        factor: f32,
+        anchor: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        match self.compare_view_mode {
+            CompareViewMode::Collage => {
+                let (vw, vh) = self.compare_viewport_size;
+                let (ax, ay) = anchor.unwrap_or((vw * 0.5, vh * 0.5));
+                let lw = self.compare_last_layout.canvas_w;
+                let lh = self.compare_last_layout.canvas_h;
+                if lw > 0.0 && lh > 0.0 {
+                    self.compare_viewport
+                        .zoom_at(factor, ax, ay, vw, vh, lw, lh);
+                } else {
+                    self.compare_viewport.zoom =
+                        (self.compare_viewport.zoom * factor).clamp(MIN_COMPARE_ZOOM, MAX_COMPARE_ZOOM);
+                }
+            }
+            CompareViewMode::SyncedTile => {
+                let old_z = self
+                    .compare_synced_zoom
+                    .clamp(MIN_COMPARE_ZOOM, MAX_COMPARE_ZOOM);
+                let new_z = (old_z * factor).clamp(MIN_COMPARE_ZOOM, MAX_COMPARE_ZOOM);
+                if let Some((ax, ay)) = anchor {
+                    if let Some(tile) = self.compare_last_synced_tiles.iter().find(|t| {
+                        let (sx, sy, sw, sh) = t.slot_rect;
+                        ax >= sx && ax <= sx + sw && ay >= sy && ay <= sy + sh
+                    }) {
+                        let (sx, sy, sw, sh) = tile.slot_rect;
+                        let (_, _, bw, bh) = tile.media_rect;
+                        if bw > 0.0 && bh > 0.0 {
+                            let cx_slot = sx + sw * 0.5;
+                            let cy_slot = sy + sh * 0.5;
+                            let inv_diff = 1.0 / new_z - 1.0 / old_z;
+                            self.compare_synced_pan.0 = (self.compare_synced_pan.0
+                                + ((ax - cx_slot) / bw) * inv_diff)
+                                .clamp(-0.5, 0.5);
+                            self.compare_synced_pan.1 = (self.compare_synced_pan.1
+                                + ((ay - cy_slot) / bh) * inv_diff)
+                                .clamp(-0.5, 0.5);
+                        }
+                    }
+                }
+                self.compare_synced_zoom = new_z;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn compare_pan_step(&mut self, dx_sign: f32, dy_sign: f32, cx: &mut Context<Self>) {
+        match self.compare_view_mode {
+            CompareViewMode::Collage => {
+                let (vw, vh) = self.compare_viewport_size;
+                let lw = self.compare_last_layout.canvas_w;
+                let lh = self.compare_last_layout.canvas_h;
+                self.compare_viewport
+                    .pan_step_dir(dx_sign, dy_sign, 64.0, vw, vh, lw, lh);
+            }
+            CompareViewMode::SyncedTile => {
+                let step = 0.08 / self.compare_synced_zoom.max(0.5);
+                self.compare_synced_pan.0 =
+                    (self.compare_synced_pan.0 + dx_sign * step).clamp(-0.5, 0.5);
+                self.compare_synced_pan.1 =
+                    (self.compare_synced_pan.1 + dy_sign * step).clamp(-0.5, 0.5);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn compare_toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_playing = !self.compare_playing;
+        for (path, player) in &mut self.compare_players {
+            if self.compare_playing {
+                let was_ended = player.is_ended();
+                player.play();
+                if was_ended {
+                    self.compare_awaiting_videos.insert(path.clone());
+                }
+            } else {
+                player.pause();
+            }
+        }
+        if self.compare_playing {
+            self.compare_anim_deadlines.clear();
+            self.ensure_compare_poll_loop(window, cx);
+            self.ensure_compare_anim_loop(window, cx);
+            self.show_toast("对比播放中", cx);
+        } else {
+            self.show_toast("对比已暂停", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn compare_step_frame(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_playing = false;
+        for (path, player) in &mut self.compare_players {
+            player.step_frame(delta);
+            if !player.is_ended() {
+                self.compare_awaiting_videos.insert(path.clone());
+            }
+        }
+        let _ = self.poll_compare_videos_once(window, cx);
+        let paths: Vec<PathBuf> = self.compare_selection.paths().to_vec();
+        for p in paths {
+            if is_supported_video(&p) {
+                continue;
+            }
+            if let Some(img) = self.cache.get(&p) {
+                if img.meta.is_animated {
+                    let count = img.meta.frame_count.max(1) as isize;
+                    let cur = self.compare_anim_frames.get(&p).copied().unwrap_or(0) as isize;
+                    let next = (cur + delta as isize).rem_euclid(count) as usize;
+                    self.compare_anim_frames.insert(p, next);
+                }
+            }
+        }
+        if !self.compare_awaiting_videos.is_empty() {
+            self.ensure_compare_poll_loop(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn compare_seek_ratio(&mut self, ratio: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if !ratio.is_finite() {
+            return;
+        }
+        let r = ratio.clamp(0.0, 1.0) as f64;
+        for (path, player) in &mut self.compare_players {
+            let dur = player.duration().as_secs_f64();
+            if dur > 0.0 {
+                player.seek(Duration::from_secs_f64(dur * r));
+                self.compare_awaiting_videos.insert(path.clone());
+            }
+        }
+        self.ensure_compare_poll_loop(window, cx);
+        cx.notify();
+    }
+
+    pub fn compare_seek_by(&mut self, delta_secs: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if !delta_secs.is_finite() {
+            return;
+        }
+        for (path, player) in &mut self.compare_players {
+            let cur = player.position().as_secs_f64();
+            let dur = player.duration().as_secs_f64();
+            let target = if dur > 0.0 {
+                (cur + delta_secs).clamp(0.0, dur)
+            } else {
+                (cur + delta_secs).max(0.0)
+            };
+            player.seek(Duration::from_secs_f64(target));
+            self.compare_awaiting_videos.insert(path.clone());
+        }
+        self.ensure_compare_poll_loop(window, cx);
+        cx.notify();
+    }
+
+    pub fn compare_toggle_loop(&mut self, cx: &mut Context<Self>) {
+        self.compare_looping = !self.compare_looping;
+        self.config.video_loop = self.compare_looping;
+        self.config.save();
+        for player in self.compare_players.values_mut() {
+            player.set_looping(self.compare_looping);
+        }
+        self.show_toast(
+            if self.compare_looping {
+                "对比循环: 开"
+            } else {
+                "对比循环: 关"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn compare_cycle_speed(&mut self, cx: &mut Context<Self>) {
+        let next = next_speed_value(self.compare_speed);
+        self.compare_speed = next;
+        for player in self.compare_players.values_mut() {
+            player.set_speed(next);
+        }
+        self.show_toast(format!("对比倍速: {next:.1}x"), cx);
+        cx.notify();
+    }
+
+    pub fn compare_timeline_info(&self) -> (f64, f64, bool) {
+        let mut best: Option<(f64, f64)> = None;
+        for p in self.compare_selection.paths() {
+            if let Some(player) = self.compare_players.get(p) {
+                let dur = player.duration().as_secs_f64();
+                let pos = player.position().as_secs_f64();
+                if best.is_none_or(|(_, bd)| dur > bd) {
+                    best = Some((pos, dur));
+                }
+            }
+        }
+        let (pos, dur) = best.unwrap_or((0.0, 0.0));
+        (pos, dur, self.compare_playing)
+    }
+
+    pub fn compare_has_media(&self) -> (bool, bool) {
+        let mut has_video = false;
+        let mut has_anim = false;
+        for p in self.compare_selection.paths() {
+            if is_supported_video(p) {
+                has_video = true;
+            } else if self.cache.is_cached_animated(p) {
+                has_anim = true;
+            }
+        }
+        (has_video, has_anim)
+    }
+
+    pub fn handle_compare_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        if event.click_count >= 2 {
+            self.compare_reset_view(cx);
+            return;
+        }
+        self.compare_dragging = true;
+        self.compare_drag_start_pos = (f32::from(event.position.x), f32::from(event.position.y));
+        self.compare_drag_start_pan = match self.compare_view_mode {
+            CompareViewMode::Collage => (self.compare_viewport.pan_x, self.compare_viewport.pan_y),
+            CompareViewMode::SyncedTile => self.compare_synced_pan,
+        };
+    }
+
+    pub fn handle_compare_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.compare_dragging {
+            return;
+        }
+        let dx = f32::from(event.position.x) - self.compare_drag_start_pos.0;
+        let dy = f32::from(event.position.y) - self.compare_drag_start_pos.1;
+        match self.compare_view_mode {
+            CompareViewMode::Collage => {
+                let (vw, vh) = self.compare_viewport_size;
+                let lw = self.compare_last_layout.canvas_w;
+                let lh = self.compare_last_layout.canvas_h;
+                self.compare_viewport.pan_x = self.compare_drag_start_pan.0 + dx;
+                self.compare_viewport.pan_y = self.compare_drag_start_pan.1 + dy;
+                self.compare_viewport.clamp_pan(vw, vh, lw, lh);
+            }
+            CompareViewMode::SyncedTile => {
+                let (bw, bh) = self
+                    .compare_last_synced_tiles
+                    .first()
+                    .map(|t| (t.media_rect.2, t.media_rect.3))
+                    .unwrap_or((
+                        self.compare_viewport_size.0 * 0.5,
+                        self.compare_viewport_size.1 * 0.5,
+                    ));
+                let ref_w = (bw * self.compare_synced_zoom).max(64.0);
+                let ref_h = (bh * self.compare_synced_zoom).max(64.0);
+                self.compare_synced_pan = (
+                    (self.compare_drag_start_pan.0 + dx / ref_w).clamp(-0.5, 0.5),
+                    (self.compare_drag_start_pan.1 + dy / ref_h).clamp(-0.5, 0.5),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn handle_compare_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.compare_dragging = false;
+    }
+
+    pub fn handle_compare_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dy = match event.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+        };
+        if dy.abs() < 1e-4 {
+            return;
+        }
+        let factor = if dy > 0.0 {
+            1.15_f32.powf(dy.min(3.0))
+        } else {
+            (1.0 / 1.15_f32).powf((-dy).min(3.0))
+        };
+        let ax = f32::from(event.position.x - self.compare_viewport_origin.x);
+        let ay = f32::from(event.position.y - self.compare_viewport_origin.y);
+        self.compare_zoom_by(factor, Some((ax, ay)), cx);
     }
 
     fn ensure_animation_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -931,16 +2368,42 @@ impl LumeView {
         };
         let path = self.entries[idx].path.clone();
         let name = self.entries[idx].name.clone();
+
+        // Release any active ffmpeg handles before trashing so Windows does not fail with sharing violation.
+        if self.active_video.as_ref().is_some_and(|p| p.path() == path.as_path()) {
+            self.clear_active_video(window, cx);
+        }
+        if self.compare_players.contains_key(&path)
+            || self.compare_video_frames.contains_key(&path)
+        {
+            self.release_compare_video_entry(&path, window, cx);
+        }
+
         match trash::delete(&path) {
             Ok(()) => {
                 let dropped = self.cache.remove_path(&path);
                 for img in dropped {
                     cx.drop_image(img, Some(window));
                 }
+                self.compare_selection.remove(&path);
+                if self.selection_anchor.as_ref() == Some(&path) {
+                    self.selection_anchor = None;
+                }
+                self.compare_anim_frames.remove(&path);
+                self.compare_anim_deadlines.remove(&path);
                 self.entries.remove(idx);
-                if self.entries.is_empty() {
+                if self.compare_active {
+                    self.current_index = if self.entries.is_empty() {
+                        None
+                    } else {
+                        Some(idx.min(self.entries.len() - 1))
+                    };
+                    self.compare_sync_resources(window, cx);
+                    self.show_toast(format!("已移至回收站: {name}"), cx);
+                } else if self.entries.is_empty() {
                     self.current_index = None;
                     self.clear_active_image(window, cx);
+                    self.clear_active_video(window, cx);
                     self.update_window_title(window);
                     self.show_toast(format!("已移至回收站: {name}"), cx);
                     cx.notify();
@@ -996,95 +2459,241 @@ impl LumeView {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+        let plain = !ctrl && !shift && !alt;
 
+        // Global shortcuts shared across normal and compare modes.
         match key {
-            "escape" => {
+            "escape" if plain => {
                 if self.show_help {
                     self.show_help = false;
                     cx.notify();
                 } else if self.color_picker_active {
                     self.toggle_color_picker(cx);
-                } else if window.is_fullscreen() {
-                    window.toggle_fullscreen();
+                } else if self.compare_active {
+                    self.exit_compare_mode(window, cx);
+                } else if self.expected_fullscreen || window.is_fullscreen() {
+                    self.expected_fullscreen = false;
                     self.show_clean_mode = false;
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
                     cx.notify();
                 } else if self.show_clean_mode {
                     self.show_clean_mode = false;
                     cx.notify();
                 }
+                return;
             }
-            "f11" => {
+            "f11" if plain => {
+                let next = !self.expected_fullscreen;
+                self.expected_fullscreen = next;
+                self.show_clean_mode = next;
                 window.toggle_fullscreen();
-                self.show_clean_mode = !window.is_fullscreen();
                 cx.notify();
+                return;
             }
-            "f1" => {
+            "f1" if plain => {
                 self.show_help = !self.show_help;
                 cx.notify();
+                return;
             }
-            "?" => {
+            "?" if !ctrl && !alt => {
                 self.show_help = !self.show_help;
                 cx.notify();
+                return;
             }
-            "left" if ctrl => self.rotate_ccw(window, cx),
-            "right" if ctrl => self.rotate_cw(window, cx),
-            "left" | "pageup" | "a" if !ctrl => self.navigate(-1, window, cx),
-            "right" | "pagedown" | "d" if !ctrl => self.navigate(1, window, cx),
-            "home" => self.select_index(0, window, cx),
-            "end" => {
-                if !self.entries.is_empty() {
-                    self.select_index(self.entries.len() - 1, window, cx);
-                }
+            "o" if ctrl && shift && !alt => {
+                self.open_folder_dialog(window, cx);
+                return;
             }
-            "o" if ctrl && shift => self.open_folder_dialog(window, cx),
-            "o" if ctrl => self.open_file_dialog(window, cx),
-            "s" if ctrl => self.save_as_dialog(window, cx),
-            "s" if !ctrl => self.toggle_slideshow(window, cx),
-            "c" if ctrl && shift => self.copy_path_to_clipboard(cx),
-            "c" if ctrl => self.copy_image_to_clipboard(cx),
-            "e" if ctrl => self.reveal_current(cx),
-            "delete" => self.delete_current_to_trash(window, cx),
-            "=" | "+" | "add" => self.zoom_by(1.25, None, cx),
-            "-" | "_" | "subtract" => self.zoom_by(1.0 / 1.25, None, cx),
-            "0" => self.set_zoom_mode(ZoomMode::AutoFit, cx),
-            "1" => self.set_zoom_mode(ZoomMode::ActualSize, cx),
-            "9" => self.set_zoom_mode(ZoomMode::FitWindow, cx),
-            "w" if !ctrl => self.set_zoom_mode(ZoomMode::FitWidth, cx),
-            "r" if !ctrl => self.rotate_cw(window, cx),
-            "l" if !ctrl => self.rotate_ccw(window, cx),
-            "h" if shift => self.flip_h(window, cx),
-            "v" if shift => self.flip_v(window, cx),
-            "h" if !ctrl => {
+            "o" if ctrl && !shift && !alt => {
+                self.open_file_dialog(window, cx);
+                return;
+            }
+            "s" if ctrl && !shift && !alt => {
+                self.save_as_dialog(window, cx);
+                return;
+            }
+            "c" if ctrl && shift && !alt => {
+                self.copy_path_to_clipboard(cx);
+                return;
+            }
+            "c" if ctrl && !shift && !alt => {
+                self.copy_image_to_clipboard(cx);
+                return;
+            }
+            "e" if ctrl && !shift && !alt => {
+                self.reveal_current(cx);
+                return;
+            }
+            "u" if plain => {
+                self.toggle_liquid_glass(cx);
+                return;
+            }
+            "h" if plain => {
                 self.show_clean_mode = !self.show_clean_mode;
                 cx.notify();
+                return;
             }
-            "b" if !ctrl => self.cycle_checker(cx),
-            "g" if !ctrl => self.toggle_grayscale(cx),
-            "i" if !ctrl => self.toggle_inspector(cx),
-            "t" if !ctrl => self.toggle_gallery(cx),
-            "k" if !ctrl => self.toggle_color_picker(cx),
-            "z" if !ctrl => self.toggle_lock_zoom(cx),
-            "space" => self.toggle_animation(window, cx),
-            "[" => self.step_frame(-1, cx),
-            "]" => self.step_frame(1, cx),
-            "f5" => {
+            "b" if plain => {
+                self.cycle_checker(cx);
+                return;
+            }
+            "g" if plain => {
+                self.toggle_grayscale(cx);
+                return;
+            }
+            "i" if plain => {
+                self.toggle_inspector(cx);
+                return;
+            }
+            "t" if plain => {
+                self.toggle_gallery(cx);
+                return;
+            }
+            "f5" if plain => {
                 if let Some(dir) = self.current_dir.clone() {
                     let cur_path = self.current_entry().map(|e| e.path.clone());
                     if let Some(p) = cur_path.clone() {
+                        if self.active_video.as_ref().is_some_and(|v| v.path() == p.as_path()) {
+                            self.clear_active_video(window, cx);
+                        }
                         let dropped = self.cache.remove_path(&p);
                         for img in dropped {
                             cx.drop_image(img, Some(window));
                         }
                     }
                     self.entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
-                    if let Some(p) = cur_path {
+                    if self.entries.is_empty() {
+                        self.current_index = None;
+                        self.clear_active_image(window, cx);
+                        self.clear_active_video(window, cx);
+                        self.update_window_title(window);
+                    } else if self.compare_active {
+                        self.compare_sync_resources(window, cx);
+                    } else if let Some(p) = cur_path {
                         if let Some(idx) = self.entries.iter().position(|e| e.path == p) {
                             self.select_index(idx, window, cx);
-                        } else if !self.entries.is_empty() {
+                        } else {
                             self.select_index(0, window, cx);
                         }
                     }
                     self.show_toast("已刷新", cx);
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // Compare-mode scoped shortcuts.
+        if self.compare_active {
+            match key {
+                "c" if plain => self.exit_compare_mode(window, cx),
+                "x" if shift && !ctrl && !alt => self.compare_clear_selection(window, cx),
+                "x" if plain => self.compare_toggle_current(window, cx),
+                "n" if plain => self.compare_cycle_layout(cx),
+                "tab" if plain => self.compare_toggle_view_mode(cx),
+                "p" if plain => self.compare_toggle_loop(cx),
+                "m" if plain => self.video_toggle_muted_hint(cx),
+                "space" if plain => self.compare_toggle_play(window, cx),
+                "[" if plain => self.compare_step_frame(-1, window, cx),
+                "]" if plain => self.compare_step_frame(1, window, cx),
+                "left" if shift && !ctrl && !alt => self.compare_seek_by(-5.0, window, cx),
+                "right" if shift && !ctrl && !alt => self.compare_seek_by(5.0, window, cx),
+                "left" | "a" if plain => self.compare_pan_step(1.0, 0.0, cx),
+                "right" | "d" if plain => self.compare_pan_step(-1.0, 0.0, cx),
+                "up" | "w" if plain => self.compare_pan_step(0.0, 1.0, cx),
+                "down" | "s" if plain => self.compare_pan_step(0.0, -1.0, cx),
+                "=" | "+" | "add" if !ctrl && !alt => self.compare_zoom_by(1.25, None, cx),
+                "-" | "_" | "subtract" if !ctrl && !alt => {
+                    self.compare_zoom_by(1.0 / 1.25, None, cx)
+                }
+                "0" if plain => self.compare_reset_view(cx),
+                _ => {}
+            }
+            return;
+        }
+
+        // Single-view shortcuts (strict modifier matching prevents Shift+key misfires).
+        match key {
+            "c" if plain => self.toggle_compare_mode(window, cx),
+            "x" if shift && !ctrl && !alt => self.compare_clear_selection(window, cx),
+            "x" if plain => self.compare_toggle_current(window, cx),
+            "left" if ctrl && !shift && !alt => self.rotate_ccw(window, cx),
+            "right" if ctrl && !shift && !alt => self.rotate_cw(window, cx),
+            "up" if ctrl && !shift && !alt => {
+                if self.active_video.is_some() {
+                    self.video_step_speed(1, cx);
+                }
+            }
+            "down" if ctrl && !shift && !alt => {
+                if self.active_video.is_some() {
+                    self.video_step_speed(-1, cx);
+                }
+            }
+            "left" if shift && !ctrl && !alt => {
+                if self.active_video.is_some() {
+                    self.video_seek_by(-5.0, window, cx);
+                }
+            }
+            "right" if shift && !ctrl && !alt => {
+                if self.active_video.is_some() {
+                    self.video_seek_by(5.0, window, cx);
+                }
+            }
+            "left" | "pageup" | "a" if plain => self.navigate(-1, window, cx),
+            "right" | "pagedown" | "d" if plain => self.navigate(1, window, cx),
+            "home" if plain => self.select_index(0, window, cx),
+            "end" if plain => {
+                if !self.entries.is_empty() {
+                    self.select_index(self.entries.len() - 1, window, cx);
+                }
+            }
+            "s" if plain => self.toggle_slideshow(window, cx),
+            "delete" if plain => self.delete_current_to_trash(window, cx),
+            "=" | "+" | "add" if !ctrl && !alt => self.zoom_by(1.25, None, cx),
+            "-" | "_" | "subtract" if !ctrl && !alt => self.zoom_by(1.0 / 1.25, None, cx),
+            "0" if plain => self.set_zoom_mode(ZoomMode::AutoFit, cx),
+            "1" if plain => self.set_zoom_mode(ZoomMode::ActualSize, cx),
+            "9" if plain => self.set_zoom_mode(ZoomMode::FitWindow, cx),
+            "w" if plain => self.set_zoom_mode(ZoomMode::FitWidth, cx),
+            "r" if plain => self.rotate_cw(window, cx),
+            "l" if plain => self.rotate_ccw(window, cx),
+            "h" if shift && !ctrl && !alt => self.flip_h(window, cx),
+            "v" if shift && !ctrl && !alt => self.flip_v(window, cx),
+            "k" if plain => self.toggle_color_picker(cx),
+            "z" if plain => self.toggle_lock_zoom(cx),
+            "p" if plain => {
+                if self.active_video.is_some() {
+                    self.video_toggle_loop(window, cx);
+                }
+            }
+            "m" if plain => {
+                if self.active_video.is_some() {
+                    self.video_toggle_muted_hint(cx);
+                }
+            }
+            "space" if plain => {
+                if self.active_video.is_some() {
+                    self.video_toggle_play(window, cx);
+                } else {
+                    self.toggle_animation(window, cx);
+                }
+            }
+            "[" if plain => {
+                if self.active_video.is_some() {
+                    self.video_step_frame(-1, window, cx);
+                } else {
+                    self.step_frame(-1, cx);
+                }
+            }
+            "]" if plain => {
+                if self.active_video.is_some() {
+                    self.video_step_frame(1, window, cx);
+                } else {
+                    self.step_frame(1, cx);
                 }
             }
             _ => {}
@@ -1251,9 +2860,45 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         self.is_dragging_files = false;
-        if let Some(first) = paths.paths().first() {
-            self.open_path(first.clone(), window, cx);
-        }
+        let dropped: Vec<PathBuf> = paths.paths().to_vec();
+        self.open_paths(dropped, window, cx);
+    }
+}
+
+fn nearest_speed_idx(speed: f64) -> usize {
+    VIDEO_SPEED_STEPS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (*a - speed)
+                .abs()
+                .partial_cmp(&(*b - speed).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(1)
+}
+
+fn next_speed_value(speed: f64) -> f64 {
+    let idx = nearest_speed_idx(speed);
+    VIDEO_SPEED_STEPS[(idx + 1) % VIDEO_SPEED_STEPS.len()]
+}
+
+fn step_speed_value(speed: f64, delta: i32) -> f64 {
+    let idx = nearest_speed_idx(speed) as i32;
+    let next = (idx + delta).clamp(0, VIDEO_SPEED_STEPS.len() as i32 - 1) as usize;
+    VIDEO_SPEED_STEPS[next]
+}
+
+fn format_duration_short(dur: Duration) -> String {
+    let total = dur.as_secs();
+    let s = total % 60;
+    let m = (total / 60) % 60;
+    let h = total / 3600;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 

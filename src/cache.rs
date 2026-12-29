@@ -1,4 +1,6 @@
 use crate::decoder::{DecodedImage, decode_full, decode_thumbnail, thumbnail_from_decoded};
+use crate::folder::is_supported_video;
+use crate::video::{VideoTools, decode_video_thumbnail, find_video_tools};
 use gpui::RenderImage;
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -51,10 +53,16 @@ pub struct ImageCacheManager {
 
     done_full: Arc<Mutex<Vec<FullLoadResult>>>,
     done_thumb: Arc<Mutex<Vec<ThumbLoadResult>>>,
+    video_tools: Arc<Mutex<Option<VideoTools>>>,
 }
 
 impl ImageCacheManager {
     pub fn new(max_cache_mb: usize) -> Self {
+        Self::new_with_video(max_cache_mb, None)
+    }
+
+    pub fn new_with_video(max_cache_mb: usize, ffmpeg_override: Option<&str>) -> Self {
+        let video_tools = Arc::new(Mutex::new(find_video_tools(ffmpeg_override)));
         let generation = Arc::new(AtomicU64::new(0));
         let full_queue = Arc::new((
             Mutex::new(FullQueue {
@@ -124,6 +132,7 @@ impl ImageCacheManager {
         for idx in 0..2 {
             let tq = thumb_queue.clone();
             let dt = done_thumb.clone();
+            let vt = video_tools.clone();
             thread::Builder::new()
                 .name(format!("lumeview-thumb-{idx}"))
                 .spawn(move || loop {
@@ -140,7 +149,15 @@ impl ImageCacheManager {
                             cv.wait(&mut guard);
                         }
                     };
-                    let img = decode_thumbnail(&path, 128).ok();
+                    let img = if is_supported_video(&path) {
+                        let tools = vt.lock().clone();
+                        match tools {
+                            Some(tools) => decode_video_thumbnail(&path, 128, &tools).ok(),
+                            None => None,
+                        }
+                    } else {
+                        decode_thumbnail(&path, 128).ok()
+                    };
                     dt.lock().push(ThumbLoadResult { path, image: img });
                 })
                 .ok();
@@ -162,7 +179,24 @@ impl ImageCacheManager {
             thumb_queue,
             done_full,
             done_thumb,
+            video_tools,
         }
+    }
+
+    pub fn video_tools(&self) -> Option<VideoTools> {
+        self.video_tools.lock().clone()
+    }
+
+    pub fn set_video_tools(&mut self, tools: Option<VideoTools>) {
+        let has_tools = tools.is_some();
+        *self.video_tools.lock() = tools;
+        if has_tools {
+            self.failed_thumbs.retain(|p| !is_supported_video(p));
+        }
+    }
+
+    pub fn is_cached_animated(&self, path: &Path) -> bool {
+        self.entries.get(path).is_some_and(|d| d.meta.is_animated)
     }
 
     pub fn bump_generation(&self) -> u64 {
@@ -190,6 +224,9 @@ impl ImageCacheManager {
     }
 
     pub fn request_full(&mut self, path: &Path, priority: u8, generation: u64) {
+        if is_supported_video(path) {
+            return;
+        }
         if self.entries.contains_key(path) {
             self.touch_lru(path);
             return;
@@ -221,6 +258,10 @@ impl ImageCacheManager {
         {
             return;
         }
+        if is_supported_video(path) && self.video_tools.lock().is_none() {
+            self.failed_thumbs.insert(path.to_path_buf());
+            return;
+        }
         // Fast path: derive thumbnail directly from already-cached full-res BGRA image.
         if let Some(decoded) = self.entries.get(path) {
             if let Some(timg) = thumbnail_from_decoded(decoded, 128) {
@@ -238,16 +279,22 @@ impl ImageCacheManager {
     }
 
     pub fn remove_path(&mut self, path: &Path) -> Vec<Arc<RenderImage>> {
-        let mut dropped = Vec::new();
+        let mut candidates = Vec::new();
         if let Some(old) = self.entries.remove(path) {
             self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
-            dropped.push(old.render_image);
+            candidates.push(old.render_image);
         }
         self.lru_order.retain(|p| p != path);
-        self.thumbnails.remove(path).into_iter().for_each(|t| dropped.push(t));
+        self.thumbnails
+            .remove(path)
+            .into_iter()
+            .for_each(|t| candidates.push(t));
         self.failed_thumbs.remove(path);
         self.thumb_order.retain(|p| p != path);
-        dropped
+        candidates
+            .into_iter()
+            .filter(|img| !Self::is_still_retained(&self.entries, &self.thumbnails, img))
+            .collect()
     }
 
     pub fn clear_pending_prefetch(&mut self) {
@@ -264,6 +311,20 @@ impl ImageCacheManager {
         &mut self,
         pinned: Option<&Path>,
     ) -> (bool, Vec<Arc<RenderImage>>, Option<(PathBuf, String)>) {
+        match pinned {
+            Some(p) => self.drain_completed_pinned(&[p]),
+            None => self.drain_completed_pinned(&[]),
+        }
+    }
+
+    /// Drains completed decodes while protecting all paths in `pinned` from LRU eviction.
+    ///
+    /// Only returns `Arc<RenderImage>` handles that are no longer retained by `self.entries`
+    /// or `self.thumbnails`, so callers can safely pass them to `cx.drop_image`.
+    pub fn drain_completed_pinned(
+        &mut self,
+        pinned: &[&Path],
+    ) -> (bool, Vec<Arc<RenderImage>>, Option<(PathBuf, String)>) {
         let full_batch: Vec<FullLoadResult> = {
             let mut lock = self.done_full.lock();
             std::mem::take(&mut *lock)
@@ -274,7 +335,7 @@ impl ImageCacheManager {
         };
 
         let mut updated = false;
-        let mut evicted = Vec::new();
+        let mut evicted_candidates = Vec::new();
         let mut error: Option<(PathBuf, String)> = None;
 
         for item in full_batch {
@@ -293,14 +354,14 @@ impl ImageCacheManager {
                     }
                     if let Some(prev) = self.entries.insert(item.path.clone(), decoded) {
                         self.current_bytes = self.current_bytes.saturating_sub(prev.byte_size);
-                        evicted.push(prev.render_image);
+                        evicted_candidates.push(prev.render_image);
                     }
                     self.current_bytes = self.current_bytes.saturating_add(sz);
                     self.touch_lru(&item.path);
                 }
                 Err(msg) if msg == "__stale__" => {}
                 Err(msg) => {
-                    if pinned == Some(item.path.as_path()) {
+                    if pinned.iter().any(|p| *p == item.path.as_path()) {
                         error = Some((item.path, msg));
                         updated = true;
                     }
@@ -312,7 +373,7 @@ impl ImageCacheManager {
             let candidate = self
                 .lru_order
                 .iter()
-                .find(|p| pinned != Some(p.as_path()))
+                .find(|p| !pinned.iter().any(|pin| *pin == p.as_path()))
                 .cloned();
             let Some(victim) = candidate else {
                 break;
@@ -320,7 +381,7 @@ impl ImageCacheManager {
             self.lru_order.retain(|p| p != &victim);
             if let Some(old) = self.entries.remove(&victim) {
                 self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
-                evicted.push(old.render_image);
+                evicted_candidates.push(old.render_image);
             }
         }
 
@@ -330,7 +391,7 @@ impl ImageCacheManager {
                 updated = true;
                 self.failed_thumbs.remove(&item.path);
                 if let Some(prev) = self.thumbnails.insert(item.path.clone(), img) {
-                    evicted.push(prev);
+                    evicted_candidates.push(prev);
                 }
                 self.thumb_order.retain(|p| p != &item.path);
                 self.thumb_order.push_back(item.path);
@@ -342,12 +403,26 @@ impl ImageCacheManager {
         while self.thumb_order.len() > self.max_thumbs {
             if let Some(victim) = self.thumb_order.pop_front() {
                 if let Some(old) = self.thumbnails.remove(&victim) {
-                    evicted.push(old);
+                    evicted_candidates.push(old);
                 }
             }
         }
 
+        let evicted = evicted_candidates
+            .into_iter()
+            .filter(|img| !Self::is_still_retained(&self.entries, &self.thumbnails, img))
+            .collect();
+
         (updated, evicted, error)
+    }
+
+    fn is_still_retained(
+        entries: &HashMap<PathBuf, DecodedImage>,
+        thumbnails: &HashMap<PathBuf, Arc<RenderImage>>,
+        img: &Arc<RenderImage>,
+    ) -> bool {
+        entries.values().any(|e| Arc::ptr_eq(&e.render_image, img))
+            || thumbnails.values().any(|t| Arc::ptr_eq(t, img))
     }
 
     pub fn has_in_flight(&self) -> bool {
