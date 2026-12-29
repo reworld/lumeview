@@ -918,7 +918,7 @@ fn compute_toolbar_overflow(
     // Conservative fixed widths for left/right groups so center buttons never clip mid-glyph.
     let cmp_extra = if cmp_count > 0 { 28.0 } else { 0.0 };
     let left_w = 376.0 + cmp_extra;
-    let right_w = 290.0;
+    let right_w = 234.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
 
@@ -1124,15 +1124,6 @@ fn render_toolbar(
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .child(glass_pill_btn(
-            "tb-tree",
-            "目录树",
-            this.config.show_folder_tree,
-            true,
-            p,
-            liquid_glass,
-            cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
-        ))
         .child(glass_pill_btn(
             "tb-gal",
             "缩略图",
@@ -1869,20 +1860,25 @@ fn render_empty_folder_state(
                                 .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
                                 .child("打开其他文件夹"),
                         )
-                        .when(this.ext_filter.is_some() || this.config.media_filter != MediaFilter::All, |el| {
-                            el.child(glass_pill_btn_accent(
-                                "empty-dir-clear-filter",
-                                "重置筛选",
-                                true,
-                                true,
-                                p,
-                                p.accent,
-                                liquid_glass,
-                                cx.listener(|t, _, w, cx| {
-                                    t.set_media_filter(MediaFilter::All, w, cx);
-                                }),
-                            ))
-                        })
+                        .when(
+                            this.ext_filter.is_some()
+                                || this.config.media_filter != MediaFilter::All
+                                || this.favorites_only,
+                            |el| {
+                                el.child(glass_pill_btn_accent(
+                                    "empty-dir-clear-filter",
+                                    "重置筛选",
+                                    true,
+                                    true,
+                                    p,
+                                    p.accent,
+                                    liquid_glass,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.reset_all_filters(w, cx);
+                                    }),
+                                ))
+                            },
+                        )
                         .when(!this.config.show_folder_tree, |el| {
                             el.child(glass_pill_btn(
                                 "empty-dir-show-tree",
@@ -2389,6 +2385,8 @@ fn render_filter_sort_bar(
     let shown = this.entries.len();
     let total = this.all_entries.len();
     let cur_filter = this.config.media_filter;
+    let fav_only = this.favorites_only;
+    let fav_count = this.current_dir_fav_count;
     let cur_ext = this.ext_filter.clone();
     let cur_sort = this.config.sort_by;
     let sort_desc = this.config.sort_desc;
@@ -2458,6 +2456,17 @@ fn render_filter_sort_bar(
                 .child(scope_btn("flt-img", MediaFilter::ImagesOnly))
                 .child(scope_btn("flt-raw", MediaFilter::RawOnly))
                 .child(scope_btn("flt-vid", MediaFilter::VideosOnly))
+                .child(filter_chip(
+                    "flt-fav",
+                    if fav_count > 0 {
+                        format!("★ 仅收藏 {fav_count}")
+                    } else {
+                        "★ 仅收藏".to_string()
+                    },
+                    fav_only,
+                    p,
+                    cx.listener(|t, _, w, cx| t.toggle_favorites_only(w, cx)),
+                ))
                 .when(ext_items.len() > 1, |el| {
                     el.child(sep(p))
                         .child(filter_chip(
@@ -2852,7 +2861,7 @@ fn render_gallery_strip(
     let visible_count = ((view_w / ITEM_PITCH).ceil() as usize) + 6;
     let last = (first + visible_count).min(total);
     let active_idx = this.current_index;
-    let show_compare_hints = this.compare_active || !this.compare_selection.is_empty();
+    let in_compare = this.compare_active;
 
     let mut items = Vec::with_capacity(last.saturating_sub(first));
     for i in first..last {
@@ -2860,8 +2869,10 @@ fn render_gallery_strip(
         let is_active = !this.compare_active && active_idx == Some(i);
         let is_video = entry.is_video();
         let is_raw = entry.is_raw();
+        let is_fav = this.is_favorite(&entry.path);
         let compare_idx = this.compare_selection.index_of(&entry.path);
         let is_compared = compare_idx.is_some();
+        let show_compare_badge = in_compare || is_compared;
         let thumb: Option<Arc<RenderImage>> = this.cache.get_thumb(&entry.path);
         if thumb.is_none() && !this.dragging && !this.compare_dragging {
             this.cache.request_thumb(&entry.path);
@@ -2945,8 +2956,9 @@ fn render_gallery_strip(
                             .child(if is_video { "VID" } else { "RAW" }),
                     )
                 })
-                // Top-right compare selection badge (#1 / +).
-                .child(
+                // Top-right badge: compare (#N / +) only when compare mode is active (or already picked);
+                // otherwise show the favorite star (★ / ☆) for effortless culling!
+                .child(if show_compare_badge {
                     div()
                         .id(ElementId::named_usize("gal-cmp", i))
                         .absolute()
@@ -2958,18 +2970,14 @@ fn render_gallery_strip(
                         .rounded(px(999.0))
                         .bg(if is_compared {
                             p.badge_compare
-                        } else if show_compare_hints {
-                            rgba(0x0f172ac0)
                         } else {
-                            rgba(0x0f172a55)
+                            rgba(0x0f172ac0)
                         })
                         .border_1()
                         .border_color(if is_compared {
                             p.badge_compare
-                        } else if show_compare_hints {
-                            rgba(0xffffff66)
                         } else {
-                            rgba(0xffffff28)
+                            rgba(0xffffff66)
                         })
                         .flex()
                         .items_center()
@@ -2996,8 +3004,52 @@ fn render_gallery_strip(
                             format!("#{}", pos + 1)
                         } else {
                             "+".to_string()
-                        }),
-                ),
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(ElementId::named_usize("gal-fav", i))
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(3.0))
+                        .w(px(19.0))
+                        .h(px(19.0))
+                        .rounded(px(999.0))
+                        .bg(if is_fav {
+                            rgb(0xf59e0b)
+                        } else {
+                            rgba(0x0f172a70)
+                        })
+                        .border_1()
+                        .border_color(if is_fav {
+                            rgb(0xf59e0b)
+                        } else {
+                            rgba(0xffffff44)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if is_fav {
+                            rgb(0x1c1200)
+                        } else {
+                            rgba(0xffffffcc)
+                        })
+                        .cursor_pointer()
+                        .occlude()
+                        .hover(move |s| {
+                            s.bg(rgb(0xf59e0b))
+                                .border_color(rgb(0xf59e0b))
+                                .text_color(rgb(0x1c1200))
+                        })
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            cx.stop_propagation();
+                            t.toggle_favorite_path(&badge_path, w, cx);
+                        }))
+                        .child(if is_fav { "★" } else { "☆" })
+                        .into_any_element()
+                }),
         );
     }
 
@@ -3485,7 +3537,8 @@ fn render_help_overlay(
         ("Shift+← / Shift+→", "视频或对比统一快退 / 快进 5 秒"),
         ("Ctrl+↑ / Ctrl+↓", "单视频倍速加 / 减（0.5x–2x）"),
         ("P / M", "循环开关 / 静音状态提示"),
-        ("C", "进入 / 退出对比模式"),
+        ("C", "进入 / 退出对比模式（开启后缩略图显示 +）"),
+        ("Q", "收藏 / 取消收藏当前图片或视频（缩略图右上角 ☆/★）"),
         ("X / Shift+X", "加入或移出当前项 / 清空对比选区"),
         ("缩略图 Ctrl+点击 / Shift+点击", "多选加入 / 范围选择对比"),
         ("N / Tab（对比模式）", "布局循环 / 整图拼接 ↔ 同步视角"),

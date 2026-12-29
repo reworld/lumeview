@@ -3,7 +3,7 @@ use crate::compare::{
     CompareLayout, CompareLayoutMode, CompareSelection, CompareSyncedTileRect, CompareViewMode,
     CompareViewport, MAX_COMPARE_ZOOM, MIN_COMPARE_ZOOM, recommended_video_max_dim,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, load_favorites, save_favorites};
 use crate::decoder::{
     DecodedImage, ViewTransform, apply_view_transform, encode_frame_to_png_bytes, rgb_to_hsl,
     sample_bgra_frame, save_frame_to_path,
@@ -48,6 +48,9 @@ pub struct LumeView {
     pub entries: Vec<ImageEntry>,
     pub ext_summary: Vec<(String, usize)>,
     pub ext_filter: Option<String>,
+    pub favorites: HashSet<String>,
+    pub favorites_only: bool,
+    pub current_dir_fav_count: usize,
     pub current_index: Option<usize>,
     pub active_image: Option<DecodedImage>,
     /// Transformed GPU image when user rotates/flips.
@@ -157,6 +160,7 @@ impl LumeView {
         folder_tree.set_sort(config.folder_tree_sort_by, config.folder_tree_sort_desc);
         let expected_fullscreen = window.is_fullscreen();
         let file_assoc_registered = file_assoc::is_registered();
+        let favorites = load_favorites();
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
 
@@ -168,6 +172,9 @@ impl LumeView {
             entries: Vec::new(),
             ext_summary: Vec::new(),
             ext_filter: None,
+            favorites,
+            favorites_only: false,
+            current_dir_fav_count: 0,
             current_index: None,
             active_image: None,
             transformed_override: None,
@@ -384,9 +391,11 @@ impl LumeView {
                 }
                 self.folder_empty_message = None;
                 self.ext_filter = None;
+                self.favorites_only = false;
                 self.config.media_filter = MediaFilter::All;
                 self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
                 self.ext_summary = summarize_extensions(&self.all_entries);
+                self.refresh_fav_count();
                 self.entries = self.all_entries.clone();
                 self.current_index = self.entries.iter().position(|e| e.path == media_paths[0]);
                 if let Some(idx) = self.current_index {
@@ -434,13 +443,8 @@ impl LumeView {
             self.ext_filter = None;
             self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
             self.ext_summary = summarize_extensions(&self.all_entries);
-            self.entries = filter_and_sort_entries(
-                &self.all_entries,
-                self.config.media_filter,
-                None,
-                self.config.sort_by,
-                self.config.sort_desc,
-            );
+            self.refresh_fav_count();
+            self.entries = self.compute_filtered_entries();
         } else if self.folder_tree.root.is_none() {
             self.folder_tree.set_root(parent.clone());
         } else {
@@ -452,13 +456,8 @@ impl LumeView {
         if is_supported_media(&path) && !self.entries.iter().any(|e| e.path == path) {
             self.config.media_filter = MediaFilter::All;
             self.ext_filter = None;
-            self.entries = filter_and_sort_entries(
-                &self.all_entries,
-                MediaFilter::All,
-                None,
-                self.config.sort_by,
-                self.config.sort_desc,
-            );
+            self.favorites_only = false;
+            self.entries = self.compute_filtered_entries();
         }
 
         if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
@@ -467,13 +466,8 @@ impl LumeView {
             // File might have been added since last scan; rescan once.
             self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
             self.ext_summary = summarize_extensions(&self.all_entries);
-            self.entries = filter_and_sort_entries(
-                &self.all_entries,
-                self.config.media_filter,
-                self.ext_filter.as_deref(),
-                self.config.sort_by,
-                self.config.sort_desc,
-            );
+            self.refresh_fav_count();
+            self.entries = self.compute_filtered_entries();
             if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
                 self.select_index(idx, window, cx);
             } else {
@@ -583,7 +577,89 @@ impl LumeView {
         self.ext_filter = None;
         self.all_entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
         self.ext_summary = summarize_extensions(&self.all_entries);
+        self.refresh_fav_count();
         self.apply_entries_filter(None, window, cx);
+    }
+
+    pub fn is_favorite(&self, path: &Path) -> bool {
+        self.favorites.contains(&fav_key(path))
+    }
+
+    fn refresh_fav_count(&mut self) {
+        self.current_dir_fav_count = self
+            .all_entries
+            .iter()
+            .filter(|e| self.favorites.contains(&fav_key(&e.path)))
+            .count();
+    }
+
+    fn compute_filtered_entries(&self) -> Vec<ImageEntry> {
+        let mut list = filter_and_sort_entries(
+            &self.all_entries,
+            self.config.media_filter,
+            self.ext_filter.as_deref(),
+            self.config.sort_by,
+            self.config.sort_desc,
+        );
+        if self.favorites_only {
+            list.retain(|e| self.favorites.contains(&fav_key(&e.path)));
+        }
+        list
+    }
+
+    pub fn toggle_favorite_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = fav_key(path);
+        let added = if self.favorites.remove(&key) {
+            false
+        } else {
+            self.favorites.insert(key);
+            true
+        };
+        save_favorites(&self.favorites);
+        self.refresh_fav_count();
+        if self.favorites_only {
+            let cur_path = self.current_entry().map(|e| e.path.clone());
+            self.apply_entries_filter(cur_path, window, cx);
+        } else {
+            cx.notify();
+        }
+        self.show_toast(if added { "已加入收藏 ★" } else { "已取消收藏" }, cx);
+    }
+
+    pub fn toggle_favorite_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        self.toggle_favorite_path(&path, window, cx);
+    }
+
+    pub fn toggle_favorites_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_path = self.current_entry().map(|e| e.path.clone());
+        self.favorites_only = !self.favorites_only;
+        self.apply_entries_filter(cur_path, window, cx);
+        self.show_toast(
+            if self.favorites_only {
+                "筛选: 仅收藏 ★"
+            } else {
+                "显示全部（取消收藏筛选）"
+            },
+            cx,
+        );
+    }
+
+    pub fn reset_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_path = self.current_entry().map(|e| e.path.clone());
+        self.config.media_filter = MediaFilter::All;
+        self.ext_filter = None;
+        self.favorites_only = false;
+        self.config.save();
+        self.apply_entries_filter(cur_path, window, cx);
+        self.show_toast("已重置筛选", cx);
     }
 
     /// Re-filters and re-sorts `all_entries` into `entries` with zero disk I/O.
@@ -593,14 +669,7 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let filtered = filter_and_sort_entries(
-            &self.all_entries,
-            self.config.media_filter,
-            self.ext_filter.as_deref(),
-            self.config.sort_by,
-            self.config.sort_desc,
-        );
-        self.entries = filtered;
+        self.entries = self.compute_filtered_entries();
 
         if self.entries.is_empty() {
             self.current_index = None;
@@ -619,12 +688,16 @@ impl LumeView {
                     "此文件夹中没有找到支持的图片、RAW 或视频文件".to_string()
                 }
             } else {
-                format!(
-                    "当前筛选（{}）下没有匹配文件，共 {} 项",
+                let desc = if self.favorites_only {
+                    "仅收藏".to_string()
+                } else {
                     self.ext_filter
                         .as_deref()
                         .map(|e| e.to_ascii_uppercase())
-                        .unwrap_or_else(|| self.config.media_filter.label().to_string()),
+                        .unwrap_or_else(|| self.config.media_filter.label().to_string())
+                };
+                format!(
+                    "当前筛选（{desc}）下没有匹配文件，共 {} 项",
                     self.all_entries.len()
                 )
             };
@@ -2937,6 +3010,10 @@ impl LumeView {
                 self.compare_anim_deadlines.remove(&path);
                 self.all_entries.retain(|e| e.path != path);
                 self.ext_summary = summarize_extensions(&self.all_entries);
+                if self.favorites.remove(&fav_key(&path)) {
+                    save_favorites(&self.favorites);
+                }
+                self.refresh_fav_count();
                 self.entries.remove(idx);
                 if self.compare_active {
                     self.current_index = if self.entries.is_empty() {
@@ -3102,6 +3179,10 @@ impl LumeView {
             }
             "f" if plain => {
                 self.toggle_folder_tree(cx);
+                return;
+            }
+            "q" if plain => {
+                self.toggle_favorite_current(window, cx);
                 return;
             }
             "f5" if plain => {
@@ -3431,6 +3512,17 @@ impl LumeView {
         self.is_dragging_files = false;
         let dropped: Vec<PathBuf> = paths.paths().to_vec();
         self.open_paths(dropped, window, cx);
+    }
+}
+
+fn fav_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
     }
 }
 

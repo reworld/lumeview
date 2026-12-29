@@ -3,6 +3,7 @@ use crate::folder_tree::FolderSortBy;
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -122,6 +123,32 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = write_file_atomic(&path, json.as_bytes());
         }
+    }
+}
+
+pub fn favorites_path() -> Option<PathBuf> {
+    AppConfig::config_path().and_then(|p| p.parent().map(|d| d.join("favorites.json")))
+}
+
+pub fn load_favorites() -> HashSet<String> {
+    let Some(path) = favorites_path() else {
+        return HashSet::new();
+    };
+    let Ok(content) = fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    let list: Vec<String> = serde_json::from_str(&content).unwrap_or_default();
+    list.into_iter().collect()
+}
+
+pub fn save_favorites(favs: &HashSet<String>) {
+    let Some(path) = favorites_path() else {
+        return;
+    };
+    let mut list: Vec<&str> = favs.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = write_file_atomic(&path, json.as_bytes());
     }
 }
 
