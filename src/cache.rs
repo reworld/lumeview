@@ -1,0 +1,380 @@
+use crate::decoder::{DecodedImage, decode_full, decode_thumbnail, thumbnail_from_decoded};
+use gpui::RenderImage;
+use parking_lot::{Condvar, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+#[derive(Clone, Debug)]
+struct FullTask {
+    path: PathBuf,
+    priority: u8, // 0 = active image, 1+ = prefetch
+    generation: u64,
+}
+
+#[derive(Clone)]
+pub struct FullLoadResult {
+    pub path: PathBuf,
+    pub result: Result<DecodedImage, String>,
+}
+
+#[derive(Clone)]
+pub struct ThumbLoadResult {
+    pub path: PathBuf,
+    pub image: Option<Arc<RenderImage>>,
+}
+
+struct FullQueue {
+    tasks: Vec<FullTask>,
+    shutdown: bool,
+}
+
+/// Memory-bounded LRU cache for decoded images + priority background decode & thumbnail pools.
+pub struct ImageCacheManager {
+    max_bytes: usize,
+    entries: HashMap<PathBuf, DecodedImage>,
+    lru_order: VecDeque<PathBuf>,
+    current_bytes: usize,
+    in_flight_full: HashSet<PathBuf>,
+
+    thumbnails: HashMap<PathBuf, Arc<RenderImage>>,
+    failed_thumbs: HashSet<PathBuf>,
+    thumb_order: VecDeque<PathBuf>,
+    in_flight_thumb: HashSet<PathBuf>,
+    max_thumbs: usize,
+
+    generation: Arc<AtomicU64>,
+    full_queue: Arc<(Mutex<FullQueue>, Condvar)>,
+    thumb_queue: Arc<(Mutex<(VecDeque<PathBuf>, bool)>, Condvar)>,
+
+    done_full: Arc<Mutex<Vec<FullLoadResult>>>,
+    done_thumb: Arc<Mutex<Vec<ThumbLoadResult>>>,
+}
+
+impl ImageCacheManager {
+    pub fn new(max_cache_mb: usize) -> Self {
+        let generation = Arc::new(AtomicU64::new(0));
+        let full_queue = Arc::new((
+            Mutex::new(FullQueue {
+                tasks: Vec::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let thumb_queue: Arc<(Mutex<(VecDeque<PathBuf>, bool)>, Condvar)> =
+            Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
+        let done_full = Arc::new(Mutex::new(Vec::new()));
+        let done_thumb = Arc::new(Mutex::new(Vec::new()));
+
+        let full_workers = thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
+
+        for idx in 0..full_workers {
+            let fq = full_queue.clone();
+            let gen_ctr = generation.clone();
+            let df = done_full.clone();
+            thread::Builder::new()
+                .name(format!("lumeview-decode-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let (lock, cv) = &*fq;
+                        let mut guard = lock.lock();
+                        loop {
+                            if guard.shutdown {
+                                return;
+                            }
+                            if !guard.tasks.is_empty() {
+                                // Pick highest priority (smallest number), preferring newest generation.
+                                let best_idx = guard
+                                    .tasks
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, t)| (t.priority, std::cmp::Reverse(t.generation)))
+                                    .map(|(i, _)| i)
+                                    .unwrap();
+                                break guard.tasks.swap_remove(best_idx);
+                            }
+                            cv.wait(&mut guard);
+                        }
+                    };
+
+                    // Skip stale prefetch work immediately.
+                    let cur_gen = gen_ctr.load(Ordering::Relaxed);
+                    if task.priority > 0 && task.generation + 2 < cur_gen {
+                        df.lock().push(FullLoadResult {
+                            path: task.path,
+                            result: Err("__stale__".to_string()),
+                        });
+                        continue;
+                    }
+
+                    let res = decode_full(&task.path).map_err(|e| format!("{e:#}"));
+                    df.lock().push(FullLoadResult {
+                        path: task.path,
+                        result: res,
+                    });
+                })
+                .ok();
+        }
+
+        // Dedicated lower-concurrency pool for filmstrip thumbnails so scrolling never blocks main decode.
+        for idx in 0..2 {
+            let tq = thumb_queue.clone();
+            let dt = done_thumb.clone();
+            thread::Builder::new()
+                .name(format!("lumeview-thumb-{idx}"))
+                .spawn(move || loop {
+                    let path = {
+                        let (lock, cv) = &*tq;
+                        let mut guard = lock.lock();
+                        loop {
+                            if guard.1 {
+                                return;
+                            }
+                            if let Some(p) = guard.0.pop_front() {
+                                break p;
+                            }
+                            cv.wait(&mut guard);
+                        }
+                    };
+                    let img = decode_thumbnail(&path, 128).ok();
+                    dt.lock().push(ThumbLoadResult { path, image: img });
+                })
+                .ok();
+        }
+
+        Self {
+            max_bytes: max_cache_mb.max(64) * 1024 * 1024,
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            current_bytes: 0,
+            in_flight_full: HashSet::new(),
+            thumbnails: HashMap::new(),
+            failed_thumbs: HashSet::new(),
+            thumb_order: VecDeque::new(),
+            in_flight_thumb: HashSet::new(),
+            max_thumbs: 320,
+            generation,
+            full_queue,
+            thumb_queue,
+            done_full,
+            done_thumb,
+        }
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn get(&mut self, path: &Path) -> Option<DecodedImage> {
+        if let Some(img) = self.entries.get(path).cloned() {
+            self.touch_lru(path);
+            return Some(img);
+        }
+        None
+    }
+
+    pub fn get_thumb(&self, path: &Path) -> Option<Arc<RenderImage>> {
+        self.thumbnails.get(path).cloned()
+    }
+
+    pub fn cache_usage_mb(&self) -> f32 {
+        self.current_bytes as f32 / (1024.0 * 1024.0)
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn request_full(&mut self, path: &Path, priority: u8, generation: u64) {
+        if self.entries.contains_key(path) {
+            self.touch_lru(path);
+            return;
+        }
+        if self.in_flight_full.contains(path) {
+            // Promote priority if it's already queued.
+            let mut q = self.full_queue.0.lock();
+            if let Some(t) = q.tasks.iter_mut().find(|t| t.path == path) {
+                t.priority = t.priority.min(priority);
+                t.generation = generation;
+            }
+            return;
+        }
+        self.in_flight_full.insert(path.to_path_buf());
+        let (lock, cv) = &*self.full_queue;
+        let mut q = lock.lock();
+        q.tasks.push(FullTask {
+            path: path.to_path_buf(),
+            priority,
+            generation,
+        });
+        cv.notify_one();
+    }
+
+    pub fn request_thumb(&mut self, path: &Path) {
+        if self.thumbnails.contains_key(path)
+            || self.failed_thumbs.contains(path)
+            || self.in_flight_thumb.contains(path)
+        {
+            return;
+        }
+        // Fast path: derive thumbnail directly from already-cached full-res BGRA image.
+        if let Some(decoded) = self.entries.get(path) {
+            if let Some(timg) = thumbnail_from_decoded(decoded, 128) {
+                self.thumbnails.insert(path.to_path_buf(), timg);
+                self.thumb_order.retain(|p| p != path);
+                self.thumb_order.push_back(path.to_path_buf());
+                return;
+            }
+        }
+        self.in_flight_thumb.insert(path.to_path_buf());
+        let (lock, cv) = &*self.thumb_queue;
+        let mut q = lock.lock();
+        q.0.push_back(path.to_path_buf());
+        cv.notify_one();
+    }
+
+    pub fn remove_path(&mut self, path: &Path) -> Vec<Arc<RenderImage>> {
+        let mut dropped = Vec::new();
+        if let Some(old) = self.entries.remove(path) {
+            self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
+            dropped.push(old.render_image);
+        }
+        self.lru_order.retain(|p| p != path);
+        self.thumbnails.remove(path).into_iter().for_each(|t| dropped.push(t));
+        self.failed_thumbs.remove(path);
+        self.thumb_order.retain(|p| p != path);
+        dropped
+    }
+
+    pub fn clear_pending_prefetch(&mut self) {
+        let mut q = self.full_queue.0.lock();
+        let kept: Vec<FullTask> = q.tasks.drain(..).filter(|t| t.priority == 0).collect();
+        for t in &kept {
+            self.in_flight_full.insert(t.path.clone());
+        }
+        q.tasks = kept;
+    }
+
+    /// Drains completed background decodes, updates LRU, and returns `(updated_any, evicted_images, last_active_error)`.
+    pub fn drain_completed(
+        &mut self,
+        pinned: Option<&Path>,
+    ) -> (bool, Vec<Arc<RenderImage>>, Option<(PathBuf, String)>) {
+        let full_batch: Vec<FullLoadResult> = {
+            let mut lock = self.done_full.lock();
+            std::mem::take(&mut *lock)
+        };
+        let thumb_batch: Vec<ThumbLoadResult> = {
+            let mut lock = self.done_thumb.lock();
+            std::mem::take(&mut *lock)
+        };
+
+        let mut updated = false;
+        let mut evicted = Vec::new();
+        let mut error: Option<(PathBuf, String)> = None;
+
+        for item in full_batch {
+            self.in_flight_full.remove(&item.path);
+            match item.result {
+                Ok(decoded) => {
+                    updated = true;
+                    let sz = decoded.byte_size;
+                    // Reuse decoded full-res pixels for the filmstrip thumbnail with zero extra I/O.
+                    if !self.thumbnails.contains_key(&item.path) {
+                        if let Some(timg) = thumbnail_from_decoded(&decoded, 128) {
+                            self.thumbnails.insert(item.path.clone(), timg);
+                            self.thumb_order.retain(|p| p != &item.path);
+                            self.thumb_order.push_back(item.path.clone());
+                        }
+                    }
+                    if let Some(prev) = self.entries.insert(item.path.clone(), decoded) {
+                        self.current_bytes = self.current_bytes.saturating_sub(prev.byte_size);
+                        evicted.push(prev.render_image);
+                    }
+                    self.current_bytes = self.current_bytes.saturating_add(sz);
+                    self.touch_lru(&item.path);
+                }
+                Err(msg) if msg == "__stale__" => {}
+                Err(msg) => {
+                    if pinned == Some(item.path.as_path()) {
+                        error = Some((item.path, msg));
+                        updated = true;
+                    }
+                }
+            }
+        }
+
+        while self.current_bytes > self.max_bytes && self.lru_order.len() > 1 {
+            let candidate = self
+                .lru_order
+                .iter()
+                .find(|p| pinned != Some(p.as_path()))
+                .cloned();
+            let Some(victim) = candidate else {
+                break;
+            };
+            self.lru_order.retain(|p| p != &victim);
+            if let Some(old) = self.entries.remove(&victim) {
+                self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
+                evicted.push(old.render_image);
+            }
+        }
+
+        for item in thumb_batch {
+            self.in_flight_thumb.remove(&item.path);
+            if let Some(img) = item.image {
+                updated = true;
+                self.failed_thumbs.remove(&item.path);
+                if let Some(prev) = self.thumbnails.insert(item.path.clone(), img) {
+                    evicted.push(prev);
+                }
+                self.thumb_order.retain(|p| p != &item.path);
+                self.thumb_order.push_back(item.path);
+            } else {
+                self.failed_thumbs.insert(item.path);
+            }
+        }
+
+        while self.thumb_order.len() > self.max_thumbs {
+            if let Some(victim) = self.thumb_order.pop_front() {
+                if let Some(old) = self.thumbnails.remove(&victim) {
+                    evicted.push(old);
+                }
+            }
+        }
+
+        (updated, evicted, error)
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        !self.in_flight_full.is_empty() || !self.in_flight_thumb.is_empty()
+    }
+
+    pub fn has_pending_done(&self) -> bool {
+        !self.done_full.lock().is_empty() || !self.done_thumb.lock().is_empty()
+    }
+
+    fn touch_lru(&mut self, path: &Path) {
+        self.lru_order.retain(|p| p != path);
+        self.lru_order.push_back(path.to_path_buf());
+    }
+}
+
+impl Drop for ImageCacheManager {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.full_queue;
+            lock.lock().shutdown = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*self.thumb_queue;
+            lock.lock().1 = true;
+            cv.notify_all();
+        }
+    }
+}

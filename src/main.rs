@@ -1,0 +1,50 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod cache;
+mod config;
+mod decoder;
+mod folder;
+mod metadata;
+mod theme;
+mod ui;
+mod viewport;
+
+use app::LumeView;
+use config::AppConfig;
+use gpui::{
+    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowOptions, px, size,
+};
+use gpui_platform::application;
+use std::path::PathBuf;
+
+fn main() {
+    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let cfg = AppConfig::load();
+    let win_w = cfg.window_width.clamp(640.0, 3840.0);
+    let win_h = cfg.window_height.clamp(420.0, 2160.0);
+
+    application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("LumeView".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            window_min_size: Some(size(px(560.0), px(380.0))),
+            focus: true,
+            ..Default::default()
+        };
+
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| LumeView::new(initial_path.clone(), window, cx))
+        })
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+}
