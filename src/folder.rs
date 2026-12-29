@@ -11,6 +11,20 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "hdr", "exr", "svg", "svgz", "jxl",
 ];
 
+/// Supported video extensions (lowercase, without leading dot).
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "mts", "m2ts",
+    "3gp", "ogv",
+];
+
+/// High-level media category for a directory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaKind {
+    #[default]
+    Image,
+    Video,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SortBy {
     #[default]
@@ -50,6 +64,22 @@ pub struct ImageEntry {
     pub modified: Option<SystemTime>,
 }
 
+impl ImageEntry {
+    /// Returns the media kind inferred from the pre-lowercased extension (`self.ext`), with zero allocation.
+    pub fn kind(&self) -> MediaKind {
+        if VIDEO_EXTENSIONS.contains(&self.ext.as_str()) {
+            MediaKind::Video
+        } else {
+            MediaKind::Image
+        }
+    }
+
+    /// Returns `true` if this entry is a supported video file.
+    pub fn is_video(&self) -> bool {
+        self.kind() == MediaKind::Video
+    }
+}
+
 pub fn is_supported_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -58,7 +88,31 @@ pub fn is_supported_image(path: &Path) -> bool {
     SUPPORTED_EXTENSIONS.contains(&lower.as_str())
 }
 
-/// Scans `dir` for supported image files (non-recursive) and sorts them.
+pub fn is_supported_video(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    VIDEO_EXTENSIONS.contains(&lower.as_str())
+}
+
+pub fn media_kind(path: &Path) -> Option<MediaKind> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    let lower = ext.to_ascii_lowercase();
+    if SUPPORTED_EXTENSIONS.contains(&lower.as_str()) {
+        Some(MediaKind::Image)
+    } else if VIDEO_EXTENSIONS.contains(&lower.as_str()) {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
+}
+
+pub fn is_supported_media(path: &Path) -> bool {
+    media_kind(path).is_some()
+}
+
+/// Scans `dir` for supported image and video files (non-recursive) and sorts them.
 pub fn scan_directory(dir: &Path, sort_by: SortBy, desc: bool) -> Vec<ImageEntry> {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return Vec::new();
@@ -67,7 +121,7 @@ pub fn scan_directory(dir: &Path, sort_by: SortBy, desc: bool) -> Vec<ImageEntry
     let mut entries = Vec::new();
     for item in read_dir.flatten() {
         let path = item.path();
-        if !is_supported_image(&path) {
+        if !is_supported_media(&path) {
             continue;
         }
         let Ok(meta) = item.metadata() else {
@@ -224,5 +278,61 @@ mod tests {
         assert!(is_supported_image(Path::new("vector.svgz")));
         assert!(is_supported_image(Path::new("nextgen.jxl")));
         assert!(!is_supported_image(Path::new("notes.txt")));
+        assert!(!is_supported_image(Path::new("clip.mp4")));
+    }
+
+    #[test]
+    fn video_and_media_helpers_classify_entries() {
+        for ext in VIDEO_EXTENSIONS {
+            let p = format!("C:\\clips\\sample.{}", ext.to_ascii_uppercase());
+            assert!(is_supported_video(Path::new(&p)), "missing video ext: {ext}");
+            assert_eq!(media_kind(Path::new(&p)), Some(MediaKind::Video));
+            assert!(is_supported_media(Path::new(&p)));
+            assert!(!is_supported_image(Path::new(&p)));
+        }
+        assert_eq!(media_kind(Path::new("photo.png")), Some(MediaKind::Image));
+        assert_eq!(media_kind(Path::new("readme.md")), None);
+        assert!(!is_supported_media(Path::new("readme.md")));
+
+        let video_entry = ImageEntry {
+            path: PathBuf::from("demo.MP4"),
+            name: "demo.MP4".to_string(),
+            name_lower: "demo.mp4".to_string(),
+            ext: "mp4".to_string(),
+            size_bytes: 42,
+            modified: None,
+        };
+        assert_eq!(video_entry.kind(), MediaKind::Video);
+        assert!(video_entry.is_video());
+
+        let img_entry = ImageEntry {
+            path: PathBuf::from("demo.png"),
+            name: "demo.png".to_string(),
+            name_lower: "demo.png".to_string(),
+            ext: "png".to_string(),
+            size_bytes: 42,
+            modified: None,
+        };
+        assert_eq!(img_entry.kind(), MediaKind::Image);
+        assert!(!img_entry.is_video());
+    }
+
+    #[test]
+    fn scan_directory_includes_images_and_videos() {
+        let dir = std::env::temp_dir().join(format!("lumeview-folder-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.png"), b"img").unwrap();
+        fs::write(dir.join("b.mp4"), b"vid").unwrap();
+        fs::write(dir.join("c.txt"), b"txt").unwrap();
+
+        let entries = scan_directory(&dir, SortBy::Name, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a.png");
+        assert_eq!(entries[0].kind(), MediaKind::Image);
+        assert_eq!(entries[1].name, "b.mp4");
+        assert_eq!(entries[1].kind(), MediaKind::Video);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

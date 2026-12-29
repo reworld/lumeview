@@ -8,6 +8,7 @@ mod folder;
 mod metadata;
 mod theme;
 mod ui;
+mod video;
 mod viewport;
 
 use app::LumeView;
