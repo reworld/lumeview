@@ -215,6 +215,11 @@ impl ImageCacheManager {
         None
     }
 
+    /// Reads a cached decoded image without mutating LRU order (avoids per-frame `VecDeque::retain` during drags).
+    pub fn peek(&self, path: &Path) -> Option<DecodedImage> {
+        self.entries.get(path).cloned()
+    }
+
     pub fn get_thumb(&self, path: &Path) -> Option<Arc<RenderImage>> {
         self.thumbnails.get(path).cloned()
     }

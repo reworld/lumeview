@@ -20,7 +20,8 @@ use crate::viewport::{Viewport, ZoomMode};
 use gpui::{
     ClipboardItem, Context, ExternalPaths, FocusHandle, Image, ImageFormat, IntoElement,
     KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, Window,
+    PathPromptOptions, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
+    UniformListScrollHandle, Window,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,7 @@ pub struct LumeView {
 
     pub gallery_scroll_offset: f32,
     pub folder_tree: FolderTreeState,
+    pub folder_tree_scroll_handle: UniformListScrollHandle,
     pub folder_tree_resizing: bool,
     pub folder_tree_resize_start_x: f32,
     pub folder_tree_resize_start_width: f32,
@@ -205,6 +207,7 @@ impl LumeView {
 
             gallery_scroll_offset: 0.0,
             folder_tree,
+            folder_tree_scroll_handle: UniformListScrollHandle::new(),
             folder_tree_resizing: false,
             folder_tree_resize_start_x: 0.0,
             folder_tree_resize_start_width,
@@ -863,6 +866,8 @@ impl LumeView {
             return;
         }
         self.folder_tree_resizing = true;
+        self.dragging = false;
+        self.compare_dragging = false;
         self.folder_tree_resize_start_x = f32::from(event.position.x);
         self.folder_tree_resize_start_width = self.config.folder_tree_width;
         cx.stop_propagation();
@@ -875,6 +880,11 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         if !self.folder_tree_resizing {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.folder_tree_resizing = false;
+            self.config.save();
             return;
         }
         let dx = f32::from(event.position.x) - self.folder_tree_resize_start_x;
@@ -903,6 +913,71 @@ impl LumeView {
         if self.folder_tree_resizing {
             self.folder_tree_resizing = false;
             self.config.save();
+        }
+    }
+
+    /// Global mouse-move handler on the root container: keeps active drags alive across
+    /// panel boundaries and immediately releases any drag if the left button is no longer held.
+    pub fn handle_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_held = event.pressed_button == Some(MouseButton::Left);
+        if !left_held {
+            let mut changed = false;
+            if self.folder_tree_resizing {
+                self.folder_tree_resizing = false;
+                self.config.save();
+                changed = true;
+            }
+            if self.dragging {
+                self.dragging = false;
+                changed = true;
+            }
+            if self.compare_dragging {
+                self.compare_dragging = false;
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        if self.folder_tree_resizing {
+            self.handle_tree_resize_move(event, window, cx);
+        } else if self.compare_dragging {
+            self.handle_compare_mouse_move(event, window, cx);
+        } else if self.dragging {
+            self.handle_canvas_mouse_move(event, window, cx);
+        }
+    }
+
+    /// Global mouse-up handler on the root container so releasing outside the canvas
+    /// never leaves an image stuck following the cursor.
+    pub fn handle_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.folder_tree_resizing {
+            self.folder_tree_resizing = false;
+            self.config.save();
+            changed = true;
+        }
+        if self.dragging {
+            self.dragging = false;
+            changed = true;
+        }
+        if self.compare_dragging {
+            self.compare_dragging = false;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -2329,16 +2404,25 @@ impl LumeView {
         if !self.compare_dragging {
             return;
         }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.compare_dragging = false;
+            cx.notify();
+            return;
+        }
         let dx = f32::from(event.position.x) - self.compare_drag_start_pos.0;
         let dy = f32::from(event.position.y) - self.compare_drag_start_pos.1;
+        let mut changed = false;
         match self.compare_view_mode {
             CompareViewMode::Collage => {
                 let (vw, vh) = self.compare_viewport_size;
                 let lw = self.compare_last_layout.canvas_w;
                 let lh = self.compare_last_layout.canvas_h;
+                let prev = (self.compare_viewport.pan_x, self.compare_viewport.pan_y);
                 self.compare_viewport.pan_x = self.compare_drag_start_pan.0 + dx;
                 self.compare_viewport.pan_y = self.compare_drag_start_pan.1 + dy;
                 self.compare_viewport.clamp_pan(vw, vh, lw, lh);
+                changed = (self.compare_viewport.pan_x - prev.0).abs() >= 0.25
+                    || (self.compare_viewport.pan_y - prev.1).abs() >= 0.25;
             }
             CompareViewMode::SyncedTile => {
                 let (bw, bh) = self
@@ -2351,22 +2435,30 @@ impl LumeView {
                     ));
                 let ref_w = (bw * self.compare_synced_zoom).max(64.0);
                 let ref_h = (bh * self.compare_synced_zoom).max(64.0);
-                self.compare_synced_pan = (
+                let next = (
                     (self.compare_drag_start_pan.0 + dx / ref_w).clamp(-0.5, 0.5),
                     (self.compare_drag_start_pan.1 + dy / ref_h).clamp(-0.5, 0.5),
                 );
+                changed = (next.0 - self.compare_synced_pan.0).abs() >= 0.0005
+                    || (next.1 - self.compare_synced_pan.1).abs() >= 0.0005;
+                self.compare_synced_pan = next;
             }
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn handle_compare_mouse_up(
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.compare_dragging = false;
+        if self.compare_dragging {
+            self.compare_dragging = false;
+            cx.notify();
+        }
     }
 
     pub fn handle_compare_scroll(
@@ -3131,9 +3223,14 @@ impl LumeView {
             return;
         }
 
+        if matches!(self.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
+            self.dragging = false;
+            return;
+        }
         self.dragging = true;
         self.drag_start_pos = (f32::from(event.position.x), f32::from(event.position.y));
         self.drag_start_pan = (self.viewport.pan_x, self.viewport.pan_y);
+        cx.notify();
     }
 
     pub fn handle_canvas_mouse_move(
@@ -3153,7 +3250,17 @@ impl LumeView {
         }
 
         if self.dragging {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.dragging = false;
+                cx.notify();
+                return;
+            }
             if let Some((_, w, h)) = self.displayed_image() {
+                if matches!(self.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
+                    self.dragging = false;
+                    cx.notify();
+                    return;
+                }
                 let dx = f32::from(event.position.x) - self.drag_start_pos.0;
                 let dy = f32::from(event.position.y) - self.drag_start_pos.1;
                 let (vw, vh) = self.viewport_size;
@@ -3165,14 +3272,20 @@ impl LumeView {
                     self.device_scale,
                     self.canvas_padding(),
                 );
-                if !matches!(self.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
-                    self.viewport.mode = ZoomMode::Manual;
-                    self.viewport.scale = scale;
-                    self.viewport.pan_x = self.drag_start_pan.0 + dx;
-                    self.viewport.pan_y = self.drag_start_pan.1 + dy;
-                    self.viewport.clamp_pan(vw, vh, dw, dh);
+                let prev_px = self.viewport.pan_x;
+                let prev_py = self.viewport.pan_y;
+                self.viewport.mode = ZoomMode::Manual;
+                self.viewport.scale = scale;
+                self.viewport.pan_x = self.drag_start_pan.0 + dx;
+                self.viewport.pan_y = self.drag_start_pan.1 + dy;
+                self.viewport.clamp_pan(vw, vh, dw, dh);
+                if (self.viewport.pan_x - prev_px).abs() >= 0.25
+                    || (self.viewport.pan_y - prev_py).abs() >= 0.25
+                {
                     cx.notify();
                 }
+            } else {
+                self.dragging = false;
             }
         }
     }
@@ -3181,9 +3294,12 @@ impl LumeView {
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.dragging = false;
+        if self.dragging {
+            self.dragging = false;
+            cx.notify();
+        }
     }
 
     pub fn handle_canvas_scroll(

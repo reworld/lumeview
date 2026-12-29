@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const MAX_TREE_DEPTH: usize = 16;
@@ -47,8 +48,8 @@ pub struct FolderTreeState {
     pub sort_by: FolderSortBy,
     pub sort_desc: bool,
     children_cache: HashMap<PathBuf, Vec<FolderNode>>,
-    /// Cached visible rows, invalidated whenever root, expansion, sort, or cache changes.
-    cached_rows: Vec<FlatFolderRow>,
+    /// Cached visible rows wrapped in `Arc` for O(1) virtualized list sharing across drag frames.
+    cached_rows: Arc<Vec<FlatFolderRow>>,
     rows_dirty: bool,
 }
 
@@ -68,7 +69,7 @@ impl FolderTreeState {
             sort_by: FolderSortBy::Name,
             sort_desc: false,
             children_cache: HashMap::new(),
-            cached_rows: Vec::new(),
+            cached_rows: Arc::new(Vec::new()),
             rows_dirty: true,
         }
     }
@@ -211,11 +212,20 @@ impl FolderTreeState {
     }
 
     /// Returns a slice of flattened visible rows, recomputing only when dirty.
+    #[cfg(test)]
     pub fn visible_rows(&mut self) -> &[FlatFolderRow] {
         if self.rows_dirty {
             self.rebuild_rows();
         }
-        &self.cached_rows
+        self.cached_rows.as_slice()
+    }
+
+    /// Returns a cheaply clonable `Arc` snapshot of flattened visible rows (rebuilt only when dirty).
+    pub fn visible_rows_arc(&mut self) -> Arc<Vec<FlatFolderRow>> {
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        Arc::clone(&self.cached_rows)
     }
 
     fn load_children_if_needed(&mut self, dir: &Path) {
@@ -255,7 +265,7 @@ impl FolderTreeState {
             }
         }
 
-        self.cached_rows = out;
+        self.cached_rows = Arc::new(out);
         self.rows_dirty = false;
     }
 

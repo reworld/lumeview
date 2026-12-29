@@ -8,6 +8,7 @@ use gpui::{
     BorderStyle, Bounds, Context, Corners, CursorStyle, Div, Edges, ElementId, ExternalPaths,
     FontWeight, MouseButton, ObjectFit, Pixels, RenderImage, Rgba, Window, WindowControlArea,
     canvas, checkerboard, div, img, outline, point, prelude::*, px, quad, rgb, rgba, size,
+    uniform_list,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -331,8 +332,8 @@ pub fn render_root(
         .text_sm()
         .overflow_hidden()
         .on_key_down(cx.listener(LumeView::handle_key_down))
-        .on_mouse_move(cx.listener(LumeView::handle_tree_resize_move))
-        .on_mouse_up(MouseButton::Left, cx.listener(LumeView::handle_tree_resize_end))
+        .on_mouse_move(cx.listener(LumeView::handle_root_mouse_move))
+        .on_mouse_up(MouseButton::Left, cx.listener(LumeView::handle_root_mouse_up))
         .on_drop::<ExternalPaths>(cx.listener(LumeView::handle_external_drop))
         .when(show_chrome, |el| {
             el.child(render_titlebar(this, p, liquid_glass, window, cx))
@@ -1064,18 +1065,26 @@ fn render_viewport_canvas(
             canvas(
                 move |bounds, _window, cx| {
                     entity.update(cx, |this, _| {
-                        this.viewport_origin = bounds.origin;
-                        this.viewport_size =
+                        let new_size =
                             (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        if let Some((w, h)) = displayed_dims {
-                            this.last_rect = viewport.compute_rect(
-                                f32::from(bounds.size.width),
-                                f32::from(bounds.size.height),
+                        let new_rect = displayed_dims.map(|(w, h)| {
+                            viewport.compute_rect(
+                                new_size.0,
+                                new_size.1,
                                 w,
                                 h,
                                 device_scale,
                                 padding,
-                            );
+                            )
+                        });
+                        if this.viewport_origin != bounds.origin {
+                            this.viewport_origin = bounds.origin;
+                        }
+                        if this.viewport_size != new_size {
+                            this.viewport_size = new_size;
+                        }
+                        if let Some(rect) = new_rect {
+                            this.last_rect = rect;
                         }
                     });
                     bounds
@@ -1675,7 +1684,9 @@ fn render_folder_tree(
     let tree_sort_by = this.config.folder_tree_sort_by;
     let tree_sort_desc = this.config.folder_tree_sort_desc;
     let active_dir = this.current_dir.clone();
-    let rows = this.folder_tree.visible_rows().to_vec();
+    let rows = this.folder_tree.visible_rows_arc();
+    let row_count = rows.len();
+    let view = cx.entity().clone();
 
     let tree_sort_btn = |id: &'static str, s: FolderSortBy, base: &'static str| {
         let active = tree_sort_by == s;
@@ -1791,102 +1802,123 @@ fn render_folder_tree(
         )
         .child(
             div()
-                .id("folder-tree-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .py(px(4.0))
-                .flex()
-                .flex_col()
-                .children(rows.into_iter().enumerate().map(|(idx, row)| {
-                    let is_active = active_dir.as_deref() == Some(row.path.as_path());
-                    let indent = (row.depth as f32 * 14.0).min(168.0) + 4.0;
-                    let expand_path = row.path.clone();
-                    let select_path = row.path.clone();
-                    let chevron = if !row.has_subdirs {
-                        ""
-                    } else if row.expanded {
-                        "▾"
-                    } else {
-                        "▸"
-                    };
-
-                    div()
-                        .id(ElementId::named_usize("ft-row", idx))
-                        .h(px(24.0))
-                        .w_full()
-                        .flex_none()
-                        .relative()
-                        .pl(px(indent))
-                        .pr(px(8.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .bg(if is_active {
-                            p.surface_active
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| {
-                            if is_active {
-                                s.bg(p.surface_active)
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    uniform_list("folder-tree-list", row_count, move |range, _window, _cx| {
+                        let mut out = Vec::with_capacity(range.len());
+                        for idx in range {
+                            let row = &rows[idx];
+                            let is_active = active_dir.as_deref() == Some(row.path.as_path());
+                            let indent = (row.depth as f32 * 14.0).min(168.0) + 4.0;
+                            let expand_path = row.path.clone();
+                            let select_path = row.path.clone();
+                            let chevron = if !row.has_subdirs {
+                                ""
+                            } else if row.expanded {
+                                "▾"
                             } else {
-                                s.bg(p.surface_hover)
-                            }
-                        })
-                        .on_click(cx.listener(move |t, _, w, cx| {
-                            t.folder_tree_select(select_path.clone(), w, cx);
-                        }))
-                        .when(is_active, |el| {
-                            el.child(
+                                "▸"
+                            };
+                            let view_sel = view.clone();
+                            let view_exp = view.clone();
+
+                            out.push(
                                 div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(3.0))
-                                    .bottom(px(3.0))
-                                    .w(px(2.0))
-                                    .bg(p.accent),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id(ElementId::named_usize("ft-exp", idx))
-                                .w(px(16.0))
-                                .h(px(20.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.0))
-                                .text_xs()
-                                .text_color(p.text_dim)
-                                .when(row.has_subdirs, |el| {
-                                    el.hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                        .on_click(cx.listener(move |t, _, _, cx| {
-                                            cx.stop_propagation();
-                                            t.folder_tree_toggle_expand(expand_path.clone(), cx);
-                                        }))
-                                })
-                                .child(chevron),
-                        )
-                        .child(folder_glyph(p, row.is_drive))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active { p.text } else { p.text_muted })
-                                .truncate()
-                                .child(row.name),
-                        )
-                })),
+                                    .id(ElementId::named_usize("ft-row", idx))
+                                    .h(px(24.0))
+                                    .w_full()
+                                    .relative()
+                                    .pl(px(indent))
+                                    .pr(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .bg(if is_active {
+                                        p.surface_active
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        if is_active {
+                                            s.bg(p.surface_active)
+                                        } else {
+                                            s.bg(p.surface_hover)
+                                        }
+                                    })
+                                    .on_click(move |_, w, cx| {
+                                        let pth = select_path.clone();
+                                        view_sel.update(cx, |t, cx| {
+                                            t.folder_tree_select(pth, w, cx);
+                                        });
+                                    })
+                                    .when(is_active, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(3.0))
+                                                .bottom(px(3.0))
+                                                .w(px(2.0))
+                                                .bg(p.accent),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(ElementId::named_usize("ft-exp", idx))
+                                            .w(px(16.0))
+                                            .h(px(20.0))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(3.0))
+                                            .text_xs()
+                                            .text_color(p.text_dim)
+                                            .when(row.has_subdirs, |el| {
+                                                el.hover(move |s| {
+                                                    s.bg(p.surface_hover).text_color(p.text)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let pth = expand_path.clone();
+                                                    view_exp.update(cx, |t, cx| {
+                                                        t.folder_tree_toggle_expand(pth, cx);
+                                                    });
+                                                })
+                                            })
+                                            .child(chevron),
+                                    )
+                                    .child(folder_glyph(p, row.is_drive))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active {
+                                                p.text
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .truncate()
+                                            .child(row.name.clone()),
+                                    ),
+                            );
+                        }
+                        out
+                    })
+                    .track_scroll(&this.folder_tree_scroll_handle)
+                    .size_full(),
+                ),
         )
 }
 
@@ -2053,7 +2085,7 @@ fn render_filter_sort_bar(
     let cur_ext = this.ext_filter.clone();
     let cur_sort = this.config.sort_by;
     let sort_desc = this.config.sort_desc;
-    let ext_items = this.ext_summary.clone();
+    let ext_items = &this.ext_summary;
 
     let scope_btn = |id: &'static str, f: MediaFilter| {
         let active = cur_ext.is_none() && cur_filter == f;
@@ -2128,7 +2160,7 @@ fn render_filter_sort_bar(
                             p,
                             cx.listener(|t, _, w, cx| t.set_ext_filter(None, w, cx)),
                         ))
-                        .children(ext_items.into_iter().enumerate().map(|(idx, (ext, cnt))| {
+                        .children(ext_items.iter().enumerate().map(|(idx, (ext, cnt))| {
                             let active = cur_ext.as_deref() == Some(ext.as_str());
                             let label = format!("{} {cnt}", ext.to_ascii_uppercase());
                             let ext_for_click = ext.clone();
@@ -2524,7 +2556,7 @@ fn render_gallery_strip(
         let compare_idx = this.compare_selection.index_of(&entry.path);
         let is_compared = compare_idx.is_some();
         let thumb: Option<Arc<RenderImage>> = this.cache.get_thumb(&entry.path);
-        if thumb.is_none() {
+        if thumb.is_none() && !this.dragging && !this.compare_dragging {
             this.cache.request_thumb(&entry.path);
         }
         let ext_label = if thumb.is_none() {

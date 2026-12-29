@@ -84,7 +84,7 @@ pub fn render_compare_view(
                 image,
                 error: err,
             });
-        } else if let Some(decoded) = this.cache.get(&path) {
+        } else if let Some(decoded) = this.cache.peek(&path) {
             let is_anim = decoded.meta.is_animated;
             let is_gif = path
                 .extension()
