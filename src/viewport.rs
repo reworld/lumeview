@@ -190,4 +190,22 @@ mod tests {
         assert!(((cx - x1) / w1 - u0).abs() < 1e-3);
         assert!(((cy - y1) / h1 - v0).abs() < 1e-3);
     }
+
+    #[test]
+    fn autofit_double_click_to_actual_anchors_clicked_point() {
+        let mut vp = Viewport::default();
+        let (x0, y0, w0, h0, s0) = vp.compute_rect(1000.0, 800.0, 4000, 3000, 1.0, 20.0);
+        assert!(s0 < 0.5);
+        // Click near top-left quarter of the fitted image.
+        let cx = x0 + w0 * 0.25;
+        let cy = y0 + h0 * 0.30;
+        let u0 = (cx - x0) / w0;
+        let v0 = (cy - y0) / h0;
+
+        vp.zoom_at(1.0 / s0, cx, cy, 1000.0, 800.0, 4000, 3000, 1.0, 20.0);
+        let (x1, y1, w1, h1, s1) = vp.compute_rect(1000.0, 800.0, 4000, 3000, 1.0, 20.0);
+        assert!((s1 - 1.0).abs() < 1e-4);
+        assert!(((cx - x1) / w1 - u0).abs() < 1e-3);
+        assert!(((cy - y1) / h1 - v0).abs() < 1e-3);
+    }
 }

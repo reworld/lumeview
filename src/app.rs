@@ -2654,16 +2654,49 @@ impl LumeView {
         if self.show_clean_mode { 0.0 } else { 20.0 }
     }
 
-    pub fn toggle_fit_actual(&mut self, cx: &mut Context<Self>) {
-        if self.viewport.mode == ZoomMode::ActualSize
-            || (self.viewport.mode == ZoomMode::Manual && (self.viewport.scale - 1.0).abs() < 0.02)
-        {
+    pub fn toggle_fit_actual(&mut self, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let is_zoomed_in = self.viewport.mode == ZoomMode::ActualSize
+            || (self.viewport.mode == ZoomMode::Manual && self.viewport.scale >= 0.98);
+        if is_zoomed_in {
             self.set_zoom_mode(ZoomMode::AutoFit, cx);
             self.show_toast("自动适应", cx);
-        } else {
-            self.set_zoom_mode(ZoomMode::ActualSize, cx);
-            self.show_toast("原始大小 (100%)", cx);
+            return;
         }
+
+        let Some((_, w, h)) = self.displayed_image() else {
+            return;
+        };
+        let (vw, vh) = self.viewport_size;
+        let padding = self.canvas_padding();
+        let (_, _, _, _, old_scale) =
+            self.viewport
+                .compute_rect(vw, vh, w, h, self.device_scale, padding);
+        if old_scale <= 0.0 {
+            return;
+        }
+        // Zoom to 100% (1:1 device pixels); if already at/near 100% (small image), zoom to 200%.
+        let target_scale = if old_scale < 0.98 { 1.0 } else { 2.0 };
+        let (ax, ay) = anchor.unwrap_or((vw * 0.5, vh * 0.5));
+        self.viewport.zoom_at(
+            target_scale / old_scale,
+            ax,
+            ay,
+            vw,
+            vh,
+            w,
+            h,
+            self.device_scale,
+            padding,
+        );
+        self.show_toast(
+            if (target_scale - 1.0).abs() < 0.01 {
+                "原始大小 (100%)"
+            } else {
+                "放大 (200%)"
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn toggle_lock_zoom(&mut self, cx: &mut Context<Self>) {
@@ -3219,7 +3252,7 @@ impl LumeView {
         }
 
         if event.click_count >= 2 {
-            self.toggle_fit_actual(cx);
+            self.toggle_fit_actual(Some((vx, vy)), cx);
             return;
         }
 
