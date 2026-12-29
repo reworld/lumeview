@@ -1881,6 +1881,23 @@ fn render_empty_folder_state(
                                 .child("打开其他文件夹"),
                         )
                         .when(
+                            !this.config.show_raw && this.all_entries.iter().any(|e| e.is_raw()),
+                            |el| {
+                                el.child(glass_pill_btn_accent(
+                                    "empty-dir-show-raw",
+                                    "显示 RAW",
+                                    true,
+                                    true,
+                                    p,
+                                    p.accent,
+                                    liquid_glass,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.toggle_show_raw(w, cx);
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(
                             this.ext_filter.is_some()
                                 || this.config.media_filter != MediaFilter::All
                                 || this.favorites_only,
@@ -2403,6 +2420,8 @@ fn render_filter_sort_bar(
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let cur_filter = this.config.media_filter;
+    let show_raw = this.config.show_raw;
+    let has_raw = this.all_entries.iter().any(|e| e.is_raw());
     let fav_only = this.favorites_only;
     let fav_count = this.current_dir_fav_count;
     let cur_ext = this.ext_filter.clone();
@@ -2466,6 +2485,15 @@ fn render_filter_sort_bar(
                 .child(scope_btn("flt-img", MediaFilter::ImagesOnly))
                 .child(scope_btn("flt-raw", MediaFilter::RawOnly))
                 .child(scope_btn("flt-vid", MediaFilter::VideosOnly))
+                .when(has_raw || show_raw, |el| {
+                    el.child(filter_chip(
+                        "flt-show-raw",
+                        "含RAW",
+                        show_raw,
+                        p,
+                        cx.listener(|t, _, w, cx| t.toggle_show_raw(w, cx)),
+                    ))
+                })
                 .child(filter_chip(
                     "flt-fav",
                     if fav_count > 0 {

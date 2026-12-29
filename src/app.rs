@@ -9,7 +9,7 @@ use crate::decoder::{
     sample_bgra_frame, save_frame_to_path,
 };
 use crate::folder::{
-    ImageEntry, MediaFilter, SortBy, filter_and_sort_entries, is_supported_media,
+    ImageEntry, MediaFilter, SortBy, filter_and_sort_entries, is_supported_media, is_supported_raw,
     is_supported_video, scan_directory, sort_entries, summarize_extensions,
 };
 use crate::file_assoc;
@@ -393,10 +393,13 @@ impl LumeView {
                 self.ext_filter = None;
                 self.favorites_only = false;
                 self.config.media_filter = MediaFilter::All;
+                if media_paths.iter().any(|p| is_supported_raw(p)) {
+                    self.config.show_raw = true;
+                }
                 self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
                 self.ext_summary = summarize_extensions(&self.all_entries);
                 self.refresh_fav_count();
-                self.entries = self.all_entries.clone();
+                self.entries = self.compute_filtered_entries();
                 self.current_index = self.entries.iter().position(|e| e.path == media_paths[0]);
                 if let Some(idx) = self.current_index {
                     self.request_visible_thumbs(idx);
@@ -455,6 +458,9 @@ impl LumeView {
         // If the explicitly opened file is hidden by the active filter, relax the filter so it opens cleanly.
         if is_supported_media(&path) && !self.entries.iter().any(|e| e.path == path) {
             self.config.media_filter = MediaFilter::All;
+            if is_supported_raw(&path) {
+                self.config.show_raw = true;
+            }
             self.ext_filter = None;
             self.favorites_only = false;
             self.entries = self.compute_filtered_entries();
@@ -597,6 +603,7 @@ impl LumeView {
         let mut list = filter_and_sort_entries(
             &self.all_entries,
             self.config.media_filter,
+            self.config.show_raw,
             self.ext_filter.as_deref(),
             self.config.sort_by,
             self.config.sort_desc,
@@ -652,6 +659,24 @@ impl LumeView {
         );
     }
 
+    pub fn toggle_show_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_path = self.current_entry().map(|e| e.path.clone());
+        self.config.show_raw = !self.config.show_raw;
+        if !self.config.show_raw && self.config.media_filter == MediaFilter::RawOnly {
+            self.config.media_filter = MediaFilter::All;
+        }
+        self.config.save();
+        self.apply_entries_filter(cur_path, window, cx);
+        self.show_toast(
+            if self.config.show_raw {
+                "已显示 RAW 文件"
+            } else {
+                "已隐藏 RAW 文件"
+            },
+            cx,
+        );
+    }
+
     pub fn reset_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cur_path = self.current_entry().map(|e| e.path.clone());
         self.config.media_filter = MediaFilter::All;
@@ -688,18 +713,31 @@ impl LumeView {
                     "此文件夹中没有找到支持的图片、RAW 或视频文件".to_string()
                 }
             } else {
-                let desc = if self.favorites_only {
-                    "仅收藏".to_string()
+                let raw_hidden = !self.config.show_raw && self.all_entries.iter().any(|e| e.is_raw());
+                if !self.favorites_only
+                    && self.ext_filter.is_none()
+                    && self.config.media_filter == MediaFilter::All
+                    && raw_hidden
+                {
+                    format!(
+                        "此文件夹仅包含 {} 个 RAW 文件（已默认隐藏 RAW，可点“显示 RAW”或“仅RAW”查看）",
+                        self.all_entries.len()
+                    )
                 } else {
-                    self.ext_filter
-                        .as_deref()
-                        .map(|e| e.to_ascii_uppercase())
-                        .unwrap_or_else(|| self.config.media_filter.label().to_string())
-                };
-                format!(
-                    "当前筛选（{desc}）下没有匹配文件，共 {} 项",
-                    self.all_entries.len()
-                )
+                    let desc = if self.favorites_only {
+                        "仅收藏".to_string()
+                    } else {
+                        self.ext_filter
+                            .as_deref()
+                            .map(|e| e.to_ascii_uppercase())
+                            .unwrap_or_else(|| self.config.media_filter.label().to_string())
+                    };
+                    let suffix = if raw_hidden { "，已默认隐藏 RAW" } else { "" };
+                    format!(
+                        "当前筛选（{desc}{suffix}）下没有匹配文件，共 {} 项",
+                        self.all_entries.len()
+                    )
+                }
             };
             self.folder_empty_message = Some(msg);
             self.update_window_title(window);

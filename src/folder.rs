@@ -203,25 +203,26 @@ pub fn scan_directory(dir: &Path, sort_by: SortBy, desc: bool) -> Vec<ImageEntry
     entries
 }
 
-/// Filters `all` by high-level `media_filter` and optional lowercased `ext_filter`, then sorts.
+/// Filters `all` by high-level `media_filter`, `show_raw`, and optional lowercased `ext_filter`, then sorts.
+/// Explicit `ext_filter` or `MediaFilter::RawOnly` bypasses `show_raw` so users can still inspect RAW on demand.
 pub fn filter_and_sort_entries(
     all: &[ImageEntry],
     media_filter: MediaFilter,
+    show_raw: bool,
     ext_filter: Option<&str>,
     sort_by: SortBy,
     desc: bool,
 ) -> Vec<ImageEntry> {
     let mut out: Vec<ImageEntry> = all
         .iter()
-        .filter(|e| match media_filter {
-            MediaFilter::All => true,
-            MediaFilter::ImagesOnly => e.is_any_image(),
-            MediaFilter::RawOnly => e.is_raw(),
-            MediaFilter::VideosOnly => e.is_video(),
-        })
         .filter(|e| match ext_filter {
             Some(ext) => e.ext == ext,
-            None => true,
+            None => match media_filter {
+                MediaFilter::All => show_raw || !e.is_raw(),
+                MediaFilter::ImagesOnly => e.is_any_image() && (show_raw || !e.is_raw()),
+                MediaFilter::RawOnly => e.is_raw(),
+                MediaFilter::VideosOnly => e.is_video(),
+            },
         })
         .cloned()
         .collect();
@@ -445,19 +446,41 @@ mod tests {
             mk("d.mp4", "mp4"),
         ];
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::ImagesOnly, None, SortBy::Name, false).len(),
+            filter_and_sort_entries(&all, MediaFilter::All, false, None, SortBy::Name, false).len(),
             3
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::RawOnly, None, SortBy::Name, false).len(),
+            filter_and_sort_entries(&all, MediaFilter::All, true, None, SortBy::Name, false).len(),
+            4
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::ImagesOnly, false, None, SortBy::Name, false)
+                .len(),
+            2
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::ImagesOnly, true, None, SortBy::Name, false)
+                .len(),
+            3
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::RawOnly, false, None, SortBy::Name, false)
+                .len(),
             1
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::VideosOnly, None, SortBy::Name, false).len(),
+            filter_and_sort_entries(&all, MediaFilter::VideosOnly, false, None, SortBy::Name, false)
+                .len(),
             1
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::All, Some("jpg"), SortBy::Name, false).len(),
+            filter_and_sort_entries(&all, MediaFilter::All, false, Some("arw"), SortBy::Name, false)
+                .len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::All, false, Some("jpg"), SortBy::Name, false)
+                .len(),
             2
         );
         let summary = summarize_extensions(&all);
