@@ -80,6 +80,7 @@ pub struct LumeView {
 
     pub show_help: bool,
     pub show_settings: bool,
+    pub show_toolbar_overflow: bool,
     pub file_assoc_registered: bool,
     pub file_assoc_include_raw: bool,
     pub file_assoc_include_video: bool,
@@ -198,6 +199,7 @@ impl LumeView {
 
             show_help: false,
             show_settings: false,
+            show_toolbar_overflow: false,
             file_assoc_registered,
             file_assoc_include_raw: true,
             file_assoc_include_video: false,
@@ -712,7 +714,17 @@ impl LumeView {
         self.show_settings = !self.show_settings;
         if self.show_settings {
             self.show_help = false;
+            self.show_toolbar_overflow = false;
             self.file_assoc_registered = file_assoc::is_registered();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_toolbar_overflow(&mut self, cx: &mut Context<Self>) {
+        self.show_toolbar_overflow = !self.show_toolbar_overflow;
+        if self.show_toolbar_overflow {
+            self.show_help = false;
+            self.show_settings = false;
         }
         cx.notify();
     }
@@ -2999,7 +3011,10 @@ impl LumeView {
         // Global shortcuts shared across normal and compare modes.
         match key {
             "escape" if plain => {
-                if self.show_settings {
+                if self.show_toolbar_overflow {
+                    self.show_toolbar_overflow = false;
+                    cx.notify();
+                } else if self.show_settings {
                     self.show_settings = false;
                     cx.notify();
                 } else if self.show_help {
