@@ -2,6 +2,7 @@
 
 mod app;
 mod cache;
+mod compare;
 mod config;
 mod decoder;
 mod folder;
