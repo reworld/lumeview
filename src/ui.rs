@@ -2,7 +2,8 @@ use crate::app::LumeView;
 use crate::compare::format_compare_time;
 use crate::folder::{MediaFilter, SortBy, format_file_size};
 use crate::folder_tree::FolderSortBy;
-use crate::theme::{CheckerMode, Palette};
+use crate::icons;
+use crate::theme::{CheckerMode, Palette, ThemeMode};
 use crate::viewport::ZoomMode;
 use gpui::{
     BorderStyle, Bounds, Context, Corners, CursorStyle, Div, Edges, ElementId, ExternalPaths,
@@ -122,7 +123,16 @@ pub(crate) fn glass_pill_btn_accent(
     } else {
         rgba(0x00000000)
     };
-    let hover_bg = if active { bg } else { p.surface_hover };
+    let hover_bg = if active {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.25,
+        }
+    } else {
+        p.surface_hover
+    };
 
     div()
         .id(id)
@@ -147,6 +157,70 @@ pub(crate) fn glass_pill_btn_accent(
                 .on_click(on_click)
         })
         .child(label.into())
+}
+
+pub(crate) fn glass_icon_btn(
+    id: &'static str,
+    svg_data: &'static [u8],
+    icon_size: f32,
+    tooltip_label: &'static str,
+    active: bool,
+    enabled: bool,
+    p: Palette,
+    accent: Rgba,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    let fg = if !enabled {
+        p.text_dim
+    } else if active {
+        accent
+    } else {
+        p.text
+    };
+    let bg = if active {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.16,
+        }
+    } else {
+        rgba(0x00000000)
+    };
+    let hover_bg = if active {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.25,
+        }
+    } else {
+        p.surface_hover
+    };
+
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(26.0))
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .text_color(fg)
+        .bg(bg)
+        .tooltip(icons::build_tooltip(
+            tooltip_label,
+            p.panel_bg,
+            p.border,
+            p.text,
+        ))
+        .when(enabled, move |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(on_click)
+        })
+        .child(icons::icon(svg_data, icon_size))
 }
 
 /// 2-quad GPU checkerboard using GPUI's native `checkerboard` shader primitive.
@@ -313,6 +387,7 @@ pub fn render_root(
             .is_some_and(|i| i.meta.is_animated);
     let show_chrome = !this.show_clean_mode;
     let win_w = f32::from(window.bounds().size.width).max(320.0);
+    let win_h = f32::from(window.bounds().size.height).max(240.0);
     this.last_window_width = win_w;
     let (tb_inline, tb_overflow, tb_left_offset) = if show_chrome && this.config.show_toolbar {
         compute_toolbar_overflow(this, win_w)
@@ -439,12 +514,6 @@ pub fn render_root(
                         .when_some(this.toast.clone(), |el, (msg, _, _)| {
                             el.child(render_toast(msg, toast_bottom, p, liquid_glass))
                         })
-                        .when(this.show_help, |el| {
-                            el.child(render_help_overlay(p, liquid_glass, cx))
-                        })
-                        .when(this.show_settings, |el| {
-                            el.child(render_settings_overlay(this, p, cx))
-                        })
                         .when(!this.compare_active && this.slideshow_active, |el| {
                             el.child(
                                 glass_bar_surface(div(), p, liquid_glass, 999.0, true, true)
@@ -479,16 +548,23 @@ pub fn render_root(
             el.child(render_toolbar_overflow_menu(
                 tb_overflow,
                 tb_left_offset,
+                win_h,
                 p,
                 cx,
             ))
+        })
+        .when(this.show_help, |el| {
+            el.child(render_help_overlay(p, liquid_glass, cx))
+        })
+        .when(this.show_settings, |el| {
+            el.child(render_settings_overlay(this, p, cx))
         })
 }
 
 fn render_titlebar(
     this: &LumeView,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     window: &Window,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
@@ -610,7 +686,7 @@ fn render_titlebar(
                 .items_center()
                 .child(win_ctrl_btn(
                     "win-min",
-                    "—",
+                    icons::WIN_MIN,
                     p,
                     false,
                     WindowControlArea::Min,
@@ -618,7 +694,11 @@ fn render_titlebar(
                 ))
                 .child(win_ctrl_btn(
                     "win-max",
-                    if is_max { "❐" } else { "□" },
+                    if is_max {
+                        icons::WIN_RESTORE
+                    } else {
+                        icons::WIN_MAX
+                    },
                     p,
                     false,
                     WindowControlArea::Max,
@@ -637,7 +717,7 @@ fn render_titlebar(
                 ))
                 .child(win_ctrl_btn(
                     "win-close",
-                    "×",
+                    icons::WIN_CLOSE,
                     p,
                     true,
                     WindowControlArea::Close,
@@ -648,7 +728,7 @@ fn render_titlebar(
 
 fn win_ctrl_btn(
     id: &'static str,
-    glyph: &'static str,
+    svg_data: &'static [u8],
     p: Palette,
     is_close: bool,
     area: WindowControlArea,
@@ -658,11 +738,10 @@ fn win_ctrl_btn(
         .id(id)
         .w(px(36.0))
         .h(px(28.0))
-        .rounded(px(7.0))
+        .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
-        .text_sm()
         .text_color(p.text_muted)
         .cursor_pointer()
         .window_control_area(area)
@@ -674,7 +753,7 @@ fn win_ctrl_btn(
             }
         })
         .on_click(on_click)
-        .child(glyph)
+        .child(icons::icon(svg_data, 13.0))
 }
 
 #[derive(Clone, Copy)]
@@ -936,10 +1015,16 @@ fn compute_toolbar_overflow(
         },
     ]);
 
-    // Conservative fixed widths for left/right groups so center buttons never clip mid-glyph.
-    let cmp_extra = if cmp_count > 0 { 28.0 } else { 0.0 };
-    let left_w = 376.0 + cmp_extra;
-    let right_w = 234.0;
+    // Actual compact widths after moving utility & nav controls to 26px crisp SVG icon buttons.
+    let cmp_extra = if cmp_count >= 10 {
+        31.0
+    } else if cmp_count > 0 {
+        24.0
+    } else {
+        0.0
+    };
+    let left_w = 353.0 + cmp_extra;
+    let right_w = 138.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
 
@@ -952,7 +1037,7 @@ fn compute_toolbar_overflow(
         return (items, Vec::new(), right_w + 18.0);
     }
 
-    let overflow_btn_w = 40.0;
+    let overflow_btn_w = 50.0;
     let budget = (avail - overflow_btn_w).max(0.0);
     let mut used = 0.0;
     let mut inline_anchor_w = 0.0;
@@ -983,8 +1068,7 @@ fn compute_toolbar_overflow(
     }
 
     // Approximate left edge of `tb-overflow-btn` (placed immediately after inline items).
-    let left_anchor_w = 328.0 + if cmp_count > 0 { 26.0 } else { 0.0 };
-    let left_offset = (10.0 + left_anchor_w + 17.0 + inline_anchor_w)
+    let left_offset = (10.0 + left_w + 13.0 + inline_anchor_w)
         .clamp(8.0, (window_w - 160.0).max(8.0));
 
     (inline, overflow, left_offset)
@@ -1042,32 +1126,38 @@ fn render_toolbar(
             cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
         ))
         .child(sep(p))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-prev",
-            "‹",
+            icons::CHEVRON_LEFT,
+            15.0,
+            "上一张 (← / A)",
             false,
             !this.entries.is_empty(),
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, w, cx| t.navigate(-1, w, cx)),
         ))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-next",
-            "›",
+            icons::CHEVRON_RIGHT,
+            15.0,
+            "下一张 (→ / D)",
             false,
             !this.entries.is_empty(),
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, w, cx| t.navigate(1, w, cx)),
         ))
         .child(sep(p))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-zout",
-            "−",
+            icons::ZOOM_OUT,
+            14.0,
+            "缩小 (−)",
             false,
             has_media && !this.compare_active,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| t.zoom_by(1.0 / 1.25, None, cx)),
         ))
         .child(glass_pill_btn(
@@ -1079,13 +1169,15 @@ fn render_toolbar(
             liquid_glass,
             cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::AutoFit, cx)),
         ))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-zin",
-            "+",
+            icons::ZOOM_IN,
+            14.0,
+            "放大 (+)",
             false,
             has_media && !this.compare_active,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| t.zoom_by(1.25, None, cx)),
         ))
         .child(sep(p))
@@ -1132,22 +1224,72 @@ fn render_toolbar(
 
     if has_overflow {
         let ov_active = this.show_toolbar_overflow || overflow_has_active;
-        let ov_label = if this.show_toolbar_overflow {
-            "▴".to_string()
+        let ov_icon = if this.show_toolbar_overflow {
+            icons::CHEVRON_UP
         } else {
-            format!("»{overflow_count}")
+            icons::CHEVRONS_RIGHT
         };
-        center_group = center_group.child(glass_pill_btn_accent(
-            "tb-overflow-btn",
-            ov_label,
-            ov_active,
-            true,
-            p,
-            p.accent,
-            liquid_glass,
-            cx.listener(|t, _, _, cx| t.toggle_toolbar_overflow(cx)),
-        ));
+        let fg = if ov_active { p.accent } else { p.text };
+        let bg = if ov_active {
+            Rgba {
+                r: p.accent.r,
+                g: p.accent.g,
+                b: p.accent.b,
+                a: 0.16,
+            }
+        } else {
+            rgba(0x00000000)
+        };
+        let hover_bg = if ov_active {
+            Rgba {
+                r: p.accent.r,
+                g: p.accent.g,
+                b: p.accent.b,
+                a: 0.25,
+            }
+        } else {
+            p.surface_hover
+        };
+        center_group = center_group.child(
+            div()
+                .id("tb-overflow-btn")
+                .flex_none()
+                .h(px(26.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .bg(bg)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .cursor_pointer()
+                .tooltip(icons::build_tooltip(
+                    "更多操作",
+                    p.panel_bg,
+                    p.border,
+                    p.text,
+                ))
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|t, _, _, cx| t.toggle_toolbar_overflow(cx)))
+                .child(icons::icon(ov_icon, 13.0))
+                .when(!this.show_toolbar_overflow, |el| {
+                    el.child(format!("{overflow_count}"))
+                }),
+        );
     }
+
+    let theme_icon = match this.config.theme {
+        ThemeMode::Light => icons::SUN,
+        ThemeMode::Dark | ThemeMode::Oled => icons::MOON,
+    };
+    let theme_tip = match this.config.theme {
+        ThemeMode::Dark => "切换主题（当前：深色）",
+        ThemeMode::Oled => "切换主题（当前：纯黑）",
+        ThemeMode::Light => "切换主题（当前：浅色）",
+    };
 
     let right_group = div()
         .flex_none()
@@ -1155,49 +1297,59 @@ fn render_toolbar(
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-gal",
-            "缩略图",
+            icons::GALLERY,
+            15.0,
+            "缩略图条 (T)",
             this.config.show_gallery,
             true,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| t.toggle_gallery(cx)),
         ))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-info",
-            "信息",
+            icons::INFO,
+            15.0,
+            "信息面板 (I)",
             this.config.show_inspector,
             !this.compare_active,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| t.toggle_inspector(cx)),
         ))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-settings",
+            icons::SETTINGS,
+            15.0,
             "设置",
             this.show_settings,
             true,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| t.toggle_settings(cx)),
         ))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-theme",
-            this.config.theme.label(),
+            theme_icon,
+            15.0,
+            theme_tip,
             false,
             true,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| t.cycle_theme(cx)),
         ))
-        .child(glass_pill_btn(
+        .child(glass_icon_btn(
             "tb-help",
-            "?",
+            icons::HELP,
+            15.0,
+            "快捷键一览 (F1 / ?)",
             this.show_help,
             true,
             p,
-            liquid_glass,
+            p.accent,
             cx.listener(|t, _, _, cx| {
                 t.show_help = !t.show_help;
                 if t.show_help {
@@ -1232,6 +1384,7 @@ fn render_toolbar(
 fn render_toolbar_overflow_menu(
     items: Vec<ToolbarOverflowItem>,
     left_offset: f32,
+    win_h: f32,
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
@@ -1327,6 +1480,8 @@ fn render_toolbar_overflow_menu(
                 .top(px(76.0))
                 .left(px(left_offset))
                 .w(px(148.0))
+                .max_h(px((win_h - 92.0).max(120.0)))
+                .overflow_y_scroll()
                 .p(px(6.0))
                 .rounded(px(8.0))
                 .bg(p.panel_bg)
@@ -1630,9 +1785,9 @@ fn render_video_controls(
     let audio_label = if !has_audio {
         "无音轨"
     } else if muted {
-        "静音"
+        "有音轨 · 静音"
     } else {
-        "静音(无声)"
+        "有音轨"
     };
 
     div()
@@ -1657,32 +1812,41 @@ fn render_video_controls(
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(glass_highlight_strip(p, liquid_glass))
-                .child(glass_pill_btn(
+                .child(glass_icon_btn(
                     "vc-prev",
-                    "|‹",
+                    icons::STEP_PREV,
+                    14.0,
+                    "上一帧 ([)",
                     false,
                     true,
                     p,
-                    liquid_glass,
+                    p.badge_video,
                     cx.listener(|t, _, w, cx| t.video_step_frame(-1, w, cx)),
                 ))
-                .child(glass_pill_btn_accent(
+                .child(glass_icon_btn(
                     "vc-play",
-                    if is_playing { "暂停" } else { "播放" },
+                    if is_playing { icons::PAUSE } else { icons::PLAY },
+                    14.0,
+                    if is_playing {
+                        "暂停 (Space)"
+                    } else {
+                        "播放 (Space)"
+                    },
                     is_playing,
                     true,
                     p,
                     p.badge_video,
-                    liquid_glass,
                     cx.listener(|t, _, w, cx| t.video_toggle_play(w, cx)),
                 ))
-                .child(glass_pill_btn(
+                .child(glass_icon_btn(
                     "vc-next",
-                    "›|",
+                    icons::STEP_NEXT,
+                    14.0,
+                    "下一帧 (])",
                     false,
                     true,
                     p,
-                    liquid_glass,
+                    p.badge_video,
                     cx.listener(|t, _, w, cx| t.video_step_frame(1, w, cx)),
                 ))
                 .child(render_scrubber_track(
@@ -1775,32 +1939,45 @@ fn render_anim_controls(
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(glass_highlight_strip(p, liquid_glass))
-                .child(glass_pill_btn(
+                .child(glass_icon_btn(
                     "ac-prev",
-                    "|‹",
+                    icons::STEP_PREV,
+                    14.0,
+                    "上一帧 ([)",
                     false,
                     true,
                     p,
-                    liquid_glass,
+                    p.accent,
                     cx.listener(|t, _, _, cx| t.step_frame(-1, cx)),
                 ))
-                .child(glass_pill_btn_accent(
+                .child(glass_icon_btn(
                     "ac-play",
-                    if this.anim_playing { "暂停" } else { "播放" },
+                    if this.anim_playing {
+                        icons::PAUSE
+                    } else {
+                        icons::PLAY
+                    },
+                    14.0,
+                    if this.anim_playing {
+                        "暂停 (Space)"
+                    } else {
+                        "播放 (Space)"
+                    },
                     this.anim_playing,
                     true,
                     p,
                     p.accent,
-                    liquid_glass,
                     cx.listener(|t, _, w, cx| t.toggle_animation(w, cx)),
                 ))
-                .child(glass_pill_btn(
+                .child(glass_icon_btn(
                     "ac-next",
-                    "›|",
+                    icons::STEP_NEXT,
+                    14.0,
+                    "下一帧 (])",
                     false,
                     true,
                     p,
-                    liquid_glass,
+                    p.accent,
                     cx.listener(|t, _, _, cx| t.step_frame(1, cx)),
                 ))
                 .child(
@@ -2908,7 +3085,7 @@ fn render_gallery_strip(
     this: &mut LumeView,
     win_w: f32,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     const ITEM_W: f32 = GALLERY_ITEM_W;
@@ -3512,7 +3689,7 @@ fn render_color_picker_hud(this: &LumeView, p: Palette, liquid_glass: bool) -> i
                             | (c.rgba[3] as u32),
                     ))
                     .border_1()
-                    .border_color(rgb(0xffffff)),
+                    .border_color(p.text_dim),
             )
             .child(
                 div()
@@ -3670,13 +3847,15 @@ fn render_help_overlay(
                                         .text_color(p.text_dim)
                                         .child("F1 / ? / Esc 关闭"),
                                 )
-                                .child(glass_pill_btn(
+                                .child(glass_icon_btn(
                                     "help-close-btn",
-                                    "×",
+                                    icons::WIN_CLOSE,
+                                    13.0,
+                                    "关闭 (Esc)",
                                     false,
                                     true,
                                     p,
-                                    liquid_glass,
+                                    p.accent,
                                     cx.listener(|t, _, _, cx| {
                                         t.show_help = false;
                                         cx.notify();
@@ -3725,7 +3904,7 @@ fn render_help_overlay(
 fn render_status_bar(
     this: &LumeView,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let left = if this.compare_active {

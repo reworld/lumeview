@@ -8,6 +8,7 @@ mod decoder;
 mod file_assoc;
 mod folder;
 mod folder_tree;
+mod icons;
 mod metadata;
 mod raw;
 mod theme;
