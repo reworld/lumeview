@@ -220,7 +220,7 @@ pub(crate) fn glass_icon_btn(
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(on_click)
         })
-        .child(icons::icon(svg_data, icon_size))
+        .child(icons::icon(svg_data, icon_size, fg))
 }
 
 /// 2-quad GPU checkerboard using GPUI's native `checkerboard` shader primitive.
@@ -753,7 +753,7 @@ fn win_ctrl_btn(
             }
         })
         .on_click(on_click)
-        .child(icons::icon(svg_data, 13.0))
+        .child(icons::icon(svg_data, 13.0, p.text_muted))
 }
 
 #[derive(Clone, Copy)]
@@ -1274,7 +1274,7 @@ fn render_toolbar(
                 ))
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(cx.listener(|t, _, _, cx| t.toggle_toolbar_overflow(cx)))
-                .child(icons::icon(ov_icon, 13.0))
+                .child(icons::icon(ov_icon, 13.0, fg))
                 .when(!this.show_toolbar_overflow, |el| {
                     el.child(format!("{overflow_count}"))
                 }),

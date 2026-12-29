@@ -1,9 +1,19 @@
-//! Crisp monochrome SVG icon data (24x24 viewBox) for GPUI's `svg().data(...)`.
+//! Crisp monochrome SVG icon data (24x24 / 16x16 viewBox) rendered via `resvg` + `tiny-skia`.
 //!
-//! Uses explicit `#000000` stroke/fill because GPUI rasterizes SVGs to alpha masks
-//! via `usvg`/`resvg` and tints them using `.text_color(...)`.
+//! Rasterizes each icon once at 48x48 (3x supersampled for HiDPI sharpness) into a cached
+//! tinted BGRA `RenderImage` so GPUI renders via the proven `img()` D3D11 texture path,
+//! completely avoiding GPUI 0.3.0's `svg().data().text_color(...)` alpha-mask black-frame issue
+//! observed on Windows.
 
-use gpui::{AnyView, App, AppContext, IntoElement, ParentElement, Rgba, Styled, Window, div, px, svg};
+use gpui::{
+    AnyView, App, AppContext, IntoElement, ParentElement, RenderImage, Rgba, Styled, Window, div,
+    img, px,
+};
+use image::{Frame, RgbaImage};
+use parking_lot::Mutex;
+use smallvec::smallvec;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 pub const WIN_MIN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.35" stroke-linecap="round"><path d="M3.5 8.5h9"/></svg>"##;
 pub const WIN_MAX: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.3" stroke-linejoin="round"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg>"##;
@@ -30,11 +40,84 @@ pub const STEP_NEXT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 pub const PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><path d="M7 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L8.5 4.64A1 1 0 0 0 7 5.5z"/></svg>"##;
 pub const PAUSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><rect x="6" y="5" width="4.5" height="14" rx="1.2"/><rect x="13.5" y="5" width="4.5" height="14" rx="1.2"/></svg>"##;
 
-pub fn icon(data: &'static [u8], size: f32) -> impl IntoElement {
-    svg().data(data).flex_none().w(px(size)).h(px(size))
+const RASTER_PX: u32 = 48;
+
+static ALPHA_CACHE: LazyLock<Mutex<HashMap<usize, Option<Arc<Vec<u8>>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ICON_CACHE: LazyLock<Mutex<HashMap<(usize, u32), Arc<RenderImage>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rgba_key(c: Rgba) -> (u8, u8, u8, u8, u32) {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let key = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32);
+    (r, g, b, a, key)
 }
 
-pub fn build_tooltip(label: &'static str, bg: Rgba, border: Rgba, fg: Rgba) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+fn rasterize_alpha(data: &'static [u8]) -> Option<Arc<Vec<u8>>> {
+    let ptr = data.as_ptr() as usize;
+    if let Some(hit) = ALPHA_CACHE.lock().get(&ptr) {
+        return hit.clone();
+    }
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(data, &options).ok()?;
+    let size = tree.size();
+    let mut pixmap = tiny_skia::Pixmap::new(RASTER_PX, RASTER_PX)?;
+    let sx = RASTER_PX as f32 / size.width().max(1.0);
+    let sy = RASTER_PX as f32 / size.height().max(1.0);
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    let alpha: Vec<u8> = pixmap.pixels().iter().map(|p| p.alpha()).collect();
+    let arc = Arc::new(alpha);
+    ALPHA_CACHE.lock().insert(ptr, Some(arc.clone()));
+    Some(arc)
+}
+
+fn get_tinted_icon(data: &'static [u8], color: Rgba) -> Option<Arc<RenderImage>> {
+    let ptr = data.as_ptr() as usize;
+    let (r, g, b, a, ckey) = rgba_key(color);
+    if let Some(hit) = ICON_CACHE.lock().get(&(ptr, ckey)) {
+        return Some(hit.clone());
+    }
+    let mask = rasterize_alpha(data)?;
+    let mut bgra = Vec::with_capacity((RASTER_PX * RASTER_PX * 4) as usize);
+    let af = a as f32 / 255.0;
+    for &ma in mask.iter() {
+        let out_a = ((ma as f32 * af).round() as u32).min(255) as u8;
+        bgra.push(b);
+        bgra.push(g);
+        bgra.push(r);
+        bgra.push(out_a);
+    }
+    let buf = RgbaImage::from_raw(RASTER_PX, RASTER_PX, bgra)?;
+    let ri = Arc::new(RenderImage::new(smallvec![Frame::new(buf)]));
+    ICON_CACHE.lock().insert((ptr, ckey), ri.clone());
+    Some(ri)
+}
+
+pub fn icon(data: &'static [u8], size: f32, color: Rgba) -> impl IntoElement {
+    if let Some(ri) = get_tinted_icon(data, color) {
+        img(ri)
+            .flex_none()
+            .w(px(size))
+            .h(px(size))
+            .into_any_element()
+    } else {
+        div().flex_none().w(px(size)).h(px(size)).into_any_element()
+    }
+}
+
+pub fn build_tooltip(
+    label: &'static str,
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| {
         cx.new(move |_| SimpleTooltip {
             label,
@@ -65,5 +148,57 @@ impl gpui::Render for SimpleTooltip {
             .text_xs()
             .text_color(self.fg)
             .child(self.label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_icons_rasterize_and_tint_non_empty() {
+        let icons: &[(&str, &[u8])] = &[
+            ("win_min", WIN_MIN),
+            ("win_max", WIN_MAX),
+            ("win_restore", WIN_RESTORE),
+            ("win_close", WIN_CLOSE),
+            ("chevron_left", CHEVRON_LEFT),
+            ("chevron_right", CHEVRON_RIGHT),
+            ("chevron_up", CHEVRON_UP),
+            ("chevrons_right", CHEVRONS_RIGHT),
+            ("zoom_out", ZOOM_OUT),
+            ("zoom_in", ZOOM_IN),
+            ("gallery", GALLERY),
+            ("info", INFO),
+            ("settings", SETTINGS),
+            ("moon", MOON),
+            ("sun", SUN),
+            ("help", HELP),
+            ("step_prev", STEP_PREV),
+            ("step_next", STEP_NEXT),
+            ("play", PLAY),
+            ("pause", PAUSE),
+        ];
+        let fg = Rgba {
+            r: 0.9,
+            g: 0.94,
+            b: 0.98,
+            a: 1.0,
+        };
+        for (name, data) in icons {
+            let ri = get_tinted_icon(data, fg).unwrap_or_else(|| panic!("{name} failed to rasterize"));
+            let bytes = ri.as_bytes(0).expect("frame bytes");
+            let nonzero_alpha = bytes.chunks_exact(4).filter(|p| p[3] > 0).count();
+            assert!(
+                nonzero_alpha >= 20,
+                "{name} rendered too few visible pixels ({nonzero_alpha})"
+            );
+            // Verify BGRA tint (b >= r because fg.b > fg.r).
+            let lit = bytes
+                .chunks_exact(4)
+                .find(|p| p[3] > 128)
+                .expect("lit pixel");
+            assert!(lit[0] >= lit[2], "{name} expected BGRA tint order, got {lit:?}");
+        }
     }
 }
