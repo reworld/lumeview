@@ -2935,7 +2935,7 @@ fn render_gallery_strip(
         let show_compare_badge = in_compare || is_compared;
         let thumb: Option<Arc<RenderImage>> = this.cache.get_thumb(&entry.path);
         if thumb.is_none() && !this.dragging && !this.compare_dragging {
-            this.cache.request_thumb(&entry.path);
+            this.cache.request_thumb_async_only(&entry.path);
         }
         let ext_label = if thumb.is_none() {
             entry.ext.to_ascii_uppercase()

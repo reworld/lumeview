@@ -68,7 +68,7 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let orientation = if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "webp" | "heic" | "png") {
+    let orientation = if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "webp" | "heic" | "png" | "apng") {
         read_exif_orientation(path)
     } else {
         1
@@ -184,7 +184,8 @@ pub fn thumbnail_from_decoded(decoded: &DecodedImage, max_dim: u32) -> Option<Ar
     let scale = (max_dim as f32 / w.max(h) as f32).min(1.0);
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
-    let img = RgbaImage::from_raw(w, h, bytes.to_vec())?;
+    // Zero-copy view over decoded BGRA bytes (avoids duplicating up to 256 MB for 8K images).
+    let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, bytes)?;
     // Channels are independent during Triangle resampling, so BGRA stays BGRA with zero swizzle.
     let thumb = image::imageops::resize(&img, nw, nh, FilterType::Triangle);
     Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(thumb)])))

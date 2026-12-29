@@ -116,6 +116,7 @@ pub struct LumeView {
     pub video_speed: f64,
     pub video_poll_running: bool,
     video_awaiting_frame: bool,
+    video_open_seq: u64,
 
     // Batch multi-select & compare mode state.
     pub compare_active: bool,
@@ -143,6 +144,7 @@ pub struct LumeView {
     pub compare_poll_running: bool,
     pub compare_anim_running: bool,
     compare_awaiting_videos: HashSet<PathBuf>,
+    compare_opening_videos: HashSet<PathBuf>,
     compare_anim_deadlines: HashMap<PathBuf, Instant>,
 }
 
@@ -243,6 +245,7 @@ impl LumeView {
             video_speed: 1.0,
             video_poll_running: false,
             video_awaiting_frame: false,
+            video_open_seq: 0,
 
             compare_active: false,
             compare_selection: CompareSelection::new(),
@@ -275,6 +278,7 @@ impl LumeView {
             compare_poll_running: false,
             compare_anim_running: false,
             compare_awaiting_videos: HashSet::new(),
+            compare_opening_videos: HashSet::new(),
             compare_anim_deadlines: HashMap::new(),
         };
 
@@ -1248,35 +1252,54 @@ impl LumeView {
 
         if is_video {
             self.active_image = None;
-            self.loading_active = false;
             self.clear_active_video(window, cx);
+            self.video_open_seq = self.video_open_seq.wrapping_add(1);
+            let open_seq = self.video_open_seq;
             if let Some(tools) = self.video_tools.clone() {
-                match VideoPlayer::open(
-                    target_path,
-                    tools,
-                    recommended_video_max_dim(1),
-                    self.config.video_loop,
-                ) {
-                    Ok(mut player) => {
-                        player.set_speed(self.video_speed);
-                        if self.compare_active {
-                            player.pause();
-                        } else {
-                            self.video_awaiting_frame = true;
-                        }
-                        self.active_video = Some(player);
-                        if !self.compare_active {
-                            self.ensure_video_poll_loop(window, cx);
-                        }
-                    }
-                    Err(err) => {
-                        self.video_error = Some(format!("{err:#}"));
-                    }
-                }
+                self.loading_active = true;
+                let max_dim = recommended_video_max_dim(1);
+                let looping = self.config.video_loop;
+                let weak_win = window.window_handle();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { VideoPlayer::open(target_path, tools, max_dim, looping) })
+                        .await;
+                    let _ = weak_win.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |t, cx| {
+                            if t.video_open_seq != open_seq {
+                                drop(res);
+                                return;
+                            }
+                            t.loading_active = false;
+                            match res {
+                                Ok(mut player) => {
+                                    player.set_speed(t.video_speed);
+                                    if t.compare_active {
+                                        player.pause();
+                                    } else {
+                                        t.video_awaiting_frame = true;
+                                    }
+                                    t.active_video = Some(player);
+                                    if !t.compare_active {
+                                        t.ensure_video_poll_loop(window, cx);
+                                    }
+                                }
+                                Err(err) => {
+                                    t.video_error = Some(format!("{err:#}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                })
+                .detach();
             } else {
+                self.loading_active = false;
                 self.video_error = Some(missing_video_tools_message().to_string());
             }
         } else {
+            self.video_open_seq = self.video_open_seq.wrapping_add(1);
             self.clear_active_video(window, cx);
             if let Some(cached) = self.cache.get(&target_path) {
                 self.loading_active = false;
@@ -1988,6 +2011,7 @@ impl LumeView {
         self.compare_anim_frames.clear();
         self.compare_anim_deadlines.clear();
         self.compare_awaiting_videos.clear();
+        self.compare_opening_videos.clear();
         self.compare_last_layout.cells.clear();
         self.compare_last_synced_tiles.clear();
     }
@@ -2015,6 +2039,7 @@ impl LumeView {
         });
         self.compare_video_errors.retain(|p, _| selected_set.contains(p));
         self.compare_awaiting_videos.retain(|p| selected_set.contains(p));
+        self.compare_opening_videos.retain(|p| selected_set.contains(p));
         self.compare_anim_frames.retain(|p, _| selected_set.contains(p));
         self.compare_anim_deadlines.retain(|p, _| selected_set.contains(p));
 
@@ -2029,27 +2054,56 @@ impl LumeView {
                     player.set_max_dim(max_dim);
                     player.set_looping(self.compare_looping);
                     player.set_speed(self.compare_speed);
-                } else if !self.compare_video_errors.contains_key(path) {
+                } else if !self.compare_video_errors.contains_key(path)
+                    && !self.compare_opening_videos.contains(path)
+                {
                     if let Some(tools) = self.video_tools.clone() {
-                        match VideoPlayer::open(
-                            path.clone(),
-                            tools,
-                            max_dim,
-                            self.compare_looping,
-                        ) {
-                            Ok(mut player) => {
-                                player.set_speed(self.compare_speed);
-                                if !self.compare_playing {
-                                    player.pause();
-                                }
-                                self.compare_awaiting_videos.insert(path.clone());
-                                self.compare_players.insert(path.clone(), player);
-                            }
-                            Err(err) => {
-                                self.compare_video_errors
-                                    .insert(path.clone(), format!("{err:#}"));
-                            }
-                        }
+                        let open_path = path.clone();
+                        let looping = self.compare_looping;
+                        let weak_win = window.window_handle();
+                        self.compare_opening_videos.insert(path.clone());
+                        cx.spawn(async move |this, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let opened =
+                                        VideoPlayer::open(open_path.clone(), tools, max_dim, looping);
+                                    (open_path, opened)
+                                })
+                                .await;
+                            let _ = weak_win.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |t, cx| {
+                                    let (p, opened) = res;
+                                    t.compare_opening_videos.remove(&p);
+                                    match opened {
+                                        Ok(mut player) => {
+                                            if !t.compare_active
+                                                || !t.compare_selection.contains(&p)
+                                                || t.compare_players.contains_key(&p)
+                                            {
+                                                drop(player);
+                                                return;
+                                            }
+                                            player.set_speed(t.compare_speed);
+                                            if !t.compare_playing {
+                                                player.pause();
+                                            }
+                                            t.compare_awaiting_videos.insert(p.clone());
+                                            t.compare_players.insert(p, player);
+                                            t.ensure_compare_poll_loop(window, cx);
+                                        }
+                                        Err(err) => {
+                                            if t.compare_active && t.compare_selection.contains(&p) {
+                                                t.compare_video_errors
+                                                    .insert(p, format!("{err:#}"));
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            });
+                        })
+                        .detach();
                     } else {
                         self.compare_video_errors
                             .insert(path.clone(), missing_video_tools_message().to_string());
@@ -3121,24 +3175,30 @@ impl LumeView {
         }
     }
 
-    pub fn update_color_sample(&mut self, vx: f32, vy: f32) {
+    pub fn update_color_sample(&mut self, vx: f32, vy: f32) -> bool {
         if !self.color_picker_active {
-            return;
+            return false;
         }
+        let prev = self.sampled_color.as_ref().map(|c| (c.x, c.y, c.rgba));
         let Some((disp_img, img_w, img_h)) = self.displayed_image() else {
+            let changed = self.sampled_color.is_some();
             self.sampled_color = None;
-            return;
+            return changed;
         };
         let (rx, ry, rw, rh, _) = self.last_rect;
         if rw <= 0.0 || rh <= 0.0 || vx < rx || vy < ry || vx >= rx + rw || vy >= ry + rh {
+            let changed = self.sampled_color.is_some();
             self.sampled_color = None;
-            return;
+            return changed;
         }
         let u = ((vx - rx) / rw).clamp(0.0, 0.999999);
         let v = ((vy - ry) / rh).clamp(0.0, 0.999999);
         let px_x = (u * img_w as f32) as u32;
         let px_y = (v * img_h as f32) as u32;
         if let Some(rgba) = sample_bgra_frame(&disp_img, self.current_frame, img_w, img_h, px_x, px_y) {
+            if prev == Some((px_x, px_y, rgba)) {
+                return false;
+            }
             let hex = if rgba[3] < 255 {
                 format!("#{:02X}{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2], rgba[3])
             } else {
@@ -3152,8 +3212,11 @@ impl LumeView {
                 hex,
                 hsl,
             });
+            true
         } else {
+            let changed = self.sampled_color.is_some();
             self.sampled_color = None;
+            changed
         }
     }
 
@@ -3474,8 +3537,9 @@ impl LumeView {
         self.cursor_viewport_pos = Some((vx, vy));
 
         if self.color_picker_active {
-            self.update_color_sample(vx, vy);
-            cx.notify();
+            if self.update_color_sample(vx, vy) {
+                cx.notify();
+            }
             return;
         }
 

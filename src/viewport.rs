@@ -117,9 +117,13 @@ impl Viewport {
         device_scale: f32,
         padding: f32,
     ) {
+        if !factor.is_finite() || factor <= 0.0 || !cursor_vx.is_finite() || !cursor_vy.is_finite()
+        {
+            return;
+        }
         let (old_x, old_y, old_w, old_h, old_scale) =
             self.compute_rect(view_w, view_h, img_w, img_h, device_scale, padding);
-        if old_w <= 0.0 || old_h <= 0.0 {
+        if old_w <= 0.0 || old_h <= 0.0 || old_scale <= 0.0 {
             return;
         }
         let new_scale = (old_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -141,6 +145,12 @@ impl Viewport {
     }
 
     pub fn clamp_pan(&mut self, view_w: f32, view_h: f32, draw_w: f32, draw_h: f32) {
+        if !self.pan_x.is_finite() {
+            self.pan_x = 0.0;
+        }
+        if !self.pan_y.is_finite() {
+            self.pan_y = 0.0;
+        }
         let edge_pad = 64.0_f32;
         let max_px = if draw_w > view_w {
             (draw_w - view_w) * 0.5 + edge_pad

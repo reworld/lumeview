@@ -1172,7 +1172,6 @@ impl VideoPlayer {
                         inner.eof_gen = None;
                         if self.looping
                             && (emitted_count > 0 || self.current_stream_start_pos > Duration::ZERO)
-                            && !self.meta.duration.is_zero()
                         {
                             should_loop_restart = true;
                         } else if self.looping && emitted_count == 0 {

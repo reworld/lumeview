@@ -262,54 +262,50 @@ pub fn sort_entries(entries: &mut [ImageEntry], sort_by: SortBy, desc: bool) {
     });
 }
 
-/// Pure-Rust Windows Explorer-style natural comparison (`img2` < `img10`).
+/// Pure-Rust zero-allocation Windows Explorer-style natural comparison (`img2` < `img10`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ia = a.bytes().peekable();
-    let mut ib = b.bytes().peekable();
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
 
     loop {
-        match (ia.peek().copied(), ib.peek().copied()) {
+        match (ab.get(i).copied(), bb.get(j).copied()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
                 // Skip leading zeros while tracking run length for tie-breaking.
-                let mut za = 0usize;
-                while ia.peek().copied() == Some(b'0') {
-                    ia.next();
-                    za += 1;
+                let z_start_a = i;
+                while i < ab.len() && ab[i] == b'0' {
+                    i += 1;
                 }
-                let mut zb = 0usize;
-                while ib.peek().copied() == Some(b'0') {
-                    ib.next();
-                    zb += 1;
-                }
+                let za = i - z_start_a;
 
-                // Compare numeric chunks without overflow.
-                let mut da = Vec::new();
-                while let Some(d) = ia.peek().copied() {
-                    if d.is_ascii_digit() {
-                        da.push(d);
-                        ia.next();
-                    } else {
-                        break;
-                    }
+                let z_start_b = j;
+                while j < bb.len() && bb[j] == b'0' {
+                    j += 1;
                 }
-                let mut db = Vec::new();
-                while let Some(d) = ib.peek().copied() {
-                    if d.is_ascii_digit() {
-                        db.push(d);
-                        ib.next();
-                    } else {
-                        break;
-                    }
+                let zb = j - z_start_b;
+
+                // Compare numeric slices directly without heap allocation or integer overflow.
+                let d_start_a = i;
+                while i < ab.len() && ab[i].is_ascii_digit() {
+                    i += 1;
                 }
+                let da = &ab[d_start_a..i];
+
+                let d_start_b = j;
+                while j < bb.len() && bb[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let db = &bb[d_start_b..j];
 
                 let len_ord = da.len().cmp(&db.len());
                 if len_ord != Ordering::Equal {
                     return len_ord;
                 }
-                let dig_ord = da.cmp(&db);
+                let dig_ord = da.cmp(db);
                 if dig_ord != Ordering::Equal {
                     return dig_ord;
                 }
@@ -323,8 +319,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 if ord != Ordering::Equal {
                     return ord;
                 }
-                ia.next();
-                ib.next();
+                i += 1;
+                j += 1;
             }
         }
     }

@@ -34,6 +34,14 @@ struct FullQueue {
     shutdown: bool,
 }
 
+const MAX_THUMB_QUEUE: usize = 96;
+
+struct ThumbQueue {
+    paths: VecDeque<PathBuf>,
+    dropped: Vec<PathBuf>,
+    shutdown: bool,
+}
+
 /// Memory-bounded LRU cache for decoded images + priority background decode & thumbnail pools.
 pub struct ImageCacheManager {
     max_bytes: usize,
@@ -50,7 +58,7 @@ pub struct ImageCacheManager {
 
     generation: Arc<AtomicU64>,
     full_queue: Arc<(Mutex<FullQueue>, Condvar)>,
-    thumb_queue: Arc<(Mutex<(VecDeque<PathBuf>, bool)>, Condvar)>,
+    thumb_queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
 
     done_full: Arc<Mutex<Vec<FullLoadResult>>>,
     done_thumb: Arc<Mutex<Vec<ThumbLoadResult>>>,
@@ -73,8 +81,14 @@ impl ImageCacheManager {
             }),
             Condvar::new(),
         ));
-        let thumb_queue: Arc<(Mutex<(VecDeque<PathBuf>, bool)>, Condvar)> =
-            Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
+        let thumb_queue = Arc::new((
+            Mutex::new(ThumbQueue {
+                paths: VecDeque::new(),
+                dropped: Vec::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
         let done_full = Arc::new(Mutex::new(Vec::new()));
         let done_thumb = Arc::new(Mutex::new(Vec::new()));
 
@@ -146,10 +160,11 @@ impl ImageCacheManager {
                         let (lock, cv) = &*tq;
                         let mut guard = lock.lock();
                         loop {
-                            if guard.1 {
+                            if guard.shutdown {
                                 return;
                             }
-                            if let Some(p) = guard.0.pop_front() {
+                            // LIFO so the most recently scrolled-to visible thumbnails render first.
+                            if let Some(p) = guard.paths.pop_back() {
                                 break p;
                             }
                             cv.wait(&mut guard);
@@ -267,6 +282,15 @@ impl ImageCacheManager {
     }
 
     pub fn request_thumb(&mut self, path: &Path) {
+        self.request_thumb_inner(path, true);
+    }
+
+    /// Queues a thumbnail strictly on the background pool without ever resizing full-res images inside `render()`.
+    pub fn request_thumb_async_only(&mut self, path: &Path) {
+        self.request_thumb_inner(path, false);
+    }
+
+    fn request_thumb_inner(&mut self, path: &Path, allow_inline_derive: bool) {
         if self.thumbnails.contains_key(path)
             || self.failed_thumbs.contains(path)
             || self.in_flight_thumb.contains(path)
@@ -277,19 +301,27 @@ impl ImageCacheManager {
             self.failed_thumbs.insert(path.to_path_buf());
             return;
         }
-        // Fast path: derive thumbnail directly from already-cached full-res BGRA image.
-        if let Some(decoded) = self.entries.get(path) {
-            if let Some(timg) = thumbnail_from_decoded(decoded, 128) {
-                self.thumbnails.insert(path.to_path_buf(), timg);
-                self.thumb_order.retain(|p| p != path);
-                self.thumb_order.push_back(path.to_path_buf());
-                return;
+        // Fast path: derive thumbnail directly from already-cached full-res BGRA image (zero-copy view).
+        if allow_inline_derive {
+            if let Some(decoded) = self.entries.get(path) {
+                if let Some(timg) = thumbnail_from_decoded(decoded, 128) {
+                    self.thumbnails.insert(path.to_path_buf(), timg);
+                    self.thumb_order.retain(|p| p != path);
+                    self.thumb_order.push_back(path.to_path_buf());
+                    return;
+                }
             }
         }
         self.in_flight_thumb.insert(path.to_path_buf());
         let (lock, cv) = &*self.thumb_queue;
         let mut q = lock.lock();
-        q.0.push_back(path.to_path_buf());
+        q.paths.push_back(path.to_path_buf());
+        // Bound stale backlog during fast scrolling over thousands of photos.
+        while q.paths.len() > MAX_THUMB_QUEUE {
+            if let Some(stale) = q.paths.pop_front() {
+                q.dropped.push(stale);
+            }
+        }
         cv.notify_one();
     }
 
@@ -358,6 +390,13 @@ impl ImageCacheManager {
             let mut lock = self.done_thumb.lock();
             std::mem::take(&mut *lock)
         };
+        let dropped_thumbs: Vec<PathBuf> = {
+            let mut q = self.thumb_queue.0.lock();
+            std::mem::take(&mut q.dropped)
+        };
+        for p in dropped_thumbs {
+            self.in_flight_thumb.remove(&p);
+        }
 
         let mut updated = false;
         let mut evicted_candidates = Vec::new();
@@ -473,7 +512,7 @@ impl Drop for ImageCacheManager {
         }
         {
             let (lock, cv) = &*self.thumb_queue;
-            lock.lock().1 = true;
+            lock.lock().shutdown = true;
             cv.notify_all();
         }
     }
