@@ -4,26 +4,13 @@ use crate::folder::format_file_size;
 use crate::theme::{CheckerMode, Palette};
 use crate::viewport::ZoomMode;
 use gpui::{
-    BorderStyle, Bounds, BoxShadow, Context, Corners, CursorStyle, Div, Edges, ElementId,
-    ExternalPaths, FontWeight, MouseButton, ObjectFit, Pixels, RenderImage, Rgba, Window,
-    WindowControlArea, canvas, checkerboard, div, img, linear_color_stop, linear_gradient,
-    outline, point, prelude::*, px, quad, rgb, rgba, size,
+    BorderStyle, Bounds, Context, Corners, CursorStyle, Div, Edges, ElementId, ExternalPaths,
+    FontWeight, MouseButton, ObjectFit, Pixels, RenderImage, Rgba, Window, WindowControlArea,
+    canvas, checkerboard, div, img, outline, point, prelude::*, px, quad, rgb, rgba, size,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-
-// ---- Shared lightweight liquid-glass & painting helpers (used by ui.rs and ui_compare.rs) ----
-
-fn composite_over(fg: Rgba, bg: Rgba) -> Rgba {
-    let a = fg.a;
-    Rgba {
-        r: fg.r * a + bg.r * (1.0 - a),
-        g: fg.g * a + bg.g * (1.0 - a),
-        b: fg.b * a + bg.b * (1.0 - a),
-        a: bg.a + a * (1.0 - bg.a),
-    }
-}
 
 pub(crate) fn badge_fg(bg: Rgba) -> Rgba {
     let lin = |c: f32| {
@@ -49,107 +36,40 @@ pub(crate) fn format_speed_label(speed: f64) -> String {
     }
 }
 
-/// 4-layer lightweight liquid-glass surface using `p.glass_bar` (toolbar pills, HUD, playback capsules).
+/// Clean flat surface for bars, HUDs, and playback controls.
 pub(crate) fn glass_bar_surface(
     el: Div,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     radius: f32,
     active: bool,
-    with_shadow: bool,
+    _with_shadow: bool,
 ) -> Div {
-    let border_col = if active {
-        p.glass_border_strong
-    } else {
-        p.glass_border_outer
-    };
-    let base = el
-        .rounded(px(radius))
+    let border_col = if active { p.accent } else { p.border };
+    el.rounded(px(radius.min(8.0)))
+        .bg(p.chrome_bg)
         .border_1()
-        .border_color(border_col);
-
-    if liquid_glass {
-        let top_stop = composite_over(p.glass_inner_sheen, p.glass_bar);
-        let mut styled = base.bg(linear_gradient(
-            180.0,
-            linear_color_stop(top_stop, 0.0),
-            linear_color_stop(p.glass_bar, 1.0),
-        ));
-        if with_shadow {
-            let mut shadows = vec![
-                BoxShadow::new(px(0.0), px(8.0), p.glass_shadow.into()).blur_radius(px(18.0)),
-            ];
-            if active {
-                shadows.push(
-                    BoxShadow::new(px(0.0), px(0.0), p.accent_glow.into())
-                        .blur_radius(px(10.0))
-                        .spread_radius(px(1.0)),
-                );
-            }
-            styled = styled.shadow(shadows);
-        }
-        styled
-    } else {
-        base.bg(p.chrome_bg)
-    }
+        .border_color(border_col)
 }
 
-/// 4-layer lightweight liquid-glass panel surface using `p.glass_panel` (Inspector, Help, Toast, Empty card).
+/// Clean flat panel surface (Inspector, Help, Toast, Empty card).
 pub(crate) fn glass_panel_surface(
     el: Div,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     radius: f32,
-    active: bool,
-    with_shadow: bool,
+    _active: bool,
+    _with_shadow: bool,
 ) -> Div {
-    let border_col = if active {
-        p.glass_border_strong
-    } else {
-        p.glass_border_outer
-    };
-    let base = el
-        .rounded(px(radius))
+    el.rounded(px(radius.min(10.0)))
+        .bg(p.panel_bg)
         .border_1()
-        .border_color(border_col);
-
-    if liquid_glass {
-        let top_stop = composite_over(p.glass_inner_sheen, p.glass_panel);
-        let mut styled = base.bg(linear_gradient(
-            180.0,
-            linear_color_stop(top_stop, 0.0),
-            linear_color_stop(p.glass_panel, 1.0),
-        ));
-        if with_shadow {
-            let mut shadows = vec![
-                BoxShadow::new(px(0.0), px(12.0), p.glass_shadow.into()).blur_radius(px(22.0)),
-            ];
-            if active {
-                shadows.push(
-                    BoxShadow::new(px(0.0), px(0.0), p.accent_glow.into())
-                        .blur_radius(px(12.0))
-                        .spread_radius(px(1.0)),
-                );
-            }
-            styled = styled.shadow(shadows);
-        }
-        styled
-    } else {
-        base.bg(p.panel_bg)
-    }
+        .border_color(p.border)
 }
 
-/// Top 1px specular glass highlight strip placed inside floating islands.
-pub(crate) fn glass_highlight_strip(p: Palette, liquid_glass: bool) -> impl IntoElement {
+/// No-op spacer kept for clean minimal chrome without glossy highlight lines.
+pub(crate) fn glass_highlight_strip(_p: Palette, _liquid_glass: bool) -> impl IntoElement {
     div()
-        .when(liquid_glass, |el| {
-            el.absolute()
-                .top_0()
-                .left(px(12.0))
-                .right(px(12.0))
-                .h(px(1.0))
-                .bg(p.glass_highlight)
-        })
 }
 
 pub(crate) fn sep(p: Palette) -> impl IntoElement {
@@ -157,8 +77,8 @@ pub(crate) fn sep(p: Palette) -> impl IntoElement {
         .flex_none()
         .w(px(1.0))
         .h(px(16.0))
-        .mx(px(2.0))
-        .bg(p.glass_border_outer)
+        .mx(px(4.0))
+        .bg(p.border)
 }
 
 pub(crate) fn glass_pill_btn(
@@ -180,7 +100,7 @@ pub(crate) fn glass_pill_btn_accent(
     enabled: bool,
     p: Palette,
     accent: Rgba,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
     let fg = if !enabled {
@@ -191,39 +111,26 @@ pub(crate) fn glass_pill_btn_accent(
         p.text
     };
     let bg = if active {
-        if liquid_glass {
-            Rgba {
-                r: accent.r,
-                g: accent.g,
-                b: accent.b,
-                a: 0.16,
-            }
-        } else {
-            p.glass_control_active
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.16,
         }
-    } else {
-        p.glass_control
-    };
-    let border_col = if active {
-        accent
     } else {
         rgba(0x00000000)
     };
-    let hover_bg = if active {
-        bg
-    } else {
-        p.glass_control_hover
-    };
+    let hover_bg = if active { bg } else { p.surface_hover };
 
     div()
         .id(id)
         .flex_none()
         .h(px(26.0))
-        .px(px(7.0))
+        .px(px(8.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(999.0))
+        .rounded(px(6.0))
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -232,8 +139,6 @@ pub(crate) fn glass_pill_btn_accent(
         })
         .text_color(fg)
         .bg(bg)
-        .border_1()
-        .border_color(border_col)
         .when(enabled, move |el| {
             el.cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
@@ -537,39 +442,18 @@ fn render_titlebar(
     };
 
     let is_max = window.is_maximized() || this.expected_fullscreen;
-    let bar_bg = if liquid_glass {
-        let top_stop = composite_over(p.glass_inner_sheen, p.glass_shell);
-        linear_gradient(
-            180.0,
-            linear_color_stop(top_stop, 0.0),
-            linear_color_stop(p.glass_shell, 1.0),
-        )
-    } else {
-        p.chrome_bg.into()
-    };
 
     div()
-        .h(px(38.0))
+        .h(px(36.0))
         .w_full()
         .flex_none()
         .relative()
         .flex()
         .flex_row()
         .items_center()
-        .bg(bar_bg)
+        .bg(p.chrome_bg)
         .border_b_1()
-        .border_color(p.glass_border_outer)
-        .when(liquid_glass, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(1.0))
-                    .bg(p.glass_highlight),
-            )
-        })
+        .border_color(p.border)
         .child(
             div()
                 .flex_1()
@@ -587,16 +471,8 @@ fn render_titlebar(
                         .flex_none()
                         .w(px(20.0))
                         .h(px(20.0))
-                        .rounded(px(6.0))
+                        .rounded(px(5.0))
                         .bg(p.accent_bg)
-                        .border_1()
-                        .border_color(p.accent)
-                        .when(liquid_glass, |el| {
-                            el.shadow(vec![
-                                BoxShadow::new(px(0.0), px(0.0), p.accent_glow.into())
-                                    .blur_radius(px(8.0)),
-                            ])
-                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -734,16 +610,12 @@ fn render_toolbar(
     };
     let narrow = this.viewport_size.0 < 680.0;
 
-    let left_capsule = glass_bar_surface(div(), p, liquid_glass, 999.0, false, true)
-        .relative()
+    let left_group = div()
         .flex_none()
-        .h(px(36.0))
-        .px(px(6.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .child(glass_highlight_strip(p, liquid_glass))
         .child(glass_pill_btn(
             "tb-open",
             "打开",
@@ -830,15 +702,13 @@ fn render_toolbar(
             cx.listener(|t, _, w, cx| t.toggle_compare_mode(w, cx)),
         ));
 
-    // Secondary tools live in a flexible, horizontally scrollable capsule so narrow windows
-    // (900px / 1280px) never clip critical left/right buttons.
-    let center_capsule = glass_bar_surface(div(), p, liquid_glass, 999.0, false, false)
+    // Single clean flat toolbar: secondary tools stay scrollable on narrow windows
+    // without nested capsule borders or wasted gaps.
+    let center_group = div()
         .id("tb-center-scroll")
-        .relative()
         .when(!narrow, |el| el.flex_1().min_w_0())
         .when(narrow, |el| el.flex_none())
-        .h(px(36.0))
-        .px(px(6.0))
+        .h(px(32.0))
         .flex()
         .flex_row()
         .items_center()
@@ -1006,16 +876,12 @@ fn render_toolbar(
             cx.listener(|t, _, w, cx| t.delete_current_to_trash(w, cx)),
         ));
 
-    let right_capsule = glass_bar_surface(div(), p, liquid_glass, 999.0, false, true)
-        .relative()
+    let right_group = div()
         .flex_none()
-        .h(px(36.0))
-        .px(px(6.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .child(glass_highlight_strip(p, liquid_glass))
         .child(glass_pill_btn(
             "tb-gal",
             if narrow { "缩略" } else { "缩略图" },
@@ -1033,16 +899,6 @@ fn render_toolbar(
             p,
             liquid_glass,
             cx.listener(|t, _, _, cx| t.toggle_inspector(cx)),
-        ))
-        .child(glass_pill_btn_accent(
-            "tb-glass",
-            "玻璃",
-            liquid_glass,
-            true,
-            p,
-            p.accent,
-            liquid_glass,
-            cx.listener(|t, _, _, cx| t.toggle_liquid_glass(cx)),
         ))
         .child(glass_pill_btn(
             "tb-theme",
@@ -1068,20 +924,24 @@ fn render_toolbar(
 
     div()
         .id("toolbar-wrap")
-        .h(px(48.0))
+        .h(px(40.0))
         .w_full()
         .flex_none()
         .px(px(10.0))
-        .py(px(6.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(4.0))
+        .bg(p.chrome_bg)
+        .border_b_1()
+        .border_color(p.border)
         .when(narrow, |el| el.overflow_x_scroll())
         .when(!narrow, |el| el.overflow_hidden())
-        .child(left_capsule)
-        .child(center_capsule)
-        .child(right_capsule)
+        .child(left_group)
+        .child(sep(p))
+        .child(center_group)
+        .child(sep(p))
+        .child(right_group)
 }
 
 fn render_viewport_canvas(
@@ -1442,10 +1302,7 @@ fn render_video_controls(
                         .flex_none()
                         .h(px(26.0))
                         .px(px(8.0))
-                        .rounded(px(999.0))
-                        .bg(p.glass_control)
-                        .border_1()
-                        .border_color(p.glass_border_outer)
+                        .rounded(px(6.0))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1453,7 +1310,7 @@ fn render_video_controls(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(p.glass_control_hover))
+                        .hover(move |s| s.bg(p.surface_hover))
                         .on_click(cx.listener(|t, _, _, cx| t.video_cycle_speed(cx)))
                         .child(speed_text),
                 )
@@ -1576,19 +1433,10 @@ fn render_empty_state(
                 .child(glass_highlight_strip(p, liquid_glass))
                 .child(
                     div()
-                        .w(px(58.0))
-                        .h(px(58.0))
-                        .rounded(px(16.0))
+                        .w(px(56.0))
+                        .h(px(56.0))
+                        .rounded(px(14.0))
                         .bg(p.accent_bg)
-                        .border_1()
-                        .border_color(p.accent)
-                        .when(liquid_glass, |el| {
-                            el.shadow(vec![
-                                BoxShadow::new(px(0.0), px(0.0), p.accent_glow.into())
-                                    .blur_radius(px(14.0))
-                                    .spread_radius(px(1.0)),
-                            ])
-                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1838,17 +1686,6 @@ fn render_gallery_strip(
         );
     }
 
-    let strip_bg = if liquid_glass {
-        let top_stop = composite_over(p.glass_inner_sheen, p.glass_shell);
-        linear_gradient(
-            180.0,
-            linear_color_stop(top_stop, 0.0),
-            linear_color_stop(p.glass_shell, 1.0),
-        )
-    } else {
-        p.chrome_bg.into()
-    };
-
     div()
         .id("gallery-strip")
         .h(px(82.0))
@@ -1856,21 +1693,10 @@ fn render_gallery_strip(
         .flex_none()
         .relative()
         .overflow_hidden()
-        .bg(strip_bg)
+        .bg(p.chrome_bg)
         .border_t_1()
-        .border_color(p.glass_border_outer)
+        .border_color(p.border)
         .on_scroll(cx.listener(LumeView::handle_gallery_scroll))
-        .when(liquid_glass, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(1.0))
-                    .bg(p.glass_highlight),
-            )
-        })
         .children(items)
 }
 
@@ -1997,10 +1823,17 @@ fn render_inspector(
                                 ("分辨率".into(), res_text),
                                 (
                                     "时长".into(),
-                                    format!(
-                                        "{} ({dur_secs:.2}s)",
-                                        format_compare_time(0.0, dur_secs)
-                                    ),
+                                    {
+                                        let total = dur_secs.max(0.0);
+                                        let h = (total / 3600.0) as u64;
+                                        let m = ((total % 3600.0) / 60.0) as u64;
+                                        let s = total % 60.0;
+                                        if h > 0 {
+                                            format!("{h:02}:{m:02}:{s:04.1} ({total:.2}s)")
+                                        } else {
+                                            format!("{m:02}:{s:04.1} ({total:.2}s)")
+                                        }
+                                    },
                                 ),
                                 ("帧率 (FPS)".into(), format!("{:.3} fps", vm.effective_fps())),
                                 ("视频编码".into(), vm.codec.clone()),
@@ -2342,7 +2175,6 @@ fn render_help_overlay(
         ("缩略图 Ctrl+点击 / Shift+点击", "多选加入 / 范围选择对比"),
         ("N / Tab（对比模式）", "布局循环 / 整图拼接 ↔ 同步视角"),
         ("WASD / 方向键 / 0（对比模式）", "上下左右平移 / 重置对比视角"),
-        ("U", "开关液态玻璃视觉效果"),
         ("B / G / K / S", "棋盘格 / 灰度 / 取色器 / 幻灯片"),
         ("T / I / H / F11", "缩略图条 / 信息面板 / 纯净模式 / 全屏"),
         ("Ctrl+O / Ctrl+Shift+O / Ctrl+S", "打开文件 / 打开文件夹 / 另存为"),
@@ -2515,12 +2347,6 @@ fn render_status_bar(
         this.config.sort_by.label(),
         if this.config.sort_desc { "↓" } else { "↑" }
     );
-    let bar_bg = if liquid_glass {
-        p.glass_shell
-    } else {
-        p.chrome_bg
-    };
-
     div()
         .h(px(26.0))
         .w_full()
@@ -2530,9 +2356,9 @@ fn render_status_bar(
         .flex_row()
         .items_center()
         .justify_between()
-        .bg(bar_bg)
+        .bg(p.chrome_bg)
         .border_t_1()
-        .border_color(p.glass_border_outer)
+        .border_color(p.border)
         .text_xs()
         .text_color(p.text_muted)
         .child(div().min_w_0().truncate().child(left))

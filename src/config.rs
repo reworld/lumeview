@@ -56,7 +56,7 @@ impl Default for AppConfig {
             max_cache_mb: 512,
             prefetch_ahead: 3,
             prefetch_behind: 1,
-            liquid_glass: true,
+            liquid_glass: false,
             video_loop: true,
             video_muted: true,
             compare_gap: 8.0,
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(cfg.max_cache_mb, 256);
 
         // Newly added fields default cleanly when missing from older configs.
-        assert!(cfg.liquid_glass);
+        assert!(!cfg.liquid_glass);
         assert!(cfg.video_loop);
         assert!(cfg.video_muted);
         assert_eq!(cfg.compare_gap, 8.0);
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn empty_json_and_round_trip_preserve_new_fields() {
         let empty: AppConfig = serde_json::from_str("{}").expect("empty json should load");
-        assert!(empty.liquid_glass);
+        assert!(!empty.liquid_glass);
         assert!(empty.video_loop);
         assert!(empty.video_muted);
         assert_eq!(empty.compare_gap, 8.0);

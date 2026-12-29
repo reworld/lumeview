@@ -235,11 +235,7 @@ impl LumeView {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::for_theme_with_glass(
-            self.config.theme,
-            self.config.checker,
-            self.config.liquid_glass,
-        )
+        Palette::for_theme_with_glass(self.config.theme, self.config.checker, false)
     }
 
     pub fn toggle_liquid_glass(&mut self, cx: &mut Context<Self>) {
@@ -2527,10 +2523,6 @@ impl LumeView {
                 self.reveal_current(cx);
                 return;
             }
-            "u" if plain => {
-                self.toggle_liquid_glass(cx);
-                return;
-            }
             "h" if plain => {
                 self.show_clean_mode = !self.show_clean_mode;
                 cx.notify();
@@ -2821,7 +2813,7 @@ impl LumeView {
     pub fn handle_gallery_scroll(
         &mut self,
         event: &ScrollEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let delta = match event.delta {
@@ -2849,6 +2841,7 @@ impl LumeView {
             .max(0.0) as usize;
         if !self.entries.is_empty() {
             self.request_visible_thumbs(center.min(self.entries.len() - 1));
+            self.ensure_poll_loop(window, cx);
         }
         cx.notify();
     }
