@@ -1,6 +1,7 @@
 use crate::app::LumeView;
 use crate::compare::format_compare_time;
 use crate::folder::{MediaFilter, SortBy, format_file_size};
+use crate::folder_tree::FolderSortBy;
 use crate::theme::{CheckerMode, Palette};
 use crate::viewport::ZoomMode;
 use gpui::{
@@ -1671,8 +1672,26 @@ fn render_folder_tree(
     let sidebar_w = this.config.folder_tree_width.clamp(160.0, 520.0);
     let root_label = this.folder_tree.root_label();
     let has_root = this.folder_tree.root.is_some();
+    let tree_sort_by = this.config.folder_tree_sort_by;
+    let tree_sort_desc = this.config.folder_tree_sort_desc;
     let active_dir = this.current_dir.clone();
     let rows = this.folder_tree.visible_rows().to_vec();
+
+    let tree_sort_btn = |id: &'static str, s: FolderSortBy, base: &'static str| {
+        let active = tree_sort_by == s;
+        let label = if active {
+            format!("{base} {}", if tree_sort_desc { "↓" } else { "↑" })
+        } else {
+            base.to_string()
+        };
+        filter_chip(
+            id,
+            label,
+            active,
+            p,
+            cx.listener(move |t, _, _, cx| t.folder_tree_set_sort(s, cx)),
+        )
+    };
 
     div()
         .id("folder-tree-sidebar")
@@ -1734,13 +1753,6 @@ fn render_folder_tree(
                     cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
                 ))
                 .child(tree_icon_btn(
-                    "ft-drives",
-                    "盘符",
-                    has_root,
-                    p,
-                    cx.listener(|t, _, _, cx| t.folder_tree_show_drives(cx)),
-                ))
-                .child(tree_icon_btn(
                     "ft-open",
                     "打开",
                     true,
@@ -1754,6 +1766,28 @@ fn render_folder_tree(
                     p,
                     cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
                 )),
+        )
+        .child(
+            div()
+                .h(px(26.0))
+                .px(px(6.0))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex_none()
+                        .pr(px(2.0))
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .child("排序:"),
+                )
+                .child(tree_sort_btn("ft-srt-name", FolderSortBy::Name, "名称"))
+                .child(tree_sort_btn("ft-srt-time", FolderSortBy::Modified, "时间")),
         )
         .child(
             div()

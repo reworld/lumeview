@@ -1,10 +1,20 @@
 use crate::folder::natural_cmp;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const MAX_TREE_DEPTH: usize = 16;
 const MAX_VISIBLE_ROWS: usize = 2000;
+
+/// Sort mode for the sidebar folder tree list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FolderSortBy {
+    #[default]
+    Name,
+    Modified,
+}
 
 /// Metadata for a single lazy-loaded subdirectory entry.
 #[derive(Debug, Clone)]
@@ -12,6 +22,7 @@ pub struct FolderNode {
     pub path: PathBuf,
     pub name: String,
     pub name_lower: String,
+    pub modified: Option<SystemTime>,
     pub has_subdirs: bool,
 }
 
@@ -33,8 +44,10 @@ pub struct FolderTreeState {
     pub root: Option<PathBuf>,
     pub drives: Vec<PathBuf>,
     pub expanded: HashSet<PathBuf>,
+    pub sort_by: FolderSortBy,
+    pub sort_desc: bool,
     children_cache: HashMap<PathBuf, Vec<FolderNode>>,
-    /// Cached visible rows, invalidated whenever root, expansion, or cache changes.
+    /// Cached visible rows, invalidated whenever root, expansion, sort, or cache changes.
     cached_rows: Vec<FlatFolderRow>,
     rows_dirty: bool,
 }
@@ -52,10 +65,25 @@ impl FolderTreeState {
             root: None,
             drives,
             expanded: HashSet::new(),
+            sort_by: FolderSortBy::Name,
+            sort_desc: false,
             children_cache: HashMap::new(),
             cached_rows: Vec::new(),
             rows_dirty: true,
         }
+    }
+
+    /// Applies folder sort order and re-sorts all cached directory listings in place (zero disk I/O).
+    pub fn set_sort(&mut self, sort_by: FolderSortBy, sort_desc: bool) {
+        if self.sort_by == sort_by && self.sort_desc == sort_desc {
+            return;
+        }
+        self.sort_by = sort_by;
+        self.sort_desc = sort_desc;
+        for list in self.children_cache.values_mut() {
+            sort_folder_nodes(list, sort_by, sort_desc);
+        }
+        self.rows_dirty = true;
     }
 
     /// Sets a new root directory and expands it so immediate subfolders appear right away.
@@ -192,7 +220,8 @@ impl FolderTreeState {
 
     fn load_children_if_needed(&mut self, dir: &Path) {
         if !self.children_cache.contains_key(dir) {
-            let children = list_subdirectories(dir);
+            let mut children = list_subdirectories(dir);
+            sort_folder_nodes(&mut children, self.sort_by, self.sort_desc);
             self.children_cache.insert(dir.to_path_buf(), children);
         }
     }
@@ -356,15 +385,30 @@ pub fn list_subdirectories(dir: &Path) -> Vec<FolderNode> {
         let path = entry.path();
         let has_subdirs = dir_has_subdirs(&path);
         let name_lower = name.to_lowercase();
+        let modified = meta.modified().ok();
         nodes.push(FolderNode {
             path,
             name,
             name_lower,
+            modified,
             has_subdirs,
         });
     }
-    nodes.sort_unstable_by(|a, b| natural_cmp(&a.name_lower, &b.name_lower));
+    sort_folder_nodes(&mut nodes, FolderSortBy::Name, false);
     nodes
+}
+
+pub fn sort_folder_nodes(nodes: &mut [FolderNode], sort_by: FolderSortBy, desc: bool) {
+    nodes.sort_unstable_by(|a, b| {
+        let ord = match sort_by {
+            FolderSortBy::Name => natural_cmp(&a.name_lower, &b.name_lower),
+            FolderSortBy::Modified => a
+                .modified
+                .cmp(&b.modified)
+                .then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
+        };
+        if desc { ord.reverse() } else { ord }
+    });
 }
 
 /// Enumerates mounted drive letters quickly without probing unmounted floppy drives.
@@ -480,5 +524,48 @@ mod tests {
     fn available_drives_non_empty() {
         let drives = list_available_drives();
         assert!(!drives.is_empty());
+    }
+
+    #[test]
+    fn sort_folder_nodes_handles_name_and_modified_orders() {
+        use std::time::Duration;
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let t3 = SystemTime::UNIX_EPOCH + Duration::from_secs(300);
+        let mut nodes = vec![
+            FolderNode {
+                path: PathBuf::from("a10"),
+                name: "a10".into(),
+                name_lower: "a10".into(),
+                modified: Some(t1),
+                has_subdirs: false,
+            },
+            FolderNode {
+                path: PathBuf::from("a2"),
+                name: "a2".into(),
+                name_lower: "a2".into(),
+                modified: Some(t3),
+                has_subdirs: false,
+            },
+            FolderNode {
+                path: PathBuf::from("b1"),
+                name: "b1".into(),
+                name_lower: "b1".into(),
+                modified: Some(t2),
+                has_subdirs: false,
+            },
+        ];
+
+        sort_folder_nodes(&mut nodes, FolderSortBy::Name, false);
+        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["a2", "a10", "b1"]);
+
+        sort_folder_nodes(&mut nodes, FolderSortBy::Name, true);
+        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["b1", "a10", "a2"]);
+
+        sort_folder_nodes(&mut nodes, FolderSortBy::Modified, false);
+        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["a10", "b1", "a2"]);
+
+        sort_folder_nodes(&mut nodes, FolderSortBy::Modified, true);
+        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["a2", "b1", "a10"]);
     }
 }

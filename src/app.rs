@@ -13,7 +13,7 @@ use crate::folder::{
     is_supported_video, scan_directory, sort_entries, summarize_extensions,
 };
 use crate::file_assoc;
-use crate::folder_tree::FolderTreeState;
+use crate::folder_tree::{FolderSortBy, FolderTreeState};
 use crate::theme::Palette;
 use crate::video::{VideoMeta, VideoPlayer, VideoTools, missing_video_tools_message};
 use crate::viewport::{Viewport, ZoomMode};
@@ -150,6 +150,8 @@ impl LumeView {
         let video_tools = cache.video_tools();
         let compare_looping = config.video_loop;
         let folder_tree_resize_start_width = config.folder_tree_width;
+        let mut folder_tree = FolderTreeState::new();
+        folder_tree.set_sort(config.folder_tree_sort_by, config.folder_tree_sort_desc);
         let expected_fullscreen = window.is_fullscreen();
         let file_assoc_registered = file_assoc::is_registered();
         let mut viewport = Viewport::default();
@@ -202,7 +204,7 @@ impl LumeView {
             is_dragging_files: false,
 
             gallery_scroll_offset: 0.0,
-            folder_tree: FolderTreeState::new(),
+            folder_tree,
             folder_tree_resizing: false,
             folder_tree_resize_start_x: 0.0,
             folder_tree_resize_start_width,
@@ -824,8 +826,16 @@ impl LumeView {
         cx.notify();
     }
 
-    pub fn folder_tree_show_drives(&mut self, cx: &mut Context<Self>) {
-        self.folder_tree.go_to_drives();
+    pub fn folder_tree_set_sort(&mut self, sort_by: FolderSortBy, cx: &mut Context<Self>) {
+        if self.config.folder_tree_sort_by == sort_by {
+            self.config.folder_tree_sort_desc = !self.config.folder_tree_sort_desc;
+        } else {
+            self.config.folder_tree_sort_by = sort_by;
+            self.config.folder_tree_sort_desc = matches!(sort_by, FolderSortBy::Modified);
+        }
+        self.folder_tree
+            .set_sort(self.config.folder_tree_sort_by, self.config.folder_tree_sort_desc);
+        self.config.save();
         cx.notify();
     }
 

@@ -1,4 +1,5 @@
 use crate::folder::{MediaFilter, SortBy};
+use crate::folder_tree::FolderSortBy;
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub struct AppConfig {
     pub show_gallery: bool,
     pub show_folder_tree: bool,
     pub folder_tree_width: f32,
+    pub folder_tree_sort_by: FolderSortBy,
+    pub folder_tree_sort_desc: bool,
     pub show_inspector: bool,
     pub show_toolbar: bool,
     pub slideshow_interval_secs: f32,
@@ -50,6 +53,8 @@ impl Default for AppConfig {
             show_gallery: true,
             show_folder_tree: true,
             folder_tree_width: 240.0,
+            folder_tree_sort_by: FolderSortBy::Name,
+            folder_tree_sort_desc: false,
             show_inspector: false,
             show_toolbar: true,
             slideshow_interval_secs: 3.0,
