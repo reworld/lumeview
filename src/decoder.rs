@@ -1,7 +1,7 @@
 use crate::folder::is_supported_raw;
 use crate::metadata::{
-    ImageMetadata, format_system_time_utc, read_exif_fields, read_exif_orientation,
-    read_png_text_metadata,
+    ImageMetadata, compute_bgra_histogram, format_system_time_local, read_exif_orientation,
+    read_exif_summary, read_png_text_metadata,
 };
 use crate::raw::{decode_raw_full, decode_raw_thumbnail};
 use anyhow::{Context, Result, anyhow};
@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// Safe cap for GPU texture upload on D3D11 (directx_atlas allows 16384; 8192 keeps RAM/VRAM crisp & lean).
@@ -25,6 +25,12 @@ pub const MAX_DISPLAY_DIM: u32 = 8192;
 const MAX_ANIM_BYTES: usize = 192 * 1024 * 1024;
 /// Maximum target pixel dimension for SVG vector rasterization.
 const SVG_TARGET_MAX: u32 = 2048;
+
+static SVG_FONTDB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
+    let mut db = resvg::usvg::fontdb::Database::new();
+    db.load_system_fonts();
+    Arc::new(db)
+});
 
 #[derive(Clone)]
 pub struct DecodedImage {
@@ -61,81 +67,120 @@ pub fn sample_bgra_frame(
 pub fn decode_full(path: &Path) -> Result<DecodedImage> {
     let start = Instant::now();
     let file_meta = fs::metadata(path).with_context(|| format!("无法读取文件: {}", path.display()))?;
-    let modified_text = format_system_time_utc(file_meta.modified().ok());
+    let modified_text = format_system_time_local(file_meta.modified().ok());
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let orientation = if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "webp" | "heic" | "png" | "apng") {
-        read_exif_orientation(path)
+    let is_raw = is_supported_raw(path);
+    let exif_summary = if is_raw
+        || matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "webp" | "png" | "apng"
+        ) {
+        read_exif_summary(path)
     } else {
-        1
+        Default::default()
+    };
+    let orientation = exif_summary.orientation;
+
+    let mut raw_is_preview = false;
+    let mut raw_preview_dims = None;
+
+    let (
+        frames,
+        frame_delays_ms,
+        orig_w,
+        orig_h,
+        disp_w,
+        disp_h,
+        format_name,
+        color_type,
+        has_alpha,
+        downscaled,
+        frames_truncated,
+    ) = match ext.as_str() {
+        "svg" | "svgz" => {
+            let (mut rgba, ow, oh) = decode_svg(path, ext == "svgz", SVG_TARGET_MAX)?;
+            let alpha = detect_has_alpha(rgba.as_raw());
+            rgba_to_bgra_in_place(rgba.as_mut());
+            let (w, h) = rgba.dimensions();
+            (
+                smallvec::smallvec![Frame::new(rgba)],
+                vec![0],
+                ow,
+                oh,
+                w,
+                h,
+                if ext == "svgz" { "SVGZ 矢量" } else { "SVG 矢量" }.to_string(),
+                "RGBA8".to_string(),
+                alpha,
+                false,
+                false,
+            )
+        }
+        "jxl" => {
+            let (mut rgba, ow, oh) = decode_jxl(path)?;
+            let (rgba_final, downscaled) = cap_display_size(rgba, MAX_DISPLAY_DIM);
+            rgba = rgba_final;
+            let (w, h) = rgba.dimensions();
+            let alpha = detect_has_alpha(rgba.as_raw());
+            rgba_to_bgra_in_place(rgba.as_mut());
+            (
+                smallvec::smallvec![Frame::new(rgba)],
+                vec![0],
+                ow,
+                oh,
+                w,
+                h,
+                "JPEG XL".to_string(),
+                "RGBA8".to_string(),
+                alpha,
+                downscaled,
+                false,
+            )
+        }
+        _ if is_raw => {
+            let raw = decode_raw_full(path, MAX_DISPLAY_DIM)?;
+            let (w, h) = (raw.width, raw.height);
+            raw_is_preview = raw.is_embedded_preview;
+            let (ow, oh) = match exif_summary.sensor_dims {
+                Some((sw, sh)) if sw.max(sh) > w.max(h) => {
+                    raw_preview_dims = Some((w, h));
+                    (sw, sh)
+                }
+                _ => {
+                    if raw.is_embedded_preview {
+                        raw_preview_dims = Some((w, h));
+                    }
+                    (w, h)
+                }
+            };
+            (
+                smallvec::smallvec![Frame::new(raw.bgra)],
+                vec![0],
+                ow,
+                oh,
+                w,
+                h,
+                raw.format_name,
+                "RGB8".to_string(),
+                false,
+                false,
+                false,
+            )
+        }
+        "gif" => decode_gif_frames(path, orientation)?,
+        "webp" => decode_webp_frames(path, orientation)?,
+        "png" | "apng" => decode_png_or_apng(path, orientation)?,
+        _ => decode_raster_single(path, &ext, orientation)?,
     };
 
-    let (frames, frame_delays_ms, orig_w, orig_h, disp_w, disp_h, format_name, color_type, has_alpha, downscaled) =
-        match ext.as_str() {
-            "svg" | "svgz" => {
-                let (mut rgba, ow, oh) = decode_svg(path, ext == "svgz", SVG_TARGET_MAX)?;
-                let alpha = detect_has_alpha(rgba.as_raw());
-                rgba_to_bgra_in_place(rgba.as_mut());
-                let (w, h) = rgba.dimensions();
-                (
-                    smallvec::smallvec![Frame::new(rgba)],
-                    vec![0],
-                    ow,
-                    oh,
-                    w,
-                    h,
-                    if ext == "svgz" { "SVGZ 矢量" } else { "SVG 矢量" }.to_string(),
-                    "RGBA8".to_string(),
-                    alpha,
-                    false,
-                )
-            }
-            "jxl" => {
-                let (mut rgba, ow, oh) = decode_jxl(path)?;
-                let (rgba_final, downscaled) = cap_display_size(rgba, MAX_DISPLAY_DIM);
-                rgba = rgba_final;
-                let (w, h) = rgba.dimensions();
-                let alpha = detect_has_alpha(rgba.as_raw());
-                rgba_to_bgra_in_place(rgba.as_mut());
-                (
-                    smallvec::smallvec![Frame::new(rgba)],
-                    vec![0],
-                    ow,
-                    oh,
-                    w,
-                    h,
-                    "JPEG XL".to_string(),
-                    "RGBA8".to_string(),
-                    alpha,
-                    downscaled,
-                )
-            }
-            _ if is_supported_raw(path) => {
-                let mut raw = decode_raw_full(path, MAX_DISPLAY_DIM)?;
-                let (w, h) = (raw.width, raw.height);
-                rgba_to_bgra_in_place(raw.rgba.as_mut());
-                (
-                    smallvec::smallvec![Frame::new(raw.rgba)],
-                    vec![0],
-                    w,
-                    h,
-                    w,
-                    h,
-                    raw.format_name,
-                    "RGB8".to_string(),
-                    false,
-                    false,
-                )
-            }
-            "gif" => decode_gif_frames(path, orientation)?,
-            "webp" => decode_webp_frames(path, orientation)?,
-            "png" | "apng" => decode_png_or_apng(path, orientation)?,
-            _ => decode_raster_single(path, &ext, orientation)?,
-        };
+    let histogram = frames
+        .first()
+        .map(|f| Arc::new(compute_bgra_histogram(f.buffer().as_raw())));
 
     let frame_count = frames.len().max(1);
     let is_animated = frame_count > 1;
@@ -146,8 +191,8 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
 
     let decode_ms = start.elapsed().as_secs_f32() * 1000.0;
     let render_image = Arc::new(RenderImage::new(frames));
-    let exif = read_exif_fields(path);
-    let ai_prompt = read_png_text_metadata(path);
+    let mut ai_prompt = read_png_text_metadata(path);
+    ai_prompt.extend(exif_summary.ai_prompt);
 
     Ok(DecodedImage {
         render_image,
@@ -165,11 +210,15 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
             has_alpha,
             frame_count,
             is_animated,
+            frames_truncated,
             decode_ms,
             downscaled_for_gpu: downscaled,
+            raw_is_preview,
+            raw_preview_dims,
             modified_text,
-            exif,
+            exif: exif_summary.fields,
             ai_prompt,
+            histogram,
         },
     })
 }
@@ -192,6 +241,10 @@ pub fn thumbnail_from_decoded(decoded: &DecodedImage, max_dim: u32) -> Option<Ar
 }
 
 /// Fast aspect-fit thumbnail decoded to BGRA `RenderImage` (never decodes extra animation frames!).
+///
+/// For camera JPEGs (Sony/Canon/Nikon/iPhone), tries a 128 KB prefix read to extract the
+/// embedded EXIF IFD1 JPEG thumbnail first (20x-100x faster than decoding a 33MP photo),
+/// and always downscales with fast `Triangle` filtering before applying EXIF rotation.
 pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<Arc<RenderImage>> {
     let ext = path
         .extension()
@@ -206,17 +259,214 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<Arc<RenderImage>> {
             resize_fit(full, max_dim)
         }
         _ if is_supported_raw(path) => decode_raw_thumbnail(path, max_dim)?,
+        "jpg" | "jpeg" | "jpe" | "jfif" => {
+            if let Some(exif_thumb) = extract_jpeg_exif_thumbnail(path, max_dim) {
+                exif_thumb
+            } else {
+                let orient = read_exif_orientation(path);
+                let reader = open_image_reader(path, &ext)?;
+                let img = reader
+                    .decode()
+                    .with_context(|| format!("缩略图解码失败: {}", path.display()))?;
+                // Resize FIRST on fast Triangle filter, then rotate the tiny thumbnail!
+                let small = resize_fit(img.into_rgba8(), max_dim);
+                if orient != 1 {
+                    apply_orientation_dyn(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+                } else {
+                    small
+                }
+            }
+        }
         _ => {
+            let orient = read_exif_orientation(path);
             let reader = open_image_reader(path, &ext)?;
-            let img = reader.decode().with_context(|| format!("缩略图解码失败: {}", path.display()))?;
-            let oriented = apply_orientation_dyn(img, read_exif_orientation(path));
-            let thumb = oriented.thumbnail(max_dim, max_dim);
-            thumb.to_rgba8()
+            let img = reader
+                .decode()
+                .with_context(|| format!("缩略图解码失败: {}", path.display()))?;
+            let small = resize_fit(img.into_rgba8(), max_dim);
+            if orient != 1 {
+                apply_orientation_dyn(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+            } else {
+                small
+            }
         }
     };
 
     rgba_to_bgra_in_place(rgba.as_mut());
     Ok(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(rgba)])))
+}
+
+/// Extracts an embedded EXIF IFD1 JPEG thumbnail by reading at most the first 128 KB of a JPEG.
+fn extract_jpeg_exif_thumbnail(path: &Path, max_dim: u32) -> Option<RgbaImage> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = vec![0u8; 128 * 1024];
+    let mut n = 0usize;
+    while n < head.len() {
+        match file.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    head.truncate(n);
+    extract_jpeg_exif_thumbnail_bytes(&head, max_dim)
+}
+
+fn extract_jpeg_exif_thumbnail_bytes(head: &[u8], max_dim: u32) -> Option<RgbaImage> {
+    if head.len() < 32 || head[0] != 0xFF || head[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= head.len() {
+        if head[pos] != 0xFF {
+            return None;
+        }
+        while pos < head.len() && head[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= head.len() {
+            return None;
+        }
+        let marker = head[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            continue;
+        }
+        if pos + 2 > head.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([head[pos], head[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > head.len() {
+            return None;
+        }
+        let seg = &head[pos + 2..pos + seg_len];
+        if marker == 0xE1 && seg.len() > 14 && &seg[..6] == b"Exif\0\0" {
+            let tiff = &seg[6..];
+            let le = match &tiff[0..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return None,
+            };
+            let rd16 = |o: usize| -> Option<u16> {
+                let b = tiff.get(o..o + 2)?;
+                Some(if le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                })
+            };
+            let rd32 = |o: usize| -> Option<u32> {
+                let b = tiff.get(o..o + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                } else {
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                })
+            };
+            if rd16(2)? != 42 {
+                return None;
+            }
+            let ifd0 = rd32(4)? as usize;
+            let count0 = rd16(ifd0)? as usize;
+            let mut primary_orient = 1u32;
+            for i in 0..count0.min(128) {
+                let e = ifd0 + 2 + i * 12;
+                if rd16(e)? == 0x0112 {
+                    let v = rd16(e + 8)? as u32;
+                    if (1..=8).contains(&v) {
+                        primary_orient = v;
+                    }
+                    break;
+                }
+            }
+            let ifd1 = rd32(ifd0 + 2 + count0 * 12)? as usize;
+            if ifd1 == 0 || ifd1 + 2 > tiff.len() {
+                return None;
+            }
+            let count1 = rd16(ifd1)? as usize;
+            let mut thumb_off = None;
+            let mut thumb_len = None;
+            for i in 0..count1.min(128) {
+                let e = ifd1 + 2 + i * 12;
+                if e + 12 > tiff.len() {
+                    break;
+                }
+                match rd16(e)? {
+                    0x0201 => thumb_off = rd32(e + 8).map(|v| v as usize),
+                    0x0202 => thumb_len = rd32(e + 8).map(|v| v as usize),
+                    _ => {}
+                }
+            }
+            let (off, len) = (thumb_off?, thumb_len?);
+            if len < 512 {
+                return None;
+            }
+            let slice = tiff.get(off..off.checked_add(len)?)?;
+            if !slice.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                return None;
+            }
+            let img = image::load_from_memory_with_format(slice, ImageFormat::Jpeg).ok()?;
+            let (tw, th) = (img.width(), img.height());
+            // Reject tiny blurry thumbnails (<96px long edge) so filmstrip stays crisp.
+            if tw.max(th) < 96 {
+                return None;
+            }
+            let small = resize_fit(img.into_rgba8(), max_dim);
+            return Some(if primary_orient != 1 {
+                apply_orientation_dyn(DynamicImage::ImageRgba8(small), primary_orient).into_rgba8()
+            } else {
+                small
+            });
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+/// Fused single-pass `RGB8 -> BGRA8` conversion (skips intermediate RGBA8 buffer + second swap pass).
+pub fn rgb8_to_bgra8_fused(rgb: &image::RgbImage) -> RgbaImage {
+    let (w, h) = rgb.dimensions();
+    let src = rgb.as_raw();
+    let mut dst = vec![255u8; (w as usize) * (h as usize) * 4];
+    for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        // d[3] is already 255
+    }
+    RgbaImage::from_raw(w, h, dst).expect("fused bgra buffer matches dimensions")
+}
+
+/// Converts a `DynamicImage` directly into display-capped BGRA8, using fused RGB8->BGRA8 when opaque.
+pub fn dynamic_to_bgra_capped(img: DynamicImage, max_dim: u32) -> (RgbaImage, u32, u32, bool, bool) {
+    let has_alpha_type = img.color().has_alpha();
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (w, h) = rgb.dimensions();
+            if w <= max_dim && h <= max_dim {
+                let bgra = rgb8_to_bgra8_fused(&rgb);
+                return (bgra, w, h, false, false);
+            }
+            let scale = max_dim as f32 / w.max(h) as f32;
+            let nw = ((w as f32 * scale).round() as u32).max(1);
+            let nh = ((h as f32 * scale).round() as u32).max(1);
+            let resized = image::imageops::resize(&rgb, nw, nh, FilterType::Triangle);
+            let bgra = rgb8_to_bgra8_fused(&resized);
+            (bgra, nw, nh, false, true)
+        }
+        other => {
+            let rgba_raw = other.into_rgba8();
+            let (mut rgba, downscaled) = cap_display_size(rgba_raw, max_dim);
+            let (disp_w, disp_h) = rgba.dimensions();
+            let has_alpha = has_alpha_type && detect_has_alpha(rgba.as_raw());
+            rgba_to_bgra_in_place(rgba.as_mut());
+            (rgba, disp_w, disp_h, has_alpha, downscaled)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -304,7 +554,6 @@ pub fn save_frame_to_path(img: &RenderImage, frame_index: usize, dest: &Path) ->
     let mut rgba = bgra.to_vec();
     rgba_to_bgra_in_place(&mut rgba);
     let rgba_img = RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow!("像素缓冲尺寸异常"))?;
-    let dyn_img = DynamicImage::ImageRgba8(rgba_img);
 
     let ext = dest
         .extension()
@@ -312,13 +561,36 @@ pub fn save_frame_to_path(img: &RenderImage, frame_index: usize, dest: &Path) ->
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "jpg" | "jpeg" => dyn_img.to_rgb8().save_with_format(dest, ImageFormat::Jpeg)?,
-        "bmp" => dyn_img.to_rgb8().save_with_format(dest, ImageFormat::Bmp)?,
-        "webp" => dyn_img.save_with_format(dest, ImageFormat::WebP)?,
-        "tif" | "tiff" => dyn_img.save_with_format(dest, ImageFormat::Tiff)?,
-        _ => dyn_img.save_with_format(dest, ImageFormat::Png)?,
+        "jpg" | "jpeg" => flatten_rgba_on_white(&rgba_img).save_with_format(dest, ImageFormat::Jpeg)?,
+        "bmp" => flatten_rgba_on_white(&rgba_img).save_with_format(dest, ImageFormat::Bmp)?,
+        "webp" => DynamicImage::ImageRgba8(rgba_img).save_with_format(dest, ImageFormat::WebP)?,
+        "tif" | "tiff" => {
+            DynamicImage::ImageRgba8(rgba_img).save_with_format(dest, ImageFormat::Tiff)?
+        }
+        _ => DynamicImage::ImageRgba8(rgba_img).save_with_format(dest, ImageFormat::Png)?,
     }
     Ok(())
+}
+
+/// Alpha-composites an RGBA image over opaque white for opaque export formats (JPEG/BMP).
+fn flatten_rgba_on_white(rgba: &RgbaImage) -> image::RgbImage {
+    let (w, h) = rgba.dimensions();
+    let src = rgba.as_raw();
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in src.chunks_exact(4) {
+        let a = px[3] as u16;
+        if a == 255 {
+            out.extend_from_slice(&px[0..3]);
+        } else if a == 0 {
+            out.extend_from_slice(&[255, 255, 255]);
+        } else {
+            let inv = 255 - a;
+            out.push(((px[0] as u16 * a + 255 * inv + 127) / 255) as u8);
+            out.push(((px[1] as u16 * a + 255 * inv + 127) / 255) as u8);
+            out.push(((px[2] as u16 * a + 255 * inv + 127) / 255) as u8);
+        }
+    }
+    image::RgbImage::from_raw(w, h, out).expect("flattened rgb buffer matches dimensions")
 }
 
 type DecodedFramesResult = (
@@ -330,6 +602,7 @@ type DecodedFramesResult = (
     u32,
     String,
     String,
+    bool,
     bool,
     bool,
 );
@@ -350,27 +623,19 @@ fn open_image_reader(path: &Path, ext: &str) -> Result<ImageReader<BufReader<fs:
     Ok(reader2)
 }
 
-fn decode_raster_single(path: &Path, ext: &str, orientation: u32) -> Result<DecodedFramesResult> {
-    let reader = open_image_reader(path, ext)?;
-    let fmt_name = reader
-        .format()
-        .map(format_display_name)
-        .unwrap_or_else(|| ext.to_ascii_uppercase());
-    let img = reader
-        .decode()
-        .with_context(|| format!("图片解码失败: {}", path.display()))?;
+fn finalize_single_dynamic(
+    img: DynamicImage,
+    fmt_name: String,
+    orientation: u32,
+) -> DecodedFramesResult {
     let color_type = format!("{:?}", img.color());
-    let has_alpha_type = img.color().has_alpha();
     let oriented = apply_orientation_dyn(img, orientation);
     let (orig_w, orig_h) = (oriented.width(), oriented.height());
-    let rgba_raw = oriented.into_rgba8();
-    let (mut rgba, downscaled) = cap_display_size(rgba_raw, MAX_DISPLAY_DIM);
-    let (disp_w, disp_h) = rgba.dimensions();
-    let has_alpha = has_alpha_type && detect_has_alpha(rgba.as_raw());
-    rgba_to_bgra_in_place(rgba.as_mut());
+    let (bgra, disp_w, disp_h, has_alpha, downscaled) =
+        dynamic_to_bgra_capped(oriented, MAX_DISPLAY_DIM);
 
-    Ok((
-        smallvec::smallvec![Frame::new(rgba)],
+    (
+        smallvec::smallvec![Frame::new(bgra)],
         vec![0],
         orig_w,
         orig_h,
@@ -380,7 +645,20 @@ fn decode_raster_single(path: &Path, ext: &str, orientation: u32) -> Result<Deco
         color_type,
         has_alpha,
         downscaled,
-    ))
+        false,
+    )
+}
+
+fn decode_raster_single(path: &Path, ext: &str, orientation: u32) -> Result<DecodedFramesResult> {
+    let reader = open_image_reader(path, ext)?;
+    let fmt_name = reader
+        .format()
+        .map(format_display_name)
+        .unwrap_or_else(|| ext.to_ascii_uppercase());
+    let img = reader
+        .decode()
+        .with_context(|| format!("图片解码失败: {}", path.display()))?;
+    Ok(finalize_single_dynamic(img, fmt_name, orientation))
 }
 
 fn decode_gif_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResult> {
@@ -388,7 +666,7 @@ fn decode_gif_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResul
     let decoder = GifDecoder::new(BufReader::with_capacity(128 * 1024, file))
         .with_context(|| format!("GIF 解码失败: {}", path.display()))?;
     let mut frames_iter = decoder.into_frames();
-    let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled) =
+    let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled, truncated) =
         collect_animated_frames(&mut frames_iter, orientation)?;
     Ok((
         frames,
@@ -401,6 +679,7 @@ fn decode_gif_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResul
         "RGBA8".to_string(),
         has_alpha,
         downscaled,
+        truncated,
     ))
 }
 
@@ -410,7 +689,7 @@ fn decode_webp_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResu
         .with_context(|| format!("WebP 解码失败: {}", path.display()))?;
     if decoder.has_animation() {
         let mut frames_iter = decoder.into_frames();
-        let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled) =
+        let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled, truncated) =
             collect_animated_frames(&mut frames_iter, orientation)?;
         return Ok((
             frames,
@@ -423,10 +702,12 @@ fn decode_webp_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResu
             "RGBA8".to_string(),
             has_alpha,
             downscaled,
+            truncated,
         ));
     }
-    drop(decoder);
-    decode_raster_single(path, "webp", orientation)
+    let img = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("WebP 静态图解码失败: {}", path.display()))?;
+    Ok(finalize_single_dynamic(img, "WebP".to_string(), orientation))
 }
 
 fn decode_png_or_apng(path: &Path, orientation: u32) -> Result<DecodedFramesResult> {
@@ -436,7 +717,7 @@ fn decode_png_or_apng(path: &Path, orientation: u32) -> Result<DecodedFramesResu
     if decoder.is_apng().unwrap_or(false) {
         if let Ok(apng) = decoder.apng() {
             let mut frames_iter = apng.into_frames();
-            let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled) =
+            let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled, truncated) =
                 collect_animated_frames(&mut frames_iter, orientation)?;
             return Ok((
                 frames,
@@ -449,16 +730,20 @@ fn decode_png_or_apng(path: &Path, orientation: u32) -> Result<DecodedFramesResu
                 "RGBA8".to_string(),
                 has_alpha,
                 downscaled,
+                truncated,
             ));
         }
+        return decode_raster_single(path, "png", orientation);
     }
-    decode_raster_single(path, "png", orientation)
+    let img = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("PNG 解码失败: {}", path.display()))?;
+    Ok(finalize_single_dynamic(img, "PNG".to_string(), orientation))
 }
 
 fn collect_animated_frames(
     iter: &mut image::Frames<'_>,
     orientation: u32,
-) -> Result<(SmallVec<[Frame; 1]>, Vec<u32>, u32, u32, u32, u32, bool, bool)> {
+) -> Result<(SmallVec<[Frame; 1]>, Vec<u32>, u32, u32, u32, u32, bool, bool, bool)> {
     let mut frames: SmallVec<[Frame; 1]> = SmallVec::new();
     let mut delays = Vec::new();
     let mut total_bytes = 0usize;
@@ -468,6 +753,7 @@ fn collect_animated_frames(
     let mut disp_h = 0;
     let mut has_alpha = false;
     let mut downscaled = false;
+    let mut truncated = false;
 
     for next in iter.by_ref() {
         let frame = next.context("动画帧解码失败")?;
@@ -492,6 +778,7 @@ fn collect_animated_frames(
         }
         let frame_bytes = (rgba.width() as usize) * (rgba.height() as usize) * 4;
         if !frames.is_empty() && total_bytes.saturating_add(frame_bytes) > MAX_ANIM_BYTES {
+            truncated = true;
             break;
         }
         total_bytes = total_bytes.saturating_add(frame_bytes);
@@ -508,7 +795,17 @@ fn collect_animated_frames(
     if frames.is_empty() {
         return Err(anyhow!("未解码出任何有效帧"));
     }
-    Ok((frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled))
+    Ok((
+        frames,
+        delays,
+        orig_w,
+        orig_h,
+        disp_w,
+        disp_h,
+        has_alpha,
+        downscaled,
+        truncated,
+    ))
 }
 
 fn decode_svg(path: &Path, gzipped: bool, max_dim: u32) -> Result<(RgbaImage, u32, u32)> {
@@ -522,7 +819,8 @@ fn decode_svg(path: &Path, gzipped: bool, max_dim: u32) -> Result<(RgbaImage, u3
         raw
     };
 
-    let options = resvg::usvg::Options::default();
+    let mut options = resvg::usvg::Options::default();
+    options.fontdb = Arc::clone(&SVG_FONTDB);
     let tree = resvg::usvg::Tree::from_data(&svg_bytes, &options).context("SVG 解析失败")?;
     let size = tree.size();
     let orig_w = size.width().max(1.0).round() as u32;
@@ -666,8 +964,20 @@ fn resize_fit(img: RgbaImage, max_dim: u32) -> RgbaImage {
     image::imageops::resize(&img, nw, nh, FilterType::Triangle)
 }
 
+/// Vectorization-friendly word-level RGBA <-> BGRA in-place swap.
 #[inline]
 pub fn rgba_to_bgra_in_place(buf: &mut [u8]) {
+    #[cfg(target_endian = "little")]
+    {
+        let (prefix, words, suffix) = unsafe { buf.align_to_mut::<u32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            for w in words {
+                let v = *w;
+                *w = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
+            }
+            return;
+        }
+    }
     for px in buf.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
@@ -675,9 +985,13 @@ pub fn rgba_to_bgra_in_place(buf: &mut [u8]) {
 
 #[inline]
 fn detect_has_alpha(buf: &[u8]) -> bool {
-    // Stride-sample fast path for giant opaque photos, then check exact only if needed?
-    // Checking every pixel is already >10 GB/s in release builds (~1 ms for 12MP).
-    buf.chunks_exact(4).any(|px| px[3] < 255)
+    let mut chunks = buf.chunks_exact(16);
+    for c in chunks.by_ref() {
+        if (c[3] & c[7] & c[11] & c[15]) < 255 {
+            return true;
+        }
+    }
+    chunks.remainder().chunks_exact(4).any(|px| px[3] < 255)
 }
 
 fn transform_bgra_buffer(src: &[u8], w: u32, h: u32, t: ViewTransform) -> (Vec<u8>, u32, u32) {
@@ -779,6 +1093,80 @@ mod tests {
         assert_eq!(rgb_to_hsl(255, 0, 0), (0, 100, 50));
         assert_eq!(rgb_to_hsl(0, 255, 0), (120, 100, 50));
         assert_eq!(rgb_to_hsl(0, 0, 255), (240, 100, 50));
+    }
+
+    #[test]
+    fn flatten_rgba_on_white_composites_transparency_cleanly() {
+        let mut rgba = RgbaImage::new(3, 1);
+        rgba.put_pixel(0, 0, image::Rgba([10, 20, 30, 0])); // fully transparent -> pure white
+        rgba.put_pixel(1, 0, image::Rgba([255, 0, 0, 128])); // ~50% red on white
+        rgba.put_pixel(2, 0, image::Rgba([12, 34, 56, 255])); // opaque untouched
+        let rgb = flatten_rgba_on_white(&rgba);
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(1, 0).0[0], 255);
+        assert!((126..=129).contains(&rgb.get_pixel(1, 0).0[1]));
+        assert_eq!(rgb.get_pixel(2, 0).0, [12, 34, 56]);
+    }
+
+    #[test]
+    fn fused_rgb8_to_bgra8_matches_swizzled_rgba() {
+        let mut rgb = image::RgbImage::new(2, 1);
+        rgb.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        rgb.put_pixel(1, 0, image::Rgb([200, 150, 100]));
+        let bgra = rgb8_to_bgra8_fused(&rgb);
+        assert_eq!(bgra.as_raw(), &[30, 20, 10, 255, 100, 150, 200, 255]);
+    }
+
+    #[test]
+    fn extract_jpeg_exif_thumbnail_reads_ifd1_and_rotates() {
+        // Encode a 160x120 synthetic embedded JPEG thumbnail.
+        let thumb_rgb = image::RgbImage::from_fn(160, 120, |_, _| image::Rgb([40, 180, 220]));
+        let mut thumb_jpg = Vec::new();
+        DynamicImage::ImageRgb8(thumb_rgb)
+            .write_to(&mut std::io::Cursor::new(&mut thumb_jpg), ImageFormat::Jpeg)
+            .unwrap();
+
+        // Build minimal TIFF with IFD0 (Orientation = 6 -> 90° CW) and IFD1 (thumb offset/len).
+        // Header(8) + IFD0(2 + 12 + 4 = 18) = 26 -> IFD1 at 26 (2 + 24 + 4 = 30) -> thumb at 56.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        // IFD0: 1 entry (Orientation = 6)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes()); // next IFD -> IFD1
+        // IFD1: 2 entries (0x0201 offset=56, 0x0202 len)
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0201u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&56u32.to_le_bytes());
+        tiff.extend_from_slice(&0x0202u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(thumb_jpg.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 56);
+        tiff.extend_from_slice(&thumb_jpg);
+
+        // Wrap in JPEG SOI + APP1 Exif segment + dummy SOS.
+        let mut app1_body = b"Exif\0\0".to_vec();
+        app1_body.extend_from_slice(&tiff);
+        let seg_len = (app1_body.len() + 2) as u16;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(&app1_body);
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+
+        let out = extract_jpeg_exif_thumbnail_bytes(&jpeg, 128).expect("extract EXIF thumb");
+        // Rotated 90° CW: 160x120 -> 96x128 (portrait!).
+        assert!(out.height() > out.width());
+        assert_eq!(out.height(), 128);
     }
 
     #[test]

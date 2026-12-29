@@ -2,8 +2,12 @@
 name = "lumeview"
 version = "0.1.0"
 edition = "2024"
-description = "Ultra-fast, lightweight GPU-accelerated image viewer built with Rust and GPUI, inspired by ImageGlass"
+description = "Ultra-fast, lightweight GPU-accelerated image, camera RAW, and video viewer built with Rust and GPUI"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/reworld/lumeview"
+keywords = ["image-viewer", "gpui", "rust", "raw", "video"]
+categories = ["multimedia::images", "gui"]
 
 [dependencies]
 anyhow = "1"
@@ -47,4 +51,5 @@ opt-level = 2
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 strip = "symbols"

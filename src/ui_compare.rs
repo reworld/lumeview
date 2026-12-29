@@ -1,7 +1,8 @@
 use crate::app::LumeView;
 use crate::compare::{
-    CompareItemSize, CompareLayoutMode, CompareViewMode, compute_compare_layout,
-    compute_synced_image_rect, compute_synced_tile_rects, format_compare_time,
+    CompareItemSize, CompareLayoutMode, CompareSyncedTileRect, CompareViewMode,
+    compute_compare_layout, compute_synced_image_rect, compute_synced_tile_rects,
+    format_compare_time,
 };
 use crate::folder::is_supported_video;
 use crate::theme::{CheckerMode, Palette};
@@ -46,7 +47,7 @@ pub fn render_compare_view(
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let liquid_glass = this.config.liquid_glass;
+    let liquid_glass = false;
     let selected: Vec<PathBuf> = this.compare_selection.paths().to_vec();
     let count = selected.len();
 
@@ -158,9 +159,14 @@ fn render_compare_hud(
 ) -> impl IntoElement {
     let layout_mode = this.compare_layout_mode;
     let view_mode = this.compare_view_mode;
+    let is_ab = view_mode.is_ab_mode();
+    let wipe_pct = (this.compare_wipe_ratio * 100.0).round() as u32;
+    let overlay_alpha = this.compare_overlay_alpha;
     let zoom_pct = match view_mode {
         CompareViewMode::Collage => (this.compare_viewport.zoom * 100.0).round() as u32,
-        CompareViewMode::SyncedTile => (this.compare_synced_zoom * 100.0).round() as u32,
+        CompareViewMode::SyncedTile | CompareViewMode::SplitWipe | CompareViewMode::Overlay => {
+            (this.compare_synced_zoom * 100.0).round() as u32
+        }
     };
 
     let hud_pill = glass_bar_surface(div(), p, liquid_glass, 999.0, count > 0, true)
@@ -220,25 +226,125 @@ fn render_compare_hud(
             cx.listener(|t, _, w, cx| t.compare_clear_selection(w, cx)),
         ))
         .child(sep(p))
-        .child(layout_btn("cmp-lay-auto", CompareLayoutMode::Auto, layout_mode, p, liquid_glass, cx))
-        .child(layout_btn("cmp-lay-grid", CompareLayoutMode::Grid, layout_mode, p, liquid_glass, cx))
-        .child(layout_btn("cmp-lay-row", CompareLayoutMode::Row, layout_mode, p, liquid_glass, cx))
-        .child(layout_btn("cmp-lay-col", CompareLayoutMode::Column, layout_mode, p, liquid_glass, cx))
-        .child(sep(p))
-        .child(glass_pill_btn_accent(
-            "cmp-view-mode",
-            if view_mode == CompareViewMode::SyncedTile {
-                "同步视角"
-            } else {
-                "整图拼接"
-            },
-            view_mode == CompareViewMode::SyncedTile,
+        .when(!is_ab, |el| {
+            el.child(layout_btn(
+                "cmp-lay-auto",
+                CompareLayoutMode::Auto,
+                layout_mode,
+                p,
+                liquid_glass,
+                cx,
+            ))
+            .child(layout_btn(
+                "cmp-lay-grid",
+                CompareLayoutMode::Grid,
+                layout_mode,
+                p,
+                liquid_glass,
+                cx,
+            ))
+            .child(layout_btn(
+                "cmp-lay-row",
+                CompareLayoutMode::Row,
+                layout_mode,
+                p,
+                liquid_glass,
+                cx,
+            ))
+            .child(layout_btn(
+                "cmp-lay-col",
+                CompareLayoutMode::Column,
+                layout_mode,
+                p,
+                liquid_glass,
+                cx,
+            ))
+            .child(sep(p))
+        })
+        .child(view_mode_btn(
+            "cmp-vm-collage",
+            CompareViewMode::Collage,
+            "整图拼接",
+            view_mode,
             true,
             p,
-            p.badge_compare,
             liquid_glass,
-            cx.listener(|t, _, _, cx| t.compare_toggle_view_mode(cx)),
+            cx,
         ))
+        .child(view_mode_btn(
+            "cmp-vm-synced",
+            CompareViewMode::SyncedTile,
+            "同步视角",
+            view_mode,
+            true,
+            p,
+            liquid_glass,
+            cx,
+        ))
+        .child(view_mode_btn(
+            "cmp-vm-wipe",
+            CompareViewMode::SplitWipe,
+            "卷帘",
+            view_mode,
+            count >= 2,
+            p,
+            liquid_glass,
+            cx,
+        ))
+        .child(view_mode_btn(
+            "cmp-vm-overlay",
+            CompareViewMode::Overlay,
+            "叠图",
+            view_mode,
+            count >= 2,
+            p,
+            liquid_glass,
+            cx,
+        ))
+        .when(is_ab && count >= 2, |el| {
+            el.child(sep(p))
+                .child(glass_pill_btn(
+                    "cmp-swap-ab",
+                    "A↔B",
+                    false,
+                    true,
+                    p,
+                    liquid_glass,
+                    cx.listener(|t, _, _, cx| t.compare_swap_ab(cx)),
+                ))
+                .when(view_mode == CompareViewMode::SplitWipe, |e| {
+                    e.child(
+                        div()
+                            .flex_none()
+                            .px(px(4.0))
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("A {wipe_pct}% | B")),
+                    )
+                })
+                .when(view_mode == CompareViewMode::Overlay, |e| {
+                    const OVERLAY_PRESETS: &[(&str, &str, f32)] = &[
+                        ("cmp-ov-0", "仅A", 0.0),
+                        ("cmp-ov-25", "25%", 0.25),
+                        ("cmp-ov-50", "50%", 0.5),
+                        ("cmp-ov-75", "75%", 0.75),
+                        ("cmp-ov-100", "仅B", 1.0),
+                    ];
+                    e.children(OVERLAY_PRESETS.iter().copied().map(|(id, label, a)| {
+                        let active = (overlay_alpha - a).abs() < 0.05;
+                        glass_pill_btn_accent(
+                            id,
+                            label,
+                            active,
+                            true,
+                            p,
+                            p.badge_compare,
+                            liquid_glass,
+                            cx.listener(move |t, _, _, cx| t.compare_set_overlay_alpha(a, cx)),
+                        )
+                    }))
+                })
+        })
         .child(sep(p))
         .child(glass_pill_btn(
             "cmp-zout",
@@ -317,6 +423,28 @@ fn layout_btn(
         p.badge_compare,
         liquid_glass,
         cx.listener(move |t, _, _, cx| t.compare_set_layout(mode, cx)),
+    )
+}
+
+fn view_mode_btn(
+    id: &'static str,
+    mode: CompareViewMode,
+    label: &'static str,
+    current: CompareViewMode,
+    enabled: bool,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    glass_pill_btn_accent(
+        id,
+        label,
+        current == mode,
+        enabled,
+        p,
+        p.badge_compare,
+        liquid_glass,
+        cx.listener(move |t, _, _, cx| t.compare_set_view_mode(mode, cx)),
     )
 }
 
@@ -448,13 +576,17 @@ fn render_compare_canvas(
     let gap = this.config.compare_gap.clamp(0.0, 48.0);
     let layout_mode = this.compare_layout_mode;
     let view_mode = this.compare_view_mode;
+    let wipe_ratio = this.compare_wipe_ratio.clamp(0.02, 0.98);
+    let overlay_alpha = this.compare_overlay_alpha.clamp(0.0, 1.0);
     let viewport = this.compare_viewport;
     let synced_zoom = this.compare_synced_zoom;
     let synced_pan = this.compare_synced_pan;
     let grayscale = this.grayscale;
     let checker_mode = this.config.checker;
     let device_scale = this.device_scale;
-    let cursor = if this.compare_dragging {
+    let cursor = if this.compare_wipe_dragging {
+        CursorStyle::ResizeLeftRight
+    } else if this.compare_dragging {
         CursorStyle::ClosedHand
     } else {
         CursorStyle::OpenHand
@@ -505,6 +637,7 @@ fn render_compare_canvas(
                 })
                 .collect()
         }
+        CompareViewMode::SplitWipe | CompareViewMode::Overlay => Vec::new(),
     };
 
     let paint_items: Vec<(Option<Arc<RenderImage>>, u32, u32, bool, usize)> = items
@@ -552,6 +685,11 @@ fn render_compare_canvas(
             p.text
         };
         let remove_path = item.path.clone();
+        let fav_path = item.path.clone();
+        let is_fav = this.is_favorite(&item.path);
+        let tile_idx = cell.index;
+        let can_move_left = count > 1 && tile_idx > 0 && cell.w >= 145.0;
+        let can_move_right = count > 1 && tile_idx + 1 < count && cell.w >= 145.0;
         let show_loading = item.image.is_none() && item.error.is_none();
         let err_msg = item.error.clone();
         let loading_label = if item.is_video {
@@ -680,32 +818,139 @@ fn render_compare_canvas(
                         .when(cell.w >= 54.0, |el| {
                             el.child(
                                 div()
-                                    .id(gpui::ElementId::named_usize("cmp-rm", cell.index))
                                     .flex_none()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(999.0))
-                                    .bg(p.glass_bar)
-                                    .border_1()
-                                    .border_color(p.glass_border_outer)
                                     .flex()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .cursor_pointer()
-                                    .occlude()
-                                    .hover(move |s| {
-                                        s.bg(p.danger_hover)
-                                            .border_color(p.danger_hover)
-                                            .text_color(gpui::rgb(0xffffff))
+                                    .gap(px(4.0))
+                                    .when(can_move_left, |e| {
+                                        e.child(
+                                            div()
+                                                .id(gpui::ElementId::named_usize("cmp-mv-l", tile_idx))
+                                                .flex_none()
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(999.0))
+                                                .bg(p.glass_bar)
+                                                .border_1()
+                                                .border_color(p.glass_border_outer)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .cursor_pointer()
+                                                .occlude()
+                                                .hover(move |s| {
+                                                    s.bg(p.surface_hover).text_color(p.text)
+                                                })
+                                                .on_click(cx.listener(move |t, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    t.compare_move_item(tile_idx, tile_idx - 1, cx);
+                                                }))
+                                                .child("←"),
+                                        )
                                     })
-                                    .on_click(cx.listener(move |t, _, w, cx| {
-                                        cx.stop_propagation();
-                                        t.compare_remove_path(&remove_path, w, cx);
-                                    }))
-                                    .child("×"),
+                                    .when(can_move_right, |e| {
+                                        e.child(
+                                            div()
+                                                .id(gpui::ElementId::named_usize("cmp-mv-r", tile_idx))
+                                                .flex_none()
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(999.0))
+                                                .bg(p.glass_bar)
+                                                .border_1()
+                                                .border_color(p.glass_border_outer)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .cursor_pointer()
+                                                .occlude()
+                                                .hover(move |s| {
+                                                    s.bg(p.surface_hover).text_color(p.text)
+                                                })
+                                                .on_click(cx.listener(move |t, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    t.compare_move_item(tile_idx, tile_idx + 1, cx);
+                                                }))
+                                                .child("→"),
+                                        )
+                                    })
+                                    .when(cell.w >= 82.0, |e| {
+                                        e.child(
+                                            div()
+                                                .id(gpui::ElementId::named_usize("cmp-fav", tile_idx))
+                                                .flex_none()
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(999.0))
+                                                .bg(if is_fav {
+                                                    gpui::rgb(0xf59e0b)
+                                                } else {
+                                                    p.glass_bar
+                                                })
+                                                .border_1()
+                                                .border_color(if is_fav {
+                                                    gpui::rgb(0xf59e0b)
+                                                } else {
+                                                    p.glass_border_outer
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if is_fav {
+                                                    gpui::rgb(0x111827)
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .occlude()
+                                                .hover(move |s| {
+                                                    s.bg(gpui::rgb(0xf59e0b))
+                                                        .border_color(gpui::rgb(0xf59e0b))
+                                                        .text_color(gpui::rgb(0x111827))
+                                                })
+                                                .on_click(cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.toggle_favorite_path(&fav_path, w, cx);
+                                                }))
+                                                .child(if is_fav { "★" } else { "☆" }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(gpui::ElementId::named_usize("cmp-rm", cell.index))
+                                            .flex_none()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.glass_bar)
+                                            .border_1()
+                                            .border_color(p.glass_border_outer)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .cursor_pointer()
+                                            .occlude()
+                                            .hover(move |s| {
+                                                s.bg(p.danger_hover)
+                                                    .border_color(p.danger_hover)
+                                                    .text_color(gpui::rgb(0xffffff))
+                                            })
+                                            .on_click(cx.listener(move |t, _, w, cx| {
+                                                cx.stop_propagation();
+                                                t.compare_remove_path(&remove_path, w, cx);
+                                            }))
+                                            .child("×"),
+                                    ),
                             )
                         }),
                 ),
@@ -759,6 +1004,19 @@ fn render_compare_canvas(
                                     gap,
                                     layout_mode,
                                 );
+                            }
+                            CompareViewMode::SplitWipe | CompareViewMode::Overlay => {
+                                let (bw, bh) = item_sizes
+                                    .first()
+                                    .map(|s| (s.width.max(1), s.height.max(1)))
+                                    .unwrap_or((16, 9));
+                                let base_rect =
+                                    compute_synced_image_rect((0.0, 0.0, iw, ih), bw, bh, 1.0, 0.0, 0.0);
+                                this.compare_last_synced_tiles = vec![CompareSyncedTileRect {
+                                    index: 0,
+                                    slot_rect: (0.0, 0.0, iw, ih),
+                                    media_rect: base_rect,
+                                }];
                             }
                         }
                     });
@@ -938,11 +1196,356 @@ fn render_compare_canvas(
                                 ));
                             }
                         }
+                        CompareViewMode::SplitWipe => {
+                            let slot_rect = (0.0, 0.0, iw, ih);
+                            let slot_bounds = Bounds {
+                                origin: pad_origin,
+                                size: size(px(iw), px(ih)),
+                            };
+                            let clip_all = bounds.intersect(&slot_bounds);
+                            if clip_all.size.width > Pixels::ZERO
+                                && clip_all.size.height > Pixels::ZERO
+                            {
+                                window.paint_quad(quad(
+                                    clip_all,
+                                    corner_radii,
+                                    tile_bg,
+                                    Edges::default(),
+                                    rgba(0x00000000),
+                                    BorderStyle::Solid,
+                                ));
+
+                                let split_w = (iw * wipe_ratio).clamp(0.0, iw);
+                                let left_clip = Bounds {
+                                    origin: pad_origin,
+                                    size: size(px(split_w), px(ih)),
+                                }
+                                .intersect(&clip_all);
+                                let right_clip = Bounds {
+                                    origin: point(pad_origin.x + px(split_w), pad_origin.y),
+                                    size: size(px((iw - split_w).max(0.0)), px(ih)),
+                                }
+                                .intersect(&clip_all);
+
+                                for (item_idx, side_clip) in [(0usize, left_clip), (1usize, right_clip)] {
+                                    if side_clip.size.width <= Pixels::ZERO
+                                        || side_clip.size.height <= Pixels::ZERO
+                                    {
+                                        continue;
+                                    }
+                                    if let Some((Some(render_img), img_w, img_h, has_alpha, frame_idx)) =
+                                        paint_items.get(item_idx)
+                                    {
+                                        let (ix, iy, irw, irh) = compute_synced_image_rect(
+                                            slot_rect,
+                                            *img_w,
+                                            *img_h,
+                                            synced_zoom,
+                                            synced_pan.0,
+                                            synced_pan.1,
+                                        );
+                                        let img_bounds = Bounds {
+                                            origin: point(pad_origin.x + px(ix), pad_origin.y + px(iy)),
+                                            size: size(px(irw), px(irh)),
+                                        };
+                                        let vis = side_clip.intersect(&img_bounds);
+                                        if vis.size.width > Pixels::ZERO
+                                            && vis.size.height > Pixels::ZERO
+                                        {
+                                            if *has_alpha && checker_mode != CheckerMode::None {
+                                                paint_checkerboard_gpu(
+                                                    vis,
+                                                    p.checker_a,
+                                                    p.checker_b,
+                                                    Corners::default(),
+                                                    device_scale,
+                                                    window,
+                                                );
+                                            }
+                                            let safe_frame = (*frame_idx)
+                                                .min(render_img.frame_count().saturating_sub(1));
+                                            let _ = window.paint_image(
+                                                side_clip,
+                                                img_bounds,
+                                                Corners::default(),
+                                                Arc::clone(render_img),
+                                                safe_frame,
+                                                grayscale,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // Crisp vertical wipe divider line.
+                                let line_bounds = Bounds {
+                                    origin: point(pad_origin.x + px(split_w - 1.0), pad_origin.y),
+                                    size: size(px(2.0), px(ih)),
+                                };
+                                window.paint_quad(quad(
+                                    line_bounds,
+                                    Corners::default(),
+                                    p.accent,
+                                    Edges::default(),
+                                    rgba(0x00000000),
+                                    BorderStyle::Solid,
+                                ));
+                                window.paint_quad(quad(
+                                    slot_bounds,
+                                    corner_radii,
+                                    rgba(0x00000000),
+                                    border_widths,
+                                    tile_border,
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                        }
+                        CompareViewMode::Overlay => {
+                            let slot_rect = (0.0, 0.0, iw, ih);
+                            let slot_bounds = Bounds {
+                                origin: pad_origin,
+                                size: size(px(iw), px(ih)),
+                            };
+                            let clip_all = bounds.intersect(&slot_bounds);
+                            if clip_all.size.width > Pixels::ZERO
+                                && clip_all.size.height > Pixels::ZERO
+                            {
+                                window.paint_quad(quad(
+                                    clip_all,
+                                    corner_radii,
+                                    tile_bg,
+                                    Edges::default(),
+                                    rgba(0x00000000),
+                                    BorderStyle::Solid,
+                                ));
+                                if let Some((Some(render_img), img_w, img_h, has_alpha, frame_idx)) =
+                                    paint_items.first()
+                                {
+                                    let (ix, iy, irw, irh) = compute_synced_image_rect(
+                                        slot_rect,
+                                        *img_w,
+                                        *img_h,
+                                        synced_zoom,
+                                        synced_pan.0,
+                                        synced_pan.1,
+                                    );
+                                    let img_bounds = Bounds {
+                                        origin: point(pad_origin.x + px(ix), pad_origin.y + px(iy)),
+                                        size: size(px(irw), px(irh)),
+                                    };
+                                    let vis = clip_all.intersect(&img_bounds);
+                                    if vis.size.width > Pixels::ZERO
+                                        && vis.size.height > Pixels::ZERO
+                                    {
+                                        if *has_alpha && checker_mode != CheckerMode::None {
+                                            paint_checkerboard_gpu(
+                                                vis,
+                                                p.checker_a,
+                                                p.checker_b,
+                                                Corners::default(),
+                                                device_scale,
+                                                window,
+                                            );
+                                        }
+                                        let safe_frame = (*frame_idx)
+                                            .min(render_img.frame_count().saturating_sub(1));
+                                        let _ = window.paint_image(
+                                            clip_all,
+                                            img_bounds,
+                                            Corners::default(),
+                                            Arc::clone(render_img),
+                                            safe_frame,
+                                            grayscale,
+                                        );
+                                    }
+                                }
+                                window.paint_quad(quad(
+                                    slot_bounds,
+                                    corner_radii,
+                                    rgba(0x00000000),
+                                    border_widths,
+                                    tile_border,
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                        }
                     }
                 },
             )
             .size_full(),
         )
+        .when(view_mode == CompareViewMode::Overlay && items.len() >= 2, |el| {
+            let b = &items[1];
+            if let Some(b_img) = &b.image {
+                let (ix, iy, irw, irh) = compute_synced_image_rect(
+                    (0.0, 0.0, inner_vw, inner_vh),
+                    b.width,
+                    b.height,
+                    synced_zoom,
+                    synced_pan.0,
+                    synced_pan.1,
+                );
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(CANVAS_PAD))
+                        .top(px(CANVAS_PAD))
+                        .w(px(inner_vw))
+                        .h(px(inner_vh))
+                        .rounded(px(CELL_RADIUS))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(ix))
+                                .top(px(iy))
+                                .w(px(irw))
+                                .h(px(irh))
+                                .opacity(overlay_alpha)
+                                .child(
+                                    img(Arc::clone(b_img))
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Fill),
+                                ),
+                        ),
+                )
+            } else {
+                el
+            }
+        })
+        .when(view_mode == CompareViewMode::SplitWipe && items.len() >= 2, |el| {
+            let handle_x = CANVAS_PAD + inner_vw * wipe_ratio;
+            let handle_y = CANVAS_PAD + inner_vh * 0.5;
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(handle_x - 18.0))
+                    .top(px(handle_y - 18.0))
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(999.0))
+                    .bg(p.accent)
+                    .border_2()
+                    .border_color(gpui::rgb(0xffffff))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.accent_text)
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child("⇄"),
+            )
+        })
+        .when(view_mode.is_ab_mode() && items.len() >= 2, |el| {
+            let a = &items[0];
+            let b = &items[1];
+            let a_fav = this.is_favorite(&a.path);
+            let b_fav = this.is_favorite(&b.path);
+            let a_path = a.path.clone();
+            let b_path = b.path.clone();
+            let a_label = format!("A · {} ({}×{})", a.name, a.width, a.height);
+            let b_label = if view_mode == CompareViewMode::Overlay {
+                format!(
+                    "B ({}%) · {} ({}×{})",
+                    (overlay_alpha * 100.0).round() as u32,
+                    b.name,
+                    b.width,
+                    b.height
+                )
+            } else {
+                format!("B · {} ({}×{})", b.name, b.width, b.height)
+            };
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(CANVAS_PAD + 8.0))
+                    .left(px(CANVAS_PAD + 8.0))
+                    .right(px(CANVAS_PAD + 8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .max_w(px(340.0))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(p.glass_bar)
+                            .border_1()
+                            .border_color(p.accent)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(a_label),
+                            )
+                            .child(
+                                div()
+                                    .id("cmp-ab-fav-a")
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if a_fav { gpui::rgb(0xf59e0b) } else { p.text_dim })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.toggle_favorite_path(&a_path, w, cx);
+                                    }))
+                                    .child(if a_fav { "★" } else { "☆" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(340.0))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(p.glass_bar)
+                            .border_1()
+                            .border_color(p.badge_compare)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(b_label),
+                            )
+                            .child(
+                                div()
+                                    .id("cmp-ab-fav-b")
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if b_fav { gpui::rgb(0xf59e0b) } else { p.text_dim })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.toggle_favorite_path(&b_path, w, cx);
+                                    }))
+                                    .child(if b_fav { "★" } else { "☆" }),
+                            ),
+                    ),
+            )
+        })
         .children(overlay_nodes)
         .when(count == 1, |el| {
             el.child(

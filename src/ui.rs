@@ -377,7 +377,7 @@ pub fn render_root(
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let p = this.palette();
-    let liquid_glass = this.config.liquid_glass;
+    let liquid_glass = false;
     let has_media = this.current_entry().is_some();
     let is_video = this.is_active_video();
     let is_anim_img = !is_video
@@ -388,7 +388,8 @@ pub fn render_root(
     let show_chrome = !this.show_clean_mode;
     let win_w = f32::from(window.bounds().size.width).max(320.0);
     let win_h = f32::from(window.bounds().size.height).max(240.0);
-    this.last_window_width = win_w;
+    let compact_mode = win_w < 780.0;
+    this.record_window_bounds(win_w, win_h, window.is_maximized(), window.is_fullscreen(), cx);
     let (tb_inline, tb_overflow, tb_left_offset) = if show_chrome && this.config.show_toolbar {
         compute_toolbar_overflow(this, win_w)
     } else {
@@ -400,10 +401,18 @@ pub fn render_root(
         !this.compare_active && is_video && this.active_video.is_some();
     let show_single_anim_bar =
         !this.compare_active && is_anim_img && this.active_image.is_some();
+    let show_compact_touch_bar = compact_mode
+        && show_chrome
+        && !this.compare_active
+        && has_media
+        && !show_single_video_bar
+        && !show_single_anim_bar;
     let toast_bottom = if this.compare_active && !this.compare_selection.is_empty() {
         66.0
     } else if show_single_video_bar || show_single_anim_bar {
         72.0
+    } else if show_compact_touch_bar {
+        62.0
     } else {
         16.0
     };
@@ -448,8 +457,8 @@ pub fn render_root(
                 .flex()
                 .flex_row()
                 .overflow_hidden()
-                .when(show_chrome && this.config.show_folder_tree, |el| {
-                    el.child(render_folder_tree(this, p, cx)).child(
+                .when(show_chrome && !compact_mode && this.config.show_folder_tree, |el| {
+                    el.child(render_folder_tree(this, None, p, cx)).child(
                         div()
                             .id("folder-tree-splitter")
                             .w(px(4.0))
@@ -464,11 +473,11 @@ pub fn render_root(
                             ),
                     )
                 })
-                .when(show_chrome && !this.config.show_folder_tree, |el| {
+                .when(show_chrome && (compact_mode || !this.config.show_folder_tree), |el| {
                     el.child(
                         div()
                             .id("folder-tree-reopen")
-                            .w(px(16.0))
+                            .w(px(if compact_mode { 22.0 } else { 16.0 }))
                             .h_full()
                             .flex_none()
                             .bg(p.chrome_bg)
@@ -494,13 +503,17 @@ pub fn render_root(
                         .child(if this.compare_active {
                             crate::ui_compare::render_compare_view(this, p, cx).into_any_element()
                         } else if has_media {
-                            render_viewport_canvas(this, p, liquid_glass, cx).into_any_element()
+                            render_viewport_canvas(this, compact_mode, p, liquid_glass, cx)
+                                .into_any_element()
                         } else if let Some(msg) = this.folder_empty_message.clone() {
                             render_empty_folder_state(this, msg, p, liquid_glass, cx)
                                 .into_any_element()
                         } else {
                             render_empty_state(this.app_icon.clone(), p, liquid_glass, cx)
                                 .into_any_element()
+                        })
+                        .when(show_compact_touch_bar, |el| {
+                            el.child(render_compact_touch_bar(this, p, cx))
                         })
                         .when(show_single_video_bar, |el| {
                             el.child(render_video_controls(this, p, liquid_glass, cx))
@@ -531,18 +544,88 @@ pub fn render_root(
                         }),
                 )
                 .when(
-                    show_chrome && !this.compare_active && this.config.show_inspector && has_media,
-                    |el| el.child(render_inspector(this, p, liquid_glass, cx)),
+                    show_chrome
+                        && !compact_mode
+                        && !this.compare_active
+                        && this.config.show_inspector
+                        && has_media,
+                    |el| el.child(render_inspector(this, None, p, liquid_glass, cx)),
+                )
+                // Narrow/portrait phone RDP mode: float folder tree as slide-over drawer.
+                .when(show_chrome && compact_mode && this.config.show_folder_tree, |el| {
+                    let drawer_w = (win_w * 0.78).clamp(220.0, 300.0);
+                    el.child(
+                        div()
+                            .id("compact-tree-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x00000066))
+                            .flex()
+                            .flex_row()
+                            .occlude()
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                cx.stop_propagation();
+                                t.toggle_folder_tree(cx);
+                            }))
+                            .child(
+                                div()
+                                    .id("compact-tree-panel")
+                                    .h_full()
+                                    .occlude()
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(render_folder_tree(this, Some(drawer_w), p, cx)),
+                            ),
+                    )
+                })
+                // Narrow/portrait phone RDP mode: float inspector as right slide-over drawer.
+                .when(
+                    show_chrome
+                        && compact_mode
+                        && !this.compare_active
+                        && this.config.show_inspector
+                        && has_media,
+                    |el| {
+                        let drawer_w = (win_w * 0.86).clamp(260.0, 320.0);
+                        el.child(
+                            div()
+                                .id("compact-insp-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x00000066))
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .occlude()
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    cx.stop_propagation();
+                                    t.toggle_inspector(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .id("compact-insp-panel")
+                                        .h_full()
+                                        .occlude()
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(render_inspector(
+                                            this,
+                                            Some(drawer_w),
+                                            p,
+                                            liquid_glass,
+                                            cx,
+                                        )),
+                                ),
+                        )
+                    },
                 ),
         )
         .when(show_chrome && !this.all_entries.is_empty(), |el| {
             el.child(render_filter_sort_bar(this, p, cx))
         })
         .when(show_chrome && this.config.show_gallery && !this.entries.is_empty(), |el| {
-            el.child(render_gallery_strip(this, win_w, p, liquid_glass, cx))
+            el.child(render_gallery_strip(this, win_w, compact_mode, p, liquid_glass, cx))
         })
         .when(show_chrome, |el| {
-            el.child(render_status_bar(this, p, liquid_glass, cx))
+            el.child(render_status_bar(this, win_w, p, liquid_glass, cx))
         })
         .when(show_overflow_menu, |el| {
             el.child(render_toolbar_overflow_menu(
@@ -553,11 +636,20 @@ pub fn render_root(
                 cx,
             ))
         })
+        .when_some(this.context_menu_pos, |el, pos| {
+            el.child(render_context_menu(this, pos, win_w, win_h, p, cx))
+        })
         .when(this.show_help, |el| {
             el.child(render_help_overlay(p, liquid_glass, cx))
         })
         .when(this.show_settings, |el| {
             el.child(render_settings_overlay(this, p, cx))
+        })
+        .when(this.show_quick_archive, |el| {
+            el.child(render_quick_archive_overlay(this, p, cx))
+        })
+        .when(this.rename_active, |el| {
+            el.child(render_rename_overlay(this, p, cx))
         })
 }
 
@@ -721,7 +813,10 @@ fn render_titlebar(
                     p,
                     true,
                     WindowControlArea::Close,
-                    cx.listener(|_, _, w, _| w.remove_window()),
+                    cx.listener(|t, _, w, _| {
+                        t.flush_window_bounds();
+                        w.remove_window();
+                    }),
                 )),
         )
 }
@@ -734,26 +829,46 @@ fn win_ctrl_btn(
     area: WindowControlArea,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let hover_fg = if is_close { rgb(0xffffff) } else { p.text };
     div()
         .id(id)
+        .group(id)
+        .relative()
         .w(px(36.0))
         .h(px(28.0))
         .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
-        .text_color(p.text_muted)
         .cursor_pointer()
         .window_control_area(area)
         .hover(move |s| {
             if is_close {
-                s.bg(p.danger_hover).text_color(rgb(0xffffff))
+                s.bg(p.danger_hover)
             } else {
-                s.bg(p.glass_control_hover).text_color(p.text)
+                s.bg(p.glass_control_hover)
             }
         })
         .on_click(on_click)
-        .child(icons::icon(svg_data, 13.0, p.text_muted))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group_hover(id, |s| s.opacity(0.0))
+                .child(icons::icon(svg_data, 13.0, p.text_muted)),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.0)
+                .group_hover(id, |s| s.opacity(1.0))
+                .child(icons::icon(svg_data, 13.0, hover_fg)),
+        )
 }
 
 #[derive(Clone, Copy)]
@@ -1498,6 +1613,7 @@ fn render_toolbar_overflow_menu(
 
 fn render_viewport_canvas(
     this: &mut LumeView,
+    compact_mode: bool,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
@@ -1518,6 +1634,10 @@ fn render_viewport_canvas(
     let loading = this.loading_active || (is_video && this.active_video.is_some() && displayed.is_none() && this.video_error.is_none());
     let img_err = this.load_error.clone();
     let vid_err = this.video_error.clone();
+    let show_edge_nav = !compact_mode
+        && this.entries.len() > 1
+        && !this.dragging
+        && !this.color_picker_active;
     let cursor = if this.color_picker_active {
         CursorStyle::Crosshair
     } else if this.dragging {
@@ -1542,6 +1662,13 @@ fn render_viewport_canvas(
         .overflow_hidden()
         .cursor(cursor)
         .on_mouse_down(MouseButton::Left, cx.listener(LumeView::handle_canvas_mouse_down))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|t, e: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                t.open_context_menu((f32::from(e.position.x), f32::from(e.position.y)), cx);
+            }),
+        )
         .on_mouse_move(cx.listener(LumeView::handle_canvas_mouse_move))
         .on_mouse_up(MouseButton::Left, cx.listener(LumeView::handle_canvas_mouse_up))
         .on_scroll(cx.listener(LumeView::handle_canvas_scroll))
@@ -1757,6 +1884,206 @@ fn render_viewport_canvas(
                     ),
             )
         })
+        // Desktop subtle edge hover arrows (‹ / ›) for effortless one-handed mouse navigation.
+        .when(show_edge_nav, |el| {
+            el.child(
+                div()
+                    .id("canvas-edge-prev")
+                    .group("edge-prev")
+                    .absolute()
+                    .left_0()
+                    .top(px(64.0))
+                    .bottom(px(64.0))
+                    .w(px(52.0))
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .pl(px(8.0))
+                    .cursor_pointer()
+                    .occlude()
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        cx.stop_propagation();
+                        t.navigate(-1, w, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .h(px(56.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0x0f172ab8))
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover("edge-prev", |s| s.opacity(1.0))
+                            .child(icons::icon(icons::CHEVRON_LEFT, 18.0, rgb(0xffffff))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("canvas-edge-next")
+                    .group("edge-next")
+                    .absolute()
+                    .right_0()
+                    .top(px(64.0))
+                    .bottom(px(64.0))
+                    .w(px(52.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(8.0))
+                    .cursor_pointer()
+                    .occlude()
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        cx.stop_propagation();
+                        t.navigate(1, w, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .h(px(56.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0x0f172ab8))
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover("edge-next", |s| s.opacity(1.0))
+                            .child(icons::icon(icons::CHEVRON_RIGHT, 18.0, rgb(0xffffff))),
+                    ),
+            )
+        })
+}
+
+/// Floating bottom one-thumb quick control bar shown on narrow/portrait phone Remote Desktop windows.
+fn render_compact_touch_bar(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let is_fav = this
+        .current_entry()
+        .is_some_and(|e| this.is_favorite_entry(e));
+    let is_actual = matches!(this.viewport.mode, ZoomMode::ActualSize);
+    let can_nav = this.entries.len() > 1;
+    let is_video = this.is_active_video();
+
+    let touch_btn = |id: &'static str,
+                     label: &'static str,
+                     active: bool,
+                     active_bg: Rgba,
+                     active_fg: Rgba,
+                     on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>| {
+        div()
+            .id(id)
+            .h(px(34.0))
+            .min_w(px(38.0))
+            .px(px(10.0))
+            .rounded(px(999.0))
+            .bg(if active { active_bg } else { p.surface })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if active { active_fg } else { p.text })
+            .cursor_pointer()
+            .occlude()
+            .hover(move |s| {
+                if active {
+                    s.bg(active_bg)
+                } else {
+                    s.bg(p.surface_hover)
+                }
+            })
+            .on_click(move |e, w, cx| {
+                cx.stop_propagation();
+                on_click(e, w, cx);
+            })
+            .child(label)
+    };
+
+    div()
+        .absolute()
+        .bottom(px(12.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("compact-touch-pill")
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(999.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(can_nav, |el| {
+                    el.child(touch_btn(
+                        "ctb-prev",
+                        "‹",
+                        false,
+                        p.accent,
+                        p.accent_text,
+                        Box::new(cx.listener(|t, _, w, cx| t.navigate(-1, w, cx))),
+                    ))
+                })
+                .child(touch_btn(
+                    "ctb-fav",
+                    if is_fav { "★ 已藏" } else { "☆ 收藏" },
+                    is_fav,
+                    rgb(0xf59e0b),
+                    rgb(0x111827),
+                    Box::new(cx.listener(|t, _, w, cx| t.toggle_favorite_current(w, cx))),
+                ))
+                .child(touch_btn(
+                    "ctb-zoom",
+                    if is_actual { "适应" } else { "1:1" },
+                    is_actual,
+                    p.surface_active,
+                    p.accent,
+                    Box::new(cx.listener(|t, _, _, cx| t.toggle_fit_actual(None, cx))),
+                ))
+                .when(!is_video, |el| {
+                    el.child(touch_btn(
+                        "ctb-rot",
+                        "↻",
+                        false,
+                        p.surface_active,
+                        p.accent,
+                        Box::new(cx.listener(|t, _, w, cx| t.rotate_cw(w, cx))),
+                    ))
+                })
+                .child(touch_btn(
+                    "ctb-arch",
+                    "归档",
+                    this.show_quick_archive,
+                    p.surface_active,
+                    p.accent,
+                    Box::new(cx.listener(|t, _, _, cx| t.toggle_quick_archive(cx))),
+                ))
+                .when(can_nav, |el| {
+                    el.child(touch_btn(
+                        "ctb-next",
+                        "›",
+                        false,
+                        p.accent,
+                        p.accent_text,
+                        Box::new(cx.listener(|t, _, w, cx| t.navigate(1, w, cx))),
+                    ))
+                }),
+        )
 }
 
 fn render_video_controls(
@@ -2204,10 +2531,11 @@ fn tree_icon_btn(
 
 fn render_folder_tree(
     this: &mut LumeView,
+    width_override: Option<f32>,
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let sidebar_w = this.config.folder_tree_width.clamp(160.0, 520.0);
+    let sidebar_w = width_override.unwrap_or_else(|| this.config.folder_tree_width.clamp(160.0, 520.0));
     let root_label = this.folder_tree.root_label();
     let has_root = this.folder_tree.root.is_some();
     let tree_sort_by = this.config.folder_tree_sort_by;
@@ -2220,7 +2548,7 @@ fn render_folder_tree(
     let tree_sort_btn = |id: &'static str, s: FolderSortBy, base: &'static str| {
         let active = tree_sort_by == s;
         let label = if active {
-            format!("{base} {}", if tree_sort_desc { "↓" } else { "↑" })
+            format!("{base}{}", if tree_sort_desc { "↓" } else { "↑" })
         } else {
             base.to_string()
         };
@@ -2282,52 +2610,48 @@ fn render_folder_tree(
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_between()
                 .gap(px(2.0))
                 .border_b_1()
                 .border_color(p.border)
-                .child(tree_icon_btn(
-                    "ft-up",
-                    "上级",
-                    has_root,
-                    p,
-                    cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
-                ))
-                .child(tree_icon_btn(
-                    "ft-open",
-                    "打开",
-                    true,
-                    p,
-                    cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
-                ))
-                .child(tree_icon_btn(
-                    "ft-refresh",
-                    "刷新",
-                    true,
-                    p,
-                    cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
-                )),
-        )
-        .child(
-            div()
-                .h(px(26.0))
-                .px(px(6.0))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .border_b_1()
-                .border_color(p.border)
+                .overflow_hidden()
                 .child(
                     div()
-                        .flex_none()
-                        .pr(px(2.0))
-                        .text_xs()
-                        .text_color(p.text_dim)
-                        .child("排序:"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(1.0))
+                        .child(tree_icon_btn(
+                            "ft-up",
+                            "上级",
+                            has_root,
+                            p,
+                            cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
+                        ))
+                        .child(tree_icon_btn(
+                            "ft-open",
+                            "打开",
+                            true,
+                            p,
+                            cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
+                        ))
+                        .child(tree_icon_btn(
+                            "ft-refresh",
+                            "刷新",
+                            true,
+                            p,
+                            cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
+                        )),
                 )
-                .child(tree_sort_btn("ft-srt-name", FolderSortBy::Name, "名称"))
-                .child(tree_sort_btn("ft-srt-time", FolderSortBy::Modified, "时间")),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(1.0))
+                        .child(tree_sort_btn("ft-srt-name", FolderSortBy::Name, "名称"))
+                        .child(tree_sort_btn("ft-srt-time", FolderSortBy::Modified, "时间")),
+                ),
         )
         .child(
             div()
@@ -2618,7 +2942,7 @@ fn render_filter_sort_bar(
 ) -> impl IntoElement {
     let cur_filter = this.config.media_filter;
     let show_raw = this.effective_show_raw();
-    let has_raw = this.all_entries.iter().any(|e| e.is_raw());
+    let has_raw = this.dir_has_raw;
     let fav_only = this.favorites_only;
     let fav_count = this.current_dir_fav_count;
     let cur_ext = this.ext_filter.clone();
@@ -2702,6 +3026,29 @@ fn render_filter_sort_bar(
                     p,
                     cx.listener(|t, _, w, cx| t.toggle_favorites_only(w, cx)),
                 ))
+                .when(fav_count > 0, |el| {
+                    el.child(filter_chip(
+                        "flt-fav-export",
+                        "导出收藏",
+                        false,
+                        p,
+                        cx.listener(|t, _, w, cx| t.export_favorites_to_folder(w, cx)),
+                    ))
+                    .child(filter_chip(
+                        "flt-fav-xmp",
+                        "写XMP",
+                        false,
+                        p,
+                        cx.listener(|t, _, _, cx| t.write_favorites_xmp(cx)),
+                    ))
+                })
+                .child(filter_chip(
+                    "flt-archive",
+                    "归档",
+                    this.show_quick_archive,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_quick_archive(cx)),
+                ))
                 .when(ext_items.len() > 1, |el| {
                     el.child(sep(p))
                         .child(filter_chip(
@@ -2755,14 +3102,15 @@ fn render_settings_overlay(
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let registered = this.file_assoc_registered;
-    let inc_raw = this.file_assoc_include_raw;
-    let inc_vid = this.file_assoc_include_video;
+    let inc_raw = this.config.file_assoc_include_raw;
+    let inc_vid = this.config.file_assoc_include_video;
     let ffmpeg_ok = this.video_tools.is_some();
     let cur_interval = this.config.slideshow_interval_secs;
     let cur_cache = this.config.max_cache_mb;
     let wrap_around = this.config.wrap_around;
     let show_tree = this.config.show_folder_tree;
     let video_loop = this.config.video_loop;
+    let pair_raw_jpg = this.config.pair_raw_jpg;
 
     div()
         .id("settings-backdrop")
@@ -3008,6 +3356,17 @@ fn render_settings_overlay(
                                             video_loop,
                                             p,
                                             cx.listener(|t, _, w, cx| t.video_toggle_loop(w, cx)),
+                                        ))
+                                        .child(filter_chip(
+                                            "set-pair-raw",
+                                            if pair_raw_jpg {
+                                                "✓ 联动同名 RAW（删/导/归档/改名）"
+                                            } else {
+                                                "○ 联动同名 RAW"
+                                            },
+                                            pair_raw_jpg,
+                                            p,
+                                            cx.listener(|t, _, _, cx| t.toggle_pair_raw_jpg(cx)),
                                         )),
                                 )
                                 .child(
@@ -3068,13 +3427,43 @@ fn render_settings_overlay(
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(if ffmpeg_ok { p.success } else { p.warning })
-                                        .child(if ffmpeg_ok {
-                                            "FFmpeg 状态：已检测到，可正常播放视频与生成视频缩略图"
-                                        } else {
-                                            "FFmpeg 状态：未检测到（图片/RAW 浏览不受影响）"
-                                        }),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if ffmpeg_ok { p.success } else { p.warning })
+                                                .child(if let Some(tools) = &this.video_tools {
+                                                    format!("FFmpeg 已就绪：{}", tools.ffmpeg.display())
+                                                } else {
+                                                    "FFmpeg 状态：未检测到（图片/RAW 浏览不受影响）".to_string()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(filter_chip(
+                                                    "set-ffmpeg-pick",
+                                                    "指定 FFmpeg 路径…",
+                                                    false,
+                                                    p,
+                                                    cx.listener(|t, _, w, cx| t.pick_ffmpeg_path(w, cx)),
+                                                ))
+                                                .when(this.config.ffmpeg_path.is_some(), |el| {
+                                                    el.child(filter_chip(
+                                                        "set-ffmpeg-reset",
+                                                        "恢复自动检测",
+                                                        false,
+                                                        p,
+                                                        cx.listener(|t, _, w, cx| t.clear_ffmpeg_path(w, cx)),
+                                                    ))
+                                                }),
+                                        ),
                                 ),
                         ),
                 ),
@@ -3084,12 +3473,14 @@ fn render_settings_overlay(
 fn render_gallery_strip(
     this: &mut LumeView,
     win_w: f32,
+    compact_mode: bool,
     p: Palette,
     _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     const ITEM_W: f32 = GALLERY_ITEM_W;
     const ITEM_PITCH: f32 = GALLERY_ITEM_PITCH;
+    let badge_sz = if compact_mode { 25.0 } else { 19.0 };
 
     let view_w = win_w.max(600.0);
     let scroll = this.gallery_scroll_offset;
@@ -3106,7 +3497,9 @@ fn render_gallery_strip(
         let is_active = !this.compare_active && active_idx == Some(i);
         let is_video = entry.is_video();
         let is_raw = entry.is_raw();
-        let is_fav = this.is_favorite(&entry.path);
+        let has_paired_raw =
+            !is_video && !is_raw && this.config.pair_raw_jpg && entry.companion_raw.is_some();
+        let is_fav = this.is_favorite_entry(entry);
         let compare_idx = this.compare_selection.index_of(&entry.path);
         let is_compared = compare_idx.is_some();
         let show_compare_badge = in_compare || is_compared;
@@ -3172,9 +3565,22 @@ fn render_gallery_strip(
                         .child(ext_label)
                         .into_any_element()
                 })
-                // Bottom-right VID / RAW badge.
-                .when(is_video || is_raw, |el| {
-                    let badge_bg = if is_video { p.badge_video } else { p.warning };
+                // Bottom-right VID / RAW / J+R badge.
+                .when(is_video || is_raw || has_paired_raw, |el| {
+                    let badge_bg = if is_video {
+                        p.badge_video
+                    } else if is_raw {
+                        p.warning
+                    } else {
+                        p.badge_compare
+                    };
+                    let badge_txt = if is_video {
+                        "VID"
+                    } else if is_raw {
+                        "RAW"
+                    } else {
+                        "J+R"
+                    };
                     el.child(
                         div()
                             .absolute()
@@ -3190,7 +3596,7 @@ fn render_gallery_strip(
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(badge_fg(badge_bg))
-                            .child(if is_video { "VID" } else { "RAW" }),
+                            .child(badge_txt),
                     )
                 })
                 // Top-right badge: compare (#N / +) only when compare mode is active (or already picked);
@@ -3201,8 +3607,8 @@ fn render_gallery_strip(
                         .absolute()
                         .top(px(3.0))
                         .right(px(3.0))
-                        .min_w(px(18.0))
-                        .h(px(18.0))
+                        .min_w(px(badge_sz))
+                        .h(px(badge_sz))
                         .px(px(4.0))
                         .rounded(px(999.0))
                         .bg(if is_compared {
@@ -3249,8 +3655,8 @@ fn render_gallery_strip(
                         .absolute()
                         .top(px(3.0))
                         .right(px(3.0))
-                        .w(px(19.0))
-                        .h(px(19.0))
+                        .w(px(badge_sz))
+                        .h(px(badge_sz))
                         .rounded(px(999.0))
                         .bg(if is_fav {
                             rgb(0xf59e0b)
@@ -3306,10 +3712,12 @@ fn render_gallery_strip(
 
 fn render_inspector(
     this: &LumeView,
+    width_override: Option<f32>,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
+    let insp_w = width_override.unwrap_or(304.0);
     let entry = this.current_entry();
     let is_video = this.is_active_video();
     let video_player = this.active_video.as_ref();
@@ -3324,7 +3732,7 @@ fn render_inspector(
     glass_panel_surface(div(), p, liquid_glass, 0.0, false, false)
         .id("inspector-drawer")
         .relative()
-        .w(px(304.0))
+        .w(px(insp_w))
         .h_full()
         .flex_none()
         .border_0()
@@ -3494,7 +3902,11 @@ fn render_inspector(
                     })
                 })
                 .when(!is_video, |el| {
-                    el.when_some(entry, |el, e| {
+                    el.when_some(
+                        img_meta.and_then(|m| m.histogram.clone()),
+                        |el, hist| el.child(render_histogram_section(hist, p)),
+                    )
+                    .when_some(entry, |el, e| {
                         el.child(section_block_owned(
                             "基础信息",
                             p.accent,
@@ -3512,7 +3924,34 @@ fn render_inspector(
                                     "分辨率".into(),
                                     img_meta
                                         .map(|m| {
-                                            if m.downscaled_for_gpu {
+                                            if m.raw_is_preview {
+                                                if let Some((pw, ph)) = m.raw_preview_dims {
+                                                    if pw != m.orig_width || ph != m.orig_height {
+                                                        format!(
+                                                            "{} × {} ({:.1} MP，机内预览 {}×{})",
+                                                            m.orig_width,
+                                                            m.orig_height,
+                                                            m.megapixels(),
+                                                            pw,
+                                                            ph
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} × {}（机内预览 {:.2} MP）",
+                                                            pw,
+                                                            ph,
+                                                            m.megapixels()
+                                                        )
+                                                    }
+                                                } else {
+                                                    format!(
+                                                        "{} × {} ({:.2} MP)",
+                                                        m.orig_width,
+                                                        m.orig_height,
+                                                        m.megapixels()
+                                                    )
+                                                }
+                                            } else if m.downscaled_for_gpu {
                                                 format!(
                                                     "{} × {} ({:.1} MP, GPU限缩 {}×{})",
                                                     m.orig_width,
@@ -3555,7 +3994,11 @@ fn render_inspector(
                                     img_meta
                                         .map(|m| {
                                             if m.is_animated {
-                                                format!("{} 帧（动图）", m.frame_count)
+                                                if m.frames_truncated {
+                                                    format!("{} 帧（动图 · 已达内存上限截断）", m.frame_count)
+                                                } else {
+                                                    format!("{} 帧（动图）", m.frame_count)
+                                                }
                                             } else {
                                                 "1 帧".into()
                                             }
@@ -3567,6 +4010,24 @@ fn render_inspector(
                                     img_meta
                                         .map(|m| m.modified_text.clone())
                                         .unwrap_or_else(|| "—".into()),
+                                ),
+                                (
+                                    "同名 RAW".into(),
+                                    e.companion_raw
+                                        .as_ref()
+                                        .and_then(|r| r.file_name())
+                                        .map(|n| {
+                                            format!(
+                                                "{} ({})",
+                                                n.to_string_lossy(),
+                                                if this.config.pair_raw_jpg {
+                                                    "联动中"
+                                                } else {
+                                                    "未联动"
+                                                }
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "无".into()),
                                 ),
                                 (
                                     "LRU 缓存".into(),
@@ -3584,13 +4045,103 @@ fn render_inspector(
                     })
                     .when_some(img_meta.filter(|m| !m.ai_prompt.is_empty()), |el, m| {
                         el.child(section_block_refs(
-                            "PNG / AI 元数据",
+                            "AI / 文本元数据",
                             p.accent,
                             p,
                             &m.ai_prompt,
                         ))
                     })
                 }),
+        )
+}
+
+fn render_histogram_section(
+    hist: Arc<crate::metadata::ImageHistogram>,
+    p: Palette,
+) -> impl IntoElement {
+    let hist_paint = Arc::clone(&hist);
+    let bg = p.chrome_bg;
+    let border = p.border;
+    let luma_col = rgba(0xe2e8f052);
+    let r_col = rgba(0xef444488);
+    let g_col = rgba(0x22c55e88);
+    let b_col = rgba(0x3b82f688);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent)
+                        .child("RGB / 亮度直方图"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .child("暗 ← → 亮"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(72.0))
+                .rounded(px(6.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .overflow_hidden()
+                .p(px(4.0))
+                .child(
+                    canvas(
+                        move |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let h = f32::from(bounds.size.height).max(1.0);
+                            let bins = crate::metadata::HISTOGRAM_BINS;
+                            let bar_w = (w / bins as f32).max(1.0);
+                            let max_sqrt = (hist_paint.max_count.max(1) as f32).sqrt();
+                            let draw_series = |values: &[u32; crate::metadata::HISTOGRAM_BINS],
+                                               col: Rgba,
+                                               win: &mut Window| {
+                                for (i, &cnt) in values.iter().enumerate() {
+                                    if cnt == 0 {
+                                        continue;
+                                    }
+                                    let norm = ((cnt as f32).sqrt() / max_sqrt).clamp(0.0, 1.0);
+                                    let bh = (norm * h).max(1.0);
+                                    let bx = f32::from(bounds.origin.x) + i as f32 * bar_w;
+                                    let by = f32::from(bounds.origin.y) + (h - bh);
+                                    win.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(px(bx), px(by)),
+                                            size: size(px(bar_w.ceil()), px(bh)),
+                                        },
+                                        Corners::default(),
+                                        col,
+                                        Edges::default(),
+                                        rgba(0x00000000),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                            };
+                            draw_series(&hist_paint.luma, luma_col, window);
+                            draw_series(&hist_paint.r, r_col, window);
+                            draw_series(&hist_paint.g, g_col, window);
+                            draw_series(&hist_paint.b, b_col, window);
+                        },
+                    )
+                    .size_full(),
+                ),
         )
 }
 
@@ -3667,6 +4218,380 @@ fn section_block_refs(
                         .child(div().text_xs().text_color(p.text_dim).child(k.clone()))
                         .child(div().text_xs().text_color(p.text).child(v.clone()))
                 })),
+        )
+}
+
+fn render_quick_archive_overlay(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let move_mode = this.config.quick_archive_move;
+    let pair_raw = this.config.pair_raw_jpg;
+    let dirs = this.config.quick_archive_dirs.clone();
+    let cur_name = this
+        .current_entry()
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| "未选中文件".to_string());
+
+    div()
+        .id("quick-archive-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0000006e))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.show_quick_archive = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("quick-archive-card")
+                .w(px(500.0))
+                .max_w_full()
+                .max_h_full()
+                .p(px(18.0))
+                .rounded(px(10.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(8.0))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("快捷归档面板 (按 1–9 瞬间归档)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_dim)
+                                        .child(format!("当前文件：{cur_name}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("qa-close")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    t.show_quick_archive = false;
+                                    cx.notify();
+                                }))
+                                .child("关闭 (Esc)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(filter_chip(
+                                    "qa-mode-copy",
+                                    "复制模式",
+                                    !move_mode,
+                                    p,
+                                    cx.listener(|t, _, _, cx| {
+                                        if t.config.quick_archive_move {
+                                            t.toggle_quick_archive_move(cx);
+                                        }
+                                    }),
+                                ))
+                                .child(filter_chip(
+                                    "qa-mode-move",
+                                    "移动模式",
+                                    move_mode,
+                                    p,
+                                    cx.listener(|t, _, _, cx| {
+                                        if !t.config.quick_archive_move {
+                                            t.toggle_quick_archive_move(cx);
+                                        }
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if pair_raw { p.badge_compare } else { p.text_dim })
+                                .child(if pair_raw {
+                                    "Tab 切模式 · 已联动同名 RAW"
+                                } else {
+                                    "Tab 切模式"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children((0..9usize).map(|slot| {
+                            let existing = dirs.get(slot).cloned();
+                            let short_name = existing.as_ref().map(|s| {
+                                std::path::Path::new(s)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| s.clone())
+                            });
+                            let has_dir = existing.is_some();
+                            div()
+                                .id(ElementId::named_usize("qa-slot", slot))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover))
+                                .on_click(cx.listener(move |t, _, w, cx| {
+                                    t.quick_archive_run_slot(slot, w, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(4.0))
+                                                .bg(if has_dir { p.surface_active } else { p.chrome_bg })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if has_dir { p.accent } else { p.text_dim })
+                                                .child(format!("{}", slot + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(if has_dir { p.text } else { p.text_dim })
+                                                .child(match (short_name, existing) {
+                                                    (Some(sn), Some(full)) => format!("{sn}  ({full})"),
+                                                    _ => "点击绑定目标文件夹…".to_string(),
+                                                }),
+                                        ),
+                                )
+                                .when(has_dir, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(ElementId::named_usize("qa-rebind", slot))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .hover(move |s| s.bg(p.chrome_bg).text_color(p.text))
+                                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                                        cx.stop_propagation();
+                                                        t.quick_archive_bind_slot(slot, w, cx);
+                                                    }))
+                                                    .child("更改"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(ElementId::named_usize("qa-del", slot))
+                                                    .px(px(5.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .text_xs()
+                                                    .text_color(p.text_dim)
+                                                    .hover(move |s| {
+                                                        s.bg(p.chrome_bg).text_color(p.danger_hover)
+                                                    })
+                                                    .on_click(cx.listener(move |t, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        t.quick_archive_clear_slot(slot, cx);
+                                                    }))
+                                                    .child("×"),
+                                            ),
+                                    )
+                                })
+                        })),
+                ),
+        )
+}
+
+fn render_rename_overlay(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let ext_suffix = if this.rename_ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", this.rename_ext)
+    };
+    let has_raw = this.config.pair_raw_jpg
+        && this
+            .current_entry()
+            .is_some_and(|e| e.companion_raw.is_some());
+
+    div()
+        .id("rename-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000072))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.cancel_rename(cx);
+        }))
+        .child(
+            div()
+                .id("rename-card")
+                .w(px(440.0))
+                .max_w_full()
+                .p(px(18.0))
+                .rounded(px(10.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child("重命名文件 (F2)"),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(p.chrome_bg)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(p.text)
+                                .child(format!("{}|", this.rename_stem)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(p.text_dim)
+                                .child(ext_suffix),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(if has_raw {
+                            "直接键入或 Ctrl+V 粘贴新名称，Enter 确认（将同步重命名同名 RAW），Esc 取消"
+                        } else {
+                            "直接键入或 Ctrl+V 粘贴新名称，Enter 确认，Esc 取消"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("rename-cancel")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(p.surface)
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| t.cancel_rename(cx)))
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("rename-ok")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_text)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|t, _, w, cx| t.commit_rename(w, cx)))
+                                .child("确认重命名"),
+                        ),
+                ),
         )
 }
 
@@ -3775,10 +4700,12 @@ fn render_help_overlay(
         ("Ctrl+↑ / Ctrl+↓", "单视频倍速加 / 减（0.5x–2x）"),
         ("P / M", "循环开关 / 静音状态提示"),
         ("C", "进入 / 退出对比模式（开启后缩略图显示 +）"),
-        ("Q", "收藏 / 取消收藏当前图片或视频（缩略图右上角 ☆/★）"),
+        ("Q / Ctrl+Shift+E", "收藏当前项 / 一键导出当前目录收藏（联动同名 RAW）"),
+        ("V / Ctrl+M（1–9 / Tab）", "快捷归档面板：按 1–9 瞬间复制或移动至预设目录"),
+        ("F2", "重命名当前文件（开启联动时同步重命名同名 RAW）"),
         ("X / Shift+X", "加入或移出当前项 / 清空对比选区"),
         ("缩略图 Ctrl+点击 / Shift+点击", "多选加入 / 范围选择对比"),
-        ("N / Tab（对比模式）", "布局循环 / 整图拼接 ↔ 同步视角"),
+        ("N / Tab（对比模式）", "布局循环 / 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图"),
         ("WASD / 方向键 / 0（对比模式）", "上下左右平移 / 重置对比视角"),
         ("B / G / K / S", "棋盘格 / 灰度 / 取色器 / 幻灯片"),
         ("T / F / I / H / F11", "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏"),
@@ -3901,19 +4828,239 @@ fn render_help_overlay(
         )
 }
 
+fn render_context_menu(
+    this: &LumeView,
+    pos: (f32, f32),
+    win_w: f32,
+    win_h: f32,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    const MENU_W: f32 = 204.0;
+    const MENU_EST_H: f32 = 340.0;
+    let left = pos.0.clamp(8.0, (win_w - MENU_W - 8.0).max(8.0));
+    let top = pos.1.clamp(8.0, (win_h - MENU_EST_H - 8.0).max(8.0));
+    let is_fav = this
+        .current_entry()
+        .is_some_and(|e| this.is_favorite_entry(e));
+    let in_cmp = this
+        .current_entry()
+        .is_some_and(|e| this.compare_selection.contains(&e.path));
+    let is_video = this.is_active_video();
+
+    let item = |id: &'static str,
+                label: &'static str,
+                hint: &'static str,
+                danger: bool,
+                on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>| {
+        div()
+            .id(id)
+            .w_full()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(5.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(if danger { p.danger_hover } else { p.text })
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.surface_hover))
+            .on_click(move |e, w, cx| {
+                cx.stop_propagation();
+                on_click(e, w, cx);
+            })
+            .child(label)
+            .child(div().text_color(p.text_dim).child(hint))
+    };
+
+    let divider = || div().w_full().h(px(1.0)).my(px(3.0)).bg(p.border);
+
+    div()
+        .id("ctx-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.close_context_menu(cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|t, _, _, cx| {
+                cx.stop_propagation();
+                t.close_context_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("ctx-menu-card")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(MENU_W))
+                .max_h(px((win_h - 16.0).max(120.0)))
+                .overflow_y_scroll()
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(item(
+                    "ctx-fav",
+                    if is_fav { "★ 取消收藏" } else { "☆ 加入收藏" },
+                    "Q",
+                    false,
+                    Box::new(cx.listener(|t, _, w, cx| {
+                        t.close_context_menu(cx);
+                        t.toggle_favorite_current(w, cx);
+                    })),
+                ))
+                .child(item(
+                    "ctx-cmp-add",
+                    if in_cmp { "移出对比选区" } else { "加入对比选区" },
+                    "X",
+                    false,
+                    Box::new(cx.listener(|t, _, w, cx| {
+                        t.close_context_menu(cx);
+                        t.compare_toggle_current(w, cx);
+                    })),
+                ))
+                .child(item(
+                    "ctx-cmp-mode",
+                    "开启对比模式",
+                    "C",
+                    false,
+                    Box::new(cx.listener(|t, _, w, cx| {
+                        t.close_context_menu(cx);
+                        t.toggle_compare_mode(w, cx);
+                    })),
+                ))
+                .child(divider())
+                .child(item(
+                    "ctx-arch",
+                    "快捷归档 (1–9)",
+                    "V",
+                    false,
+                    Box::new(cx.listener(|t, _, _, cx| {
+                        t.close_context_menu(cx);
+                        t.toggle_quick_archive(cx);
+                    })),
+                ))
+                .child(item(
+                    "ctx-rename",
+                    "重命名文件",
+                    "F2",
+                    false,
+                    Box::new(cx.listener(|t, _, _, cx| {
+                        t.close_context_menu(cx);
+                        t.open_rename_dialog(cx);
+                    })),
+                ))
+                .when(!is_video, |el| {
+                    el.child(item(
+                        "ctx-save",
+                        "另存为…",
+                        "Ctrl+S",
+                        false,
+                        Box::new(cx.listener(|t, _, w, cx| {
+                            t.close_context_menu(cx);
+                            t.save_as_dialog(w, cx);
+                        })),
+                    ))
+                })
+                .child(divider())
+                .when(!is_video, |el| {
+                    el.child(item(
+                        "ctx-copy-img",
+                        "复制图片",
+                        "Ctrl+C",
+                        false,
+                        Box::new(cx.listener(|t, _, _, cx| {
+                            t.close_context_menu(cx);
+                            t.copy_image_to_clipboard(cx);
+                        })),
+                    ))
+                })
+                .child(item(
+                    "ctx-copy-path",
+                    "复制文件路径",
+                    "Ctrl+Shift+C",
+                    false,
+                    Box::new(cx.listener(|t, _, _, cx| {
+                        t.close_context_menu(cx);
+                        t.copy_path_to_clipboard(cx);
+                    })),
+                ))
+                .child(item(
+                    "ctx-reveal",
+                    "资源管理器定位",
+                    "Ctrl+E",
+                    false,
+                    Box::new(cx.listener(|t, _, _, cx| {
+                        t.close_context_menu(cx);
+                        t.reveal_current(cx);
+                    })),
+                ))
+                .when(!is_video, |el| {
+                    el.child(divider())
+                        .child(item(
+                            "ctx-rot",
+                            "顺时针旋转 90°",
+                            "R",
+                            false,
+                            Box::new(cx.listener(|t, _, w, cx| {
+                                t.close_context_menu(cx);
+                                t.rotate_cw(w, cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-fliph",
+                            "水平翻转",
+                            "Shift+H",
+                            false,
+                            Box::new(cx.listener(|t, _, w, cx| {
+                                t.close_context_menu(cx);
+                                t.flip_h(w, cx);
+                            })),
+                        ))
+                })
+                .child(divider())
+                .child(item(
+                    "ctx-del",
+                    "移至回收站",
+                    "Del",
+                    true,
+                    Box::new(cx.listener(|t, _, w, cx| {
+                        t.close_context_menu(cx);
+                        t.delete_current_to_trash(w, cx);
+                    })),
+                )),
+        )
+}
+
 fn render_status_bar(
     this: &LumeView,
+    win_w: f32,
     p: Palette,
     _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
+    let narrow_status = win_w < 680.0;
     let left = if this.compare_active {
         let (has_video, has_anim) = this.compare_has_media();
         let zoom_pct = match this.compare_view_mode {
             crate::compare::CompareViewMode::Collage => {
                 (this.compare_viewport.zoom * 100.0).round() as u32
             }
-            crate::compare::CompareViewMode::SyncedTile => {
+            crate::compare::CompareViewMode::SyncedTile
+            | crate::compare::CompareViewMode::SplitWipe
+            | crate::compare::CompareViewMode::Overlay => {
                 (this.compare_synced_zoom * 100.0).round() as u32
             }
         };
@@ -4002,15 +5149,17 @@ fn render_status_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
-                .child(
-                    div()
-                        .text_color(p.text_dim)
-                        .child(format!(
-                            "缓存 {} 张 ({:.0} MB)",
-                            this.cache.cached_count(),
-                            this.cache.cache_usage_mb()
-                        )),
-                )
+                .when(!narrow_status, |el| {
+                    el.child(
+                        div()
+                            .text_color(p.text_dim)
+                            .child(format!(
+                                "缓存 {} 张 ({:.0} MB)",
+                                this.cache.cached_count(),
+                                this.cache.cache_usage_mb()
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .id("sb-sort")
@@ -4027,14 +5176,16 @@ fn render_status_bar(
                         .on_click(cx.listener(|t, _, w, cx| t.toggle_sort_order(w, cx)))
                         .child("⇅"),
                 )
-                .child(
-                    div()
-                        .text_color(p.text_dim)
-                        .child(if this.compare_active {
-                            this.compare_view_mode.label()
-                        } else {
-                            this.viewport.mode.label()
-                        }),
-                ),
+                .when(!narrow_status, |el| {
+                    el.child(
+                        div()
+                            .text_color(p.text_dim)
+                            .child(if this.compare_active {
+                                this.compare_view_mode.label()
+                            } else {
+                                this.viewport.mode.label()
+                            }),
+                    )
+                }),
         )
 }

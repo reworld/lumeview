@@ -30,19 +30,24 @@ pub struct AppConfig {
     pub sort_desc: bool,
     pub media_filter: MediaFilter,
     pub show_raw: bool,
+    pub pair_raw_jpg: bool,
     pub wrap_around: bool,
     pub window_width: f32,
     pub window_height: f32,
+    pub window_maximized: bool,
     pub max_cache_mb: usize,
     pub prefetch_ahead: usize,
     pub prefetch_behind: usize,
-    pub liquid_glass: bool,
     pub video_loop: bool,
     /// Defaults to `true` because the lightweight video backend currently runs
     /// muted without audio-track playback dependencies.
     pub video_muted: bool,
     pub compare_gap: f32,
     pub ffmpeg_path: Option<String>,
+    pub file_assoc_include_raw: bool,
+    pub file_assoc_include_video: bool,
+    pub quick_archive_dirs: Vec<String>,
+    pub quick_archive_move: bool,
 }
 
 impl Default for AppConfig {
@@ -64,17 +69,22 @@ impl Default for AppConfig {
             sort_desc: false,
             media_filter: MediaFilter::All,
             show_raw: false,
+            pair_raw_jpg: true,
             wrap_around: true,
             window_width: 1280.0,
             window_height: 820.0,
+            window_maximized: false,
             max_cache_mb: 512,
             prefetch_ahead: 3,
             prefetch_behind: 1,
-            liquid_glass: false,
             video_loop: true,
             video_muted: true,
             compare_gap: 8.0,
             ffmpeg_path: None,
+            file_assoc_include_raw: true,
+            file_assoc_include_video: false,
+            quick_archive_dirs: Vec::new(),
+            quick_archive_move: false,
         }
     }
 }
@@ -96,7 +106,7 @@ impl AppConfig {
             60.0,
             d.slideshow_interval_secs,
         );
-        self.window_width = sanitize_f32(self.window_width, 640.0, 3840.0, d.window_width);
+        self.window_width = sanitize_f32(self.window_width, 360.0, 3840.0, d.window_width);
         self.window_height = sanitize_f32(self.window_height, 420.0, 2160.0, d.window_height);
         self.max_cache_mb = self.max_cache_mb.clamp(64, 8192);
         self.prefetch_ahead = self.prefetch_ahead.clamp(0, 16);
@@ -104,6 +114,8 @@ impl AppConfig {
         self.compare_gap = sanitize_f32(self.compare_gap, 0.0, 64.0, d.compare_gap);
         self.folder_tree_width =
             sanitize_f32(self.folder_tree_width, 160.0, 520.0, d.folder_tree_width);
+        self.quick_archive_dirs.retain(|s| !s.trim().is_empty());
+        self.quick_archive_dirs.truncate(9);
     }
 
     pub fn load() -> Self {
@@ -213,7 +225,8 @@ mod tests {
             "window_height": 900.0,
             "max_cache_mb": 256,
             "prefetch_ahead": 5,
-            "prefetch_behind": 2
+            "prefetch_behind": 2,
+            "liquid_glass": true
         }"#;
 
         let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy json should load");
@@ -229,7 +242,12 @@ mod tests {
         assert_eq!(cfg.max_cache_mb, 256);
 
         // Newly added fields default cleanly when missing from older configs.
-        assert!(!cfg.liquid_glass);
+        assert!(cfg.pair_raw_jpg);
+        assert!(!cfg.window_maximized);
+        assert!(cfg.file_assoc_include_raw);
+        assert!(!cfg.file_assoc_include_video);
+        assert!(cfg.quick_archive_dirs.is_empty());
+        assert!(!cfg.quick_archive_move);
         assert!(cfg.video_loop);
         assert!(cfg.video_muted);
         assert_eq!(cfg.compare_gap, 8.0);
@@ -239,14 +257,20 @@ mod tests {
     #[test]
     fn empty_json_and_round_trip_preserve_new_fields() {
         let empty: AppConfig = serde_json::from_str("{}").expect("empty json should load");
-        assert!(!empty.liquid_glass);
+        assert!(empty.pair_raw_jpg);
+        assert!(!empty.window_maximized);
         assert!(empty.video_loop);
         assert!(empty.video_muted);
         assert_eq!(empty.compare_gap, 8.0);
         assert_eq!(empty.ffmpeg_path, None);
 
         let custom = AppConfig {
-            liquid_glass: false,
+            pair_raw_jpg: false,
+            window_maximized: true,
+            file_assoc_include_raw: false,
+            file_assoc_include_video: true,
+            quick_archive_dirs: vec![r"D:\Picked".to_string()],
+            quick_archive_move: true,
             video_loop: false,
             video_muted: false,
             compare_gap: 12.5,
@@ -255,7 +279,12 @@ mod tests {
         };
         let json = serde_json::to_string(&custom).expect("serialize config");
         let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize round-trip");
-        assert!(!decoded.liquid_glass);
+        assert!(!decoded.pair_raw_jpg);
+        assert!(decoded.window_maximized);
+        assert!(!decoded.file_assoc_include_raw);
+        assert!(decoded.file_assoc_include_video);
+        assert_eq!(decoded.quick_archive_dirs, vec![r"D:\Picked".to_string()]);
+        assert!(decoded.quick_archive_move);
         assert!(!decoded.video_loop);
         assert!(!decoded.video_muted);
         assert_eq!(decoded.compare_gap, 12.5);
@@ -273,6 +302,7 @@ mod tests {
             prefetch_ahead: 99,
             prefetch_behind: 42,
             compare_gap: f32::NAN,
+            quick_archive_dirs: (0..12).map(|i| format!("dir_{i}")).collect(),
             ..AppConfig::default()
         };
         bad.sanitize();
@@ -283,6 +313,7 @@ mod tests {
         assert_eq!(bad.prefetch_ahead, 16);
         assert_eq!(bad.prefetch_behind, 8);
         assert_eq!(bad.compare_gap, defaults.compare_gap);
+        assert_eq!(bad.quick_archive_dirs.len(), 9);
 
         let mut out_of_range = AppConfig {
             slideshow_interval_secs: -2.0,
@@ -294,7 +325,7 @@ mod tests {
         };
         out_of_range.sanitize();
         assert_eq!(out_of_range.slideshow_interval_secs, 0.5);
-        assert_eq!(out_of_range.window_width, 640.0);
+        assert_eq!(out_of_range.window_width, 360.0);
         assert_eq!(out_of_range.window_height, 2160.0);
         assert_eq!(out_of_range.max_cache_mb, 8192);
         assert_eq!(out_of_range.compare_gap, 0.0);
@@ -327,7 +358,6 @@ mod tests {
         write_file_atomic(&path, br#"{"theme":"Light"}"#).expect("overwrite atomic write");
         assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"theme":"Light"}"#);
 
-        // No leftover temp files in directory.
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.file_name()))

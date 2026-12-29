@@ -1,5 +1,6 @@
 use crate::decoder::{DecodedImage, decode_full, decode_thumbnail, thumbnail_from_decoded};
 use crate::folder::is_supported_video;
+use crate::thumb_cache::{load_cached_thumb, store_cached_thumb};
 use crate::video::{VideoTools, decode_video_thumbnail, find_video_tools};
 use gpui::RenderImage;
 use parking_lot::{Condvar, Mutex};
@@ -20,6 +21,7 @@ struct FullTask {
 pub struct FullLoadResult {
     pub path: PathBuf,
     pub result: Result<DecodedImage, String>,
+    pub thumb: Option<Arc<RenderImage>>,
 }
 
 #[derive(Clone)]
@@ -66,10 +68,6 @@ pub struct ImageCacheManager {
 }
 
 impl ImageCacheManager {
-    pub fn new(max_cache_mb: usize) -> Self {
-        Self::new_with_video(max_cache_mb, None)
-    }
-
     pub fn new_with_video(max_cache_mb: usize, ffmpeg_override: Option<&str>) -> Self {
         let video_tools = Arc::new(Mutex::new(find_video_tools(ffmpeg_override)));
         let generation = Arc::new(AtomicU64::new(0));
@@ -133,23 +131,35 @@ impl ImageCacheManager {
                         df.lock().push(FullLoadResult {
                             path: task.path.clone(),
                             result: Err("__stale__".to_string()),
+                            thumb: None,
                         });
                         fq.0.lock().executing_full.remove(&task.path);
                         continue;
                     }
 
                     let res = decode_full(&task.path).map_err(|e| format!("{e:#}"));
+                    // Derive & persist filmstrip thumbnail on this background worker thread
+                    // so the UI thread never stalls resizing 33MP images inside drain_completed.
+                    let thumb = res.as_ref().ok().and_then(|decoded| {
+                        let timg = thumbnail_from_decoded(decoded, 128)?;
+                        store_cached_thumb(&task.path, 128, &timg);
+                        Some(timg)
+                    });
                     df.lock().push(FullLoadResult {
                         path: task.path.clone(),
                         result: res,
+                        thumb,
                     });
                     fq.0.lock().executing_full.remove(&task.path);
                 })
                 .ok();
         }
 
-        // Dedicated lower-concurrency pool for filmstrip thumbnails so scrolling never blocks main decode.
-        for idx in 0..2 {
+        // Multi-core thumbnail pool with persistent QOI disk cache so large folders load instantly.
+        let thumb_workers = thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 6))
+            .unwrap_or(2);
+        for idx in 0..thumb_workers {
             let tq = thumb_queue.clone();
             let dt = done_thumb.clone();
             let vt = video_tools.clone();
@@ -170,14 +180,22 @@ impl ImageCacheManager {
                             cv.wait(&mut guard);
                         }
                     };
-                    let img = if is_supported_video(&path) {
-                        let tools = vt.lock().clone();
-                        match tools {
-                            Some(tools) => decode_video_thumbnail(&path, 128, &tools).ok(),
-                            None => None,
-                        }
+                    let img = if let Some(hit) = load_cached_thumb(&path, 128) {
+                        Some(hit)
                     } else {
-                        decode_thumbnail(&path, 128).ok()
+                        let decoded = if is_supported_video(&path) {
+                            let tools = vt.lock().clone();
+                            match tools {
+                                Some(tools) => decode_video_thumbnail(&path, 128, &tools).ok(),
+                                None => None,
+                            }
+                        } else {
+                            decode_thumbnail(&path, 128).ok()
+                        };
+                        if let Some(ref ri) = decoded {
+                            store_cached_thumb(&path, 128, ri);
+                        }
+                        decoded
                     };
                     dt.lock().push(ThumbLoadResult { path, image: img });
                 })
@@ -363,17 +381,6 @@ impl ImageCacheManager {
         q.tasks = kept;
     }
 
-    /// Drains completed background decodes, updates LRU, and returns `(updated_any, evicted_images, last_active_error)`.
-    pub fn drain_completed(
-        &mut self,
-        pinned: Option<&Path>,
-    ) -> (bool, Vec<Arc<RenderImage>>, Option<(PathBuf, String)>) {
-        match pinned {
-            Some(p) => self.drain_completed_pinned(&[p]),
-            None => self.drain_completed_pinned(&[]),
-        }
-    }
-
     /// Drains completed decodes while protecting all paths in `pinned` from LRU eviction.
     ///
     /// Only returns `Arc<RenderImage>` handles that are no longer retained by `self.entries`
@@ -408,9 +415,9 @@ impl ImageCacheManager {
                 Ok(decoded) => {
                     updated = true;
                     let sz = decoded.byte_size;
-                    // Reuse decoded full-res pixels for the filmstrip thumbnail with zero extra I/O.
+                    // Reuse worker-derived thumbnail with zero UI-thread resize or disk I/O.
                     if !self.thumbnails.contains_key(&item.path) {
-                        if let Some(timg) = thumbnail_from_decoded(&decoded, 128) {
+                        if let Some(timg) = item.thumb {
                             self.thumbnails.insert(item.path.clone(), timg);
                             self.thumb_order.retain(|p| p != &item.path);
                             self.thumb_order.push_back(item.path.clone());

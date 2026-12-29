@@ -4,18 +4,24 @@ use crate::compare::{
     CompareViewport, MAX_COMPARE_ZOOM, MIN_COMPARE_ZOOM, recommended_video_max_dim,
 };
 use crate::config::{AppConfig, load_favorites, save_favorites};
+use crate::culling::{
+    rename_media_with_companion, transfer_files_to_dir, write_xmp_rating,
+};
 use crate::decoder::{
     DecodedImage, ViewTransform, apply_view_transform, encode_frame_to_png_bytes, rgb_to_hsl,
     sample_bgra_frame, save_frame_to_path,
 };
 use crate::folder::{
-    ImageEntry, MediaFilter, SortBy, filter_and_sort_entries, is_supported_media, is_supported_raw,
-    is_supported_video, scan_directory, sort_entries, summarize_extensions,
+    ImageEntry, MediaFilter, SortBy, attach_raw_companions, fav_key_for_path,
+    filter_and_sort_entries, is_supported_media, is_supported_raw, is_supported_video, make_entry,
+    scan_directory, sort_entries, summarize_extensions,
 };
 use crate::file_assoc;
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
 use crate::theme::Palette;
-use crate::video::{VideoMeta, VideoPlayer, VideoTools, missing_video_tools_message};
+use crate::video::{
+    VideoMeta, VideoPlayer, VideoTools, find_video_tools, missing_video_tools_message,
+};
 use crate::viewport::{Viewport, ZoomMode};
 use gpui::{
     ClipboardItem, Context, ExternalPaths, FocusHandle, Image, ImageFormat, IntoElement,
@@ -44,6 +50,8 @@ pub struct LumeView {
     pub config: AppConfig,
     pub focus_handle: FocusHandle,
     pub current_dir: Option<PathBuf>,
+    pub scanning_dir: bool,
+    scan_seq: u64,
     pub all_entries: Vec<ImageEntry>,
     pub entries: Vec<ImageEntry>,
     pub ext_summary: Vec<(String, usize)>,
@@ -51,9 +59,13 @@ pub struct LumeView {
     pub favorites: HashSet<String>,
     pub favorites_only: bool,
     pub current_dir_fav_count: usize,
+    pub dir_has_raw: bool,
     pub session_allow_raw: bool,
     pub app_icon: Option<Arc<RenderImage>>,
     pub last_window_width: f32,
+    pub last_window_height: f32,
+    pub window_bounds_dirty: bool,
+    window_save_seq: u64,
     pub current_index: Option<usize>,
     pub active_image: Option<DecodedImage>,
     /// Transformed GPU image when user rotates/flips.
@@ -71,6 +83,7 @@ pub struct LumeView {
     pub dragging: bool,
     pub drag_start_pos: (f32, f32),
     pub drag_start_pan: (f32, f32),
+    pub swipe_start_pos: Option<(f32, f32)>,
 
     pub grayscale: bool,
     pub color_picker_active: bool,
@@ -86,10 +99,13 @@ pub struct LumeView {
 
     pub show_help: bool,
     pub show_settings: bool,
+    pub show_quick_archive: bool,
+    pub rename_active: bool,
+    pub rename_stem: String,
+    pub rename_ext: String,
     pub show_toolbar_overflow: bool,
+    pub context_menu_pos: Option<(f32, f32)>,
     pub file_assoc_registered: bool,
-    pub file_assoc_include_raw: bool,
-    pub file_assoc_include_video: bool,
     pub show_clean_mode: bool,
     pub expected_fullscreen: bool,
     pub is_dragging_files: bool,
@@ -130,6 +146,9 @@ pub struct LumeView {
     pub compare_viewport_origin: Point<Pixels>,
     pub compare_viewport_size: (f32, f32),
     pub compare_dragging: bool,
+    pub compare_wipe_dragging: bool,
+    pub compare_wipe_ratio: f32,
+    pub compare_overlay_alpha: f32,
     pub compare_drag_start_pos: (f32, f32),
     pub compare_drag_start_pan: (f32, f32),
     pub compare_playing: bool,
@@ -149,7 +168,7 @@ pub struct LumeView {
 }
 
 impl LumeView {
-    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -167,7 +186,8 @@ impl LumeView {
         let file_assoc_registered = file_assoc::is_registered();
         let favorites = load_favorites();
         let app_icon = load_app_icon();
-        let last_window_width = config.window_width.clamp(560.0, 3840.0);
+        let last_window_width = config.window_width.clamp(360.0, 3840.0);
+        let last_window_height = config.window_height.clamp(380.0, 2160.0);
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
 
@@ -175,6 +195,8 @@ impl LumeView {
             config,
             focus_handle,
             current_dir: None,
+            scanning_dir: false,
+            scan_seq: 0,
             all_entries: Vec::new(),
             entries: Vec::new(),
             ext_summary: Vec::new(),
@@ -182,9 +204,13 @@ impl LumeView {
             favorites,
             favorites_only: false,
             current_dir_fav_count: 0,
+            dir_has_raw: false,
             session_allow_raw: false,
             app_icon,
             last_window_width,
+            last_window_height,
+            window_bounds_dirty: false,
+            window_save_seq: 0,
             current_index: None,
             active_image: None,
             transformed_override: None,
@@ -201,6 +227,7 @@ impl LumeView {
             dragging: false,
             drag_start_pos: (0.0, 0.0),
             drag_start_pan: (0.0, 0.0),
+            swipe_start_pos: None,
 
             grayscale: false,
             color_picker_active: false,
@@ -216,10 +243,13 @@ impl LumeView {
 
             show_help: false,
             show_settings: false,
+            show_quick_archive: false,
+            rename_active: false,
+            rename_stem: String::new(),
+            rename_ext: String::new(),
             show_toolbar_overflow: false,
+            context_menu_pos: None,
             file_assoc_registered,
-            file_assoc_include_raw: true,
-            file_assoc_include_video: false,
             show_clean_mode: false,
             expected_fullscreen,
             is_dragging_files: false,
@@ -258,6 +288,9 @@ impl LumeView {
             compare_viewport_origin: Point::default(),
             compare_viewport_size: (1280.0, 720.0),
             compare_dragging: false,
+            compare_wipe_dragging: false,
+            compare_wipe_ratio: 0.5,
+            compare_overlay_alpha: 0.5,
             compare_drag_start_pos: (0.0, 0.0),
             compare_drag_start_pan: (0.0, 0.0),
             compare_playing: true,
@@ -282,29 +315,72 @@ impl LumeView {
             compare_anim_deadlines: HashMap::new(),
         };
 
-        if let Some(path) = initial_path {
-            this.open_path(path, window, cx);
+        if !initial_paths.is_empty() {
+            this.open_paths(initial_paths, window, cx);
         }
 
         this
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::for_theme_with_glass(self.config.theme, self.config.checker, false)
+        Palette::for_theme(self.config.theme, self.config.checker)
     }
 
-    pub fn toggle_liquid_glass(&mut self, cx: &mut Context<Self>) {
-        self.config.liquid_glass = !self.config.liquid_glass;
-        self.config.save();
-        self.show_toast(
-            if self.config.liquid_glass {
-                "液态玻璃: 开"
-            } else {
-                "液态玻璃: 关"
-            },
-            cx,
-        );
-        cx.notify();
+    /// Tracks window geometry and schedules a debounced config save whenever size or
+    /// maximized state changes (ignores fullscreen transient bounds).
+    pub fn record_window_bounds(
+        &mut self,
+        win_w: f32,
+        win_h: f32,
+        maximized: bool,
+        fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_window_width = win_w;
+        self.last_window_height = win_h;
+        if fullscreen {
+            return;
+        }
+        let mut changed = false;
+        if self.config.window_maximized != maximized {
+            self.config.window_maximized = maximized;
+            changed = true;
+        }
+        if !maximized {
+            let cw = win_w.clamp(360.0, 3840.0).round();
+            let ch = win_h.clamp(420.0, 2160.0).round();
+            if (self.config.window_width - cw).abs() >= 2.0
+                || (self.config.window_height - ch).abs() >= 2.0
+            {
+                self.config.window_width = cw;
+                self.config.window_height = ch;
+                changed = true;
+            }
+        }
+        if changed {
+            self.window_bounds_dirty = true;
+            self.window_save_seq = self.window_save_seq.wrapping_add(1);
+            let seq = self.window_save_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                let _ = this.update(cx, |this, _| {
+                    if this.window_save_seq == seq && this.window_bounds_dirty {
+                        this.window_bounds_dirty = false;
+                        this.config.save();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn flush_window_bounds(&mut self) {
+        if self.window_bounds_dirty {
+            self.window_bounds_dirty = false;
+            self.config.save();
+        }
     }
 
     pub fn current_entry(&self) -> Option<&ImageEntry> {
@@ -408,15 +484,13 @@ impl LumeView {
                 if media_paths.iter().any(|p| is_supported_raw(p)) {
                     self.session_allow_raw = true;
                 }
-                self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
-                self.ext_summary = summarize_extensions(&self.all_entries);
-                self.refresh_fav_count();
-                self.entries = self.compute_filtered_entries();
-                self.current_index = self.entries.iter().position(|e| e.path == media_paths[0]);
-                if let Some(idx) = self.current_index {
-                    self.request_visible_thumbs(idx);
-                    self.center_gallery_on(idx);
-                }
+                self.load_directory_async(
+                    parent,
+                    Some(media_paths[0].clone()),
+                    false,
+                    window,
+                    cx,
+                );
             }
             self.enter_compare_with_paths(media_paths, window, cx);
             return;
@@ -441,6 +515,10 @@ impl LumeView {
             self.load_directory_into_view(path, window, cx);
             return;
         }
+        if !is_supported_media(&path) {
+            self.show_toast("不支持此文件格式", cx);
+            return;
+        }
 
         let Some(parent) = path.parent().map(Path::to_path_buf) else {
             self.show_toast("无法定位所在文件夹", cx);
@@ -456,11 +534,37 @@ impl LumeView {
                 self.folder_tree.sync_to_dir(&parent);
             }
             self.ext_filter = None;
-            self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
+            self.folder_empty_message = None;
+            if is_supported_raw(&path) {
+                self.session_allow_raw = true;
+            }
+            if matches!(self.config.media_filter, MediaFilter::VideosOnly) && !is_supported_video(&path)
+                || matches!(self.config.media_filter, MediaFilter::ImagesOnly | MediaFilter::RawOnly)
+                    && is_supported_video(&path)
+            {
+                self.config.media_filter = MediaFilter::All;
+            }
+            self.favorites_only = false;
+
+            // Show and decode the clicked file immediately without waiting for directory scan.
+            let meta = std::fs::metadata(&path).ok();
+            let item = make_entry(
+                path.clone(),
+                meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                meta.and_then(|m| m.modified().ok()),
+            );
+            self.all_entries = vec![item.clone()];
             self.ext_summary = summarize_extensions(&self.all_entries);
             self.refresh_fav_count();
-            self.entries = self.compute_filtered_entries();
-        } else if self.folder_tree.root.is_none() {
+            self.entries = vec![item];
+            self.select_index(0, window, cx);
+
+            // Scan sibling files asynchronously in the background and merge seamlessly.
+            self.load_directory_async(parent, Some(path), false, window, cx);
+            return;
+        }
+
+        if self.folder_tree.root.is_none() {
             self.folder_tree.set_root(parent.clone());
         } else {
             self.folder_tree.sync_to_dir(&parent);
@@ -468,7 +572,7 @@ impl LumeView {
         self.folder_empty_message = None;
 
         // If the explicitly opened file is hidden by the active filter, relax the filter so it opens cleanly.
-        if is_supported_media(&path) && !self.entries.iter().any(|e| e.path == path) {
+        if !self.entries.iter().any(|e| e.path == path) {
             self.config.media_filter = MediaFilter::All;
             if is_supported_raw(&path) {
                 self.session_allow_raw = true;
@@ -481,39 +585,20 @@ impl LumeView {
 
         if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
             self.select_index(idx, window, cx);
-        } else if is_supported_media(&path) {
-            // File might have been added since last scan; rescan once.
-            self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
-            self.ext_summary = summarize_extensions(&self.all_entries);
-            self.refresh_fav_count();
-            self.entries = self.compute_filtered_entries();
-            if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
-                self.select_index(idx, window, cx);
-            } else {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let meta = std::fs::metadata(&path).ok();
-                let item = ImageEntry {
-                    path,
-                    name_lower: name.to_lowercase(),
-                    name,
-                    ext,
-                    size_bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                    modified: meta.and_then(|m| m.modified().ok()),
-                };
-                self.all_entries.insert(0, item.clone());
-                self.ext_summary = summarize_extensions(&self.all_entries);
-                self.entries.insert(0, item);
-                self.select_index(0, window, cx);
-            }
         } else {
-            self.show_toast("不支持此文件格式", cx);
+            // File might have been added externally; seed it immediately and rescan asynchronously.
+            let meta = std::fs::metadata(&path).ok();
+            let item = make_entry(
+                path.clone(),
+                meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                meta.and_then(|m| m.modified().ok()),
+            );
+            self.all_entries.insert(0, item.clone());
+            attach_raw_companions(&mut self.all_entries);
+            self.ext_summary = summarize_extensions(&self.all_entries);
+            self.entries.insert(0, item);
+            self.select_index(0, window, cx);
+            self.load_directory_async(parent, Some(path), false, window, cx);
         }
     }
 
@@ -585,7 +670,7 @@ impl LumeView {
         .detach();
     }
 
-    /// Loads media entries from `dir` without resetting the sidebar tree root.
+    /// Loads media entries from `dir` asynchronously without blocking the UI thread.
     fn load_directory_into_view(
         &mut self,
         dir: PathBuf,
@@ -594,27 +679,116 @@ impl LumeView {
     ) {
         self.current_dir = Some(dir.clone());
         self.ext_filter = None;
-        self.all_entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
-        self.ext_summary = summarize_extensions(&self.all_entries);
-        self.refresh_fav_count();
-        self.apply_entries_filter(None, window, cx);
+        self.load_directory_async(dir, None, true, window, cx);
+    }
+
+    fn load_directory_async(
+        &mut self,
+        dir: PathBuf,
+        preferred_path: Option<PathBuf>,
+        clear_while_loading: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        let seq = self.scan_seq;
+        self.scanning_dir = true;
+        if clear_while_loading {
+            self.folder_empty_message = None;
+        }
+        let sort_by = self.config.sort_by;
+        let sort_desc = self.config.sort_desc;
+        let weak_win = window.window_handle();
+        let scan_dir = dir.clone();
+
+        cx.spawn(async move |this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { scan_directory(&scan_dir, sort_by, sort_desc) })
+                .await;
+            let _ = weak_win.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.scan_seq != seq || this.current_dir.as_deref() != Some(dir.as_path()) {
+                        return;
+                    }
+                    this.scanning_dir = false;
+                    let keep_path = preferred_path
+                        .or_else(|| this.current_entry().map(|e| e.path.clone()));
+                    let already_loaded_same = keep_path
+                        .as_deref()
+                        .is_some_and(|p| {
+                            this.current_entry().is_some_and(|e| e.path.as_path() == p)
+                                && (this.active_image.is_some()
+                                    || this.active_video.is_some()
+                                    || this.loading_active)
+                        });
+                    this.all_entries = scanned;
+                    this.ext_summary = summarize_extensions(&this.all_entries);
+                    this.refresh_fav_count();
+                    if already_loaded_same && !this.compare_active {
+                        this.entries = this.compute_filtered_entries();
+                        if let Some(ref kp) = keep_path {
+                            if let Some(idx) = this.entries.iter().position(|e| &e.path == kp) {
+                                this.current_index = Some(idx);
+                                this.request_visible_thumbs(idx);
+                                this.center_gallery_on(idx);
+                                let gen_id = this.cache.bump_generation();
+                                this.schedule_prefetch(idx, gen_id);
+                                this.ensure_poll_loop(window, cx);
+                                this.update_window_title(window);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                    this.apply_entries_filter(keep_path, window, cx);
+                    if this.compare_active {
+                        this.compare_sync_resources(window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn effective_show_raw(&self) -> bool {
         self.config.show_raw || self.session_allow_raw
     }
 
+    pub fn is_favorite_entry(&self, entry: &ImageEntry) -> bool {
+        self.favorites.contains(&entry.fav_key)
+    }
+
     pub fn is_favorite(&self, path: &Path) -> bool {
-        self.favorites.contains(&fav_key(path))
+        self.favorites.contains(&fav_key_for_path(path))
     }
 
     fn refresh_fav_count(&mut self) {
         let show_raw = self.effective_show_raw();
-        self.current_dir_fav_count = self
-            .all_entries
-            .iter()
-            .filter(|e| (show_raw || !e.is_raw()) && self.favorites.contains(&fav_key(&e.path)))
-            .count();
+        let mut has_raw = false;
+        let mut fav_count = 0usize;
+        for e in &self.all_entries {
+            let is_r = e.is_raw();
+            has_raw |= is_r;
+            if (show_raw || !is_r) && self.favorites.contains(&e.fav_key) {
+                fav_count += 1;
+            }
+        }
+        self.dir_has_raw = has_raw;
+        self.current_dir_fav_count = fav_count;
+    }
+
+    pub fn open_context_menu(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
+        self.show_toolbar_overflow = false;
+        self.context_menu_pos = Some(pos);
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu_pos.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn compute_filtered_entries(&self) -> Vec<ImageEntry> {
@@ -627,7 +801,7 @@ impl LumeView {
             self.config.sort_desc,
         );
         if self.favorites_only {
-            list.retain(|e| self.favorites.contains(&fav_key(&e.path)));
+            list.retain(|e| self.favorites.contains(&e.fav_key));
         }
         list
     }
@@ -638,7 +812,7 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = fav_key(path);
+        let key = fav_key_for_path(path);
         let added = if self.favorites.remove(&key) {
             false
         } else {
@@ -879,18 +1053,20 @@ impl LumeView {
     }
 
     pub fn toggle_file_assoc_raw(&mut self, cx: &mut Context<Self>) {
-        self.file_assoc_include_raw = !self.file_assoc_include_raw;
+        self.config.file_assoc_include_raw = !self.config.file_assoc_include_raw;
+        self.config.save();
         cx.notify();
     }
 
     pub fn toggle_file_assoc_video(&mut self, cx: &mut Context<Self>) {
-        self.file_assoc_include_video = !self.file_assoc_include_video;
+        self.config.file_assoc_include_video = !self.config.file_assoc_include_video;
+        self.config.save();
         cx.notify();
     }
 
     pub fn register_default_app(&mut self, open_settings: bool, cx: &mut Context<Self>) {
-        let include_raw = self.file_assoc_include_raw;
-        let include_video = self.file_assoc_include_video;
+        let include_raw = self.config.file_assoc_include_raw;
+        let include_video = self.config.file_assoc_include_video;
         match file_assoc::register_file_associations(include_raw, include_video) {
             Ok(n) => {
                 self.file_assoc_registered = true;
@@ -943,6 +1119,434 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn toggle_pair_raw_jpg(&mut self, cx: &mut Context<Self>) {
+        self.config.pair_raw_jpg = !self.config.pair_raw_jpg;
+        self.config.save();
+        self.show_toast(
+            if self.config.pair_raw_jpg {
+                "RAW+JPG 同名联动: 开"
+            } else {
+                "RAW+JPG 同名联动: 关"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn current_dir_favorite_export_items(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
+        let show_raw = self.effective_show_raw();
+        let pair_raw = self.config.pair_raw_jpg;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for e in &self.all_entries {
+            if (show_raw || !e.is_raw()) && self.favorites.contains(&e.fav_key) {
+                if seen.insert(e.path.clone()) {
+                    let companion = if pair_raw {
+                        e.companion_raw
+                            .clone()
+                            .filter(|raw| !self.favorites.contains(&fav_key_for_path(raw)))
+                    } else {
+                        None
+                    };
+                    out.push((e.path.clone(), companion));
+                }
+            }
+        }
+        out
+    }
+
+    /// Exports all favorited media in the current folder (plus companion RAWs if paired) to a chosen folder.
+    pub fn export_favorites_to_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.current_dir_favorite_export_items();
+        if items.is_empty() {
+            self.show_toast("当前文件夹暂无已收藏项（按 Q 收藏）", cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择收藏导出目标文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dest_dir) = paths.into_iter().next() {
+                    let dest_label = dest_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| dest_dir.display().to_string());
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            transfer_files_to_dir(&items, &dest_dir, false)
+                                .map_err(|e| format!("{e:#}"))
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok(s) => {
+                            let raw_part = if s.raw_transferred > 0 {
+                                format!(" (+{} RAW)", s.raw_transferred)
+                            } else {
+                                String::new()
+                            };
+                            let skip_part = if s.skipped > 0 {
+                                format!("，跳过 {} 已存在", s.skipped)
+                            } else {
+                                String::new()
+                            };
+                            let fail_part = if s.failed > 0 {
+                                format!("，失败 {}", s.failed)
+                            } else {
+                                String::new()
+                            };
+                            this.show_toast(
+                                format!(
+                                    "已导出 {} 张收藏{raw_part} 至 {dest_label}{skip_part}{fail_part}",
+                                    s.transferred
+                                ),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.show_toast(format!("导出失败: {e}"), cx),
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Writes standard `xmp:Rating="5"` sidecars beside all favorited photos in the current folder.
+    pub fn write_favorites_xmp(&mut self, cx: &mut Context<Self>) {
+        let items = self.current_dir_favorite_export_items();
+        if items.is_empty() {
+            self.show_toast("当前文件夹暂无已收藏项（按 Q 收藏）", cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let (ok_count, fail_count) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut written = 0usize;
+                    let mut failed = 0usize;
+                    let mut seen_xmp = HashSet::new();
+                    for (primary, companion_raw) in items {
+                        // Prefer RAW path when paired so XMP targets the RAW stem; both share the same stem.
+                        let target = companion_raw.unwrap_or(primary);
+                        let xmp = target.with_extension("xmp");
+                        if !seen_xmp.insert(xmp) {
+                            continue;
+                        }
+                        match write_xmp_rating(&target, 5) {
+                            Ok(_) => written += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    (written, failed)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if fail_count == 0 {
+                    this.show_toast(
+                        format!("已为 {ok_count} 项收藏写入 XMP 5★ 评分文件"),
+                        cx,
+                    );
+                } else {
+                    this.show_toast(
+                        format!("XMP 写入完成：成功 {ok_count}，失败 {fail_count}"),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- Quick Archive 1..9 panel ----
+
+    pub fn toggle_quick_archive(&mut self, cx: &mut Context<Self>) {
+        self.show_quick_archive = !self.show_quick_archive;
+        if self.show_quick_archive {
+            self.show_settings = false;
+            self.show_help = false;
+            self.show_toolbar_overflow = false;
+            self.rename_active = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_quick_archive_move(&mut self, cx: &mut Context<Self>) {
+        self.config.quick_archive_move = !self.config.quick_archive_move;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn quick_archive_bind_slot(
+        &mut self,
+        slot: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if slot >= 9 {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(format!("为快捷归档槽位 {} 选择目标目录", slot + 1).into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let dir_str = dir.to_string_lossy().into_owned();
+                    let _ = this.update(cx, |this, cx| {
+                        if slot < this.config.quick_archive_dirs.len() {
+                            this.config.quick_archive_dirs[slot] = dir_str;
+                        } else {
+                            this.config.quick_archive_dirs.push(dir_str);
+                        }
+                        this.config.sanitize();
+                        this.config.save();
+                        this.show_toast(format!("已绑定归档槽位 {}", slot + 1), cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn quick_archive_clear_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if slot < self.config.quick_archive_dirs.len() {
+            self.config.quick_archive_dirs.remove(slot);
+            self.config.save();
+            cx.notify();
+        }
+    }
+
+    pub fn quick_archive_run_slot(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compare_active {
+            self.show_toast("请先退出对比模式再归档单张文件", cx);
+            return;
+        }
+        let Some(dest_str) = self.config.quick_archive_dirs.get(slot).cloned() else {
+            self.quick_archive_bind_slot(slot, window, cx);
+            return;
+        };
+        let Some(idx) = self.current_index else {
+            self.show_toast("当前没有可归档的媒体文件", cx);
+            return;
+        };
+        let entry = self.entries[idx].clone();
+        let move_files = self.config.quick_archive_move;
+        let companion = if self.config.pair_raw_jpg {
+            entry.companion_raw.clone()
+        } else {
+            None
+        };
+        let dest_dir = PathBuf::from(&dest_str);
+        let dest_label = dest_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(dest_str);
+
+        if move_files {
+            let was_active_video = self
+                .active_video
+                .as_ref()
+                .is_some_and(|p| p.path() == entry.path.as_path());
+            if was_active_video {
+                self.clear_active_video(window, cx);
+            }
+            if self.compare_players.contains_key(&entry.path)
+                || self.compare_video_frames.contains_key(&entry.path)
+            {
+                self.release_compare_video_entry(&entry.path, window, cx);
+            }
+        }
+
+        let res = transfer_files_to_dir(&[(entry.path.clone(), companion.clone())], &dest_dir, move_files);
+        match res {
+            Ok(s) if s.transferred > 0 => {
+                let verb = if move_files { "已移动" } else { "已复制" };
+                let raw_note = if s.raw_transferred > 0 {
+                    " (+同名 RAW)"
+                } else {
+                    ""
+                };
+                if move_files {
+                    self.remove_paths_from_state(&entry.path, companion.as_deref(), Some(idx), window, cx);
+                }
+                self.show_toast(
+                    format!("{verb} {}{raw_note} → {dest_label}", entry.name),
+                    cx,
+                );
+            }
+            Ok(s) if s.skipped > 0 => {
+                self.show_toast(format!("目标目录已存在同名文件: {}", entry.name), cx);
+            }
+            Ok(_) => self.show_toast("归档失败", cx),
+            Err(e) => self.show_toast(format!("归档失败: {e}"), cx),
+        }
+    }
+
+    // ---- Quick Rename (F2) ----
+
+    pub fn open_rename_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.compare_active {
+            self.show_toast("请先退出对比模式再重命名", cx);
+            return;
+        }
+        let Some(entry) = self.current_entry() else {
+            return;
+        };
+        let stem = entry
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.name.clone());
+        let ext = entry
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.rename_stem = stem;
+        self.rename_ext = ext;
+        self.rename_active = true;
+        self.show_settings = false;
+        self.show_help = false;
+        self.show_quick_archive = false;
+        self.show_toolbar_overflow = false;
+        cx.notify();
+    }
+
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_active = false;
+        cx.notify();
+    }
+
+    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rename_active {
+            return;
+        }
+        let Some(idx) = self.current_index else {
+            self.rename_active = false;
+            cx.notify();
+            return;
+        };
+        let entry = self.entries[idx].clone();
+        let companion = if self.config.pair_raw_jpg {
+            entry.companion_raw.clone()
+        } else {
+            None
+        };
+        let was_active_video = self
+            .active_video
+            .as_ref()
+            .is_some_and(|p| p.path() == entry.path.as_path());
+        if was_active_video {
+            self.clear_active_video(window, cx);
+        }
+
+        match rename_media_with_companion(&entry.path, companion.as_deref(), &self.rename_stem) {
+            Ok((new_primary, new_raw)) => {
+                self.rename_active = false;
+                let dropped = self.cache.remove_path(&entry.path);
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+                if let Some(old_raw) = companion.as_ref() {
+                    for img in self.cache.remove_path(old_raw) {
+                        cx.drop_image(img, Some(window));
+                    }
+                }
+                // Preserve favorite status across rename.
+                if self.favorites.remove(&entry.fav_key) {
+                    self.favorites.insert(fav_key_for_path(&new_primary));
+                    save_favorites(&self.favorites);
+                }
+                if let (Some(old_raw), Some(nr)) = (companion.as_ref(), new_raw.as_ref()) {
+                    let old_rk = fav_key_for_path(old_raw);
+                    if self.favorites.remove(&old_rk) {
+                        self.favorites.insert(fav_key_for_path(nr));
+                        save_favorites(&self.favorites);
+                    }
+                }
+                let new_name = new_primary
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let raw_note = if new_raw.is_some() {
+                    " (+同名 RAW)"
+                } else {
+                    ""
+                };
+                if let Some(dir) = self.current_dir.clone() {
+                    self.load_directory_async(dir, Some(new_primary), false, window, cx);
+                }
+                self.show_toast(format!("已重命名为 {new_name}{raw_note}"), cx);
+                cx.notify();
+            }
+            Err(e) => {
+                if was_active_video {
+                    self.select_index(idx, window, cx);
+                }
+                self.show_toast(format!("{e}"), cx);
+            }
+        }
+    }
+
+    fn remove_paths_from_state(
+        &mut self,
+        primary: &Path,
+        companion_raw: Option<&Path>,
+        entry_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for p in std::iter::once(primary).chain(companion_raw) {
+            let dropped = self.cache.remove_path(p);
+            for img in dropped {
+                cx.drop_image(img, Some(window));
+            }
+            self.compare_selection.remove(p);
+            if self.selection_anchor.as_deref() == Some(p) {
+                self.selection_anchor = None;
+            }
+            self.compare_anim_frames.remove(p);
+            self.compare_anim_deadlines.remove(p);
+            self.all_entries.retain(|e| e.path.as_path() != p);
+            if self.favorites.remove(&fav_key_for_path(p)) {
+                save_favorites(&self.favorites);
+            }
+        }
+        attach_raw_companions(&mut self.all_entries);
+        self.ext_summary = summarize_extensions(&self.all_entries);
+        self.refresh_fav_count();
+
+        let prev_idx = entry_idx
+            .or_else(|| self.entries.iter().position(|e| e.path.as_path() == primary))
+            .unwrap_or(0);
+        self.entries
+            .retain(|e| e.path.as_path() != primary && companion_raw.is_none_or(|r| e.path.as_path() != r));
+        if self.entries.is_empty() {
+            self.current_index = None;
+            self.clear_active_image(window, cx);
+            self.clear_active_video(window, cx);
+            self.folder_empty_message = Some("此文件夹已无匹配的图片或视频文件".to_string());
+            self.update_window_title(window);
+            cx.notify();
+        } else {
+            let next_idx = prev_idx.min(self.entries.len() - 1);
+            self.select_index(next_idx, window, cx);
+        }
+    }
+
     pub fn set_max_cache_mb(&mut self, mb: usize, cx: &mut Context<Self>) {
         let clamped = mb.clamp(64, 8192);
         self.config.max_cache_mb = clamped;
@@ -982,6 +1586,10 @@ impl LumeView {
             self.release_all_compare_resources(window, cx);
         }
         self.folder_tree.sync_to_dir(&path);
+        // On narrow/portrait remote screens, auto-close the overlay folder drawer after picking a folder.
+        if self.last_window_width < 780.0 && self.config.show_folder_tree {
+            self.config.show_folder_tree = false;
+        }
         self.load_directory_into_view(path, window, cx);
     }
 
@@ -1008,13 +1616,59 @@ impl LumeView {
         if let Some(dir) = self.current_dir.clone() {
             if dir.is_dir() {
                 let cur_path = self.current_entry().map(|e| e.path.clone());
-                self.all_entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
-                self.ext_summary = summarize_extensions(&self.all_entries);
-                self.refresh_fav_count();
-                self.apply_entries_filter(cur_path, window, cx);
+                self.load_directory_async(dir, cur_path, false, window, cx);
             }
         }
         self.show_toast("目录已刷新", cx);
+        cx.notify();
+    }
+
+    /// Prompts for a custom `ffmpeg.exe` or folder path and reloads video tooling live.
+    pub fn pick_ffmpeg_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 ffmpeg.exe 或所在目录".into()),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(chosen) = paths.into_iter().next() {
+                    let chosen_str = chosen.to_string_lossy().into_owned();
+                    let _ = weak_win.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.config.ffmpeg_path = Some(chosen_str);
+                            this.config.save();
+                            this.reload_video_tools(window, cx);
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_ffmpeg_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ffmpeg_path = None;
+        self.config.save();
+        self.reload_video_tools(window, cx);
+    }
+
+    fn reload_video_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
+        self.video_tools = tools.clone();
+        self.cache.set_video_tools(tools.clone());
+        if let Some(t) = tools {
+            self.show_toast(format!("已检测到 FFmpeg: {}", t.ffmpeg.display()), cx);
+            if let Some(idx) = self.current_index {
+                if self.entries.get(idx).is_some_and(ImageEntry::is_video) {
+                    self.select_index(idx, window, cx);
+                }
+            }
+        } else {
+            self.show_toast("未在指定路径或系统环境中找到 ffmpeg / ffprobe", cx);
+        }
         cx.notify();
     }
 
@@ -1066,18 +1720,6 @@ impl LumeView {
         }
     }
 
-    pub fn handle_tree_resize_end(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        if self.folder_tree_resizing {
-            self.folder_tree_resizing = false;
-            self.config.save();
-        }
-    }
-
     /// Global mouse-move handler on the root container: keeps active drags alive across
     /// panel boundaries and immediately releases any drag if the left button is no longer held.
     pub fn handle_root_mouse_move(
@@ -1098,8 +1740,9 @@ impl LumeView {
                 self.dragging = false;
                 changed = true;
             }
-            if self.compare_dragging {
+            if self.compare_dragging || self.compare_wipe_dragging {
                 self.compare_dragging = false;
+                self.compare_wipe_dragging = false;
                 changed = true;
             }
             if changed {
@@ -1109,7 +1752,7 @@ impl LumeView {
         }
         if self.folder_tree_resizing {
             self.handle_tree_resize_move(event, window, cx);
-        } else if self.compare_dragging {
+        } else if self.compare_dragging || self.compare_wipe_dragging {
             self.handle_compare_mouse_move(event, window, cx);
         } else if self.dragging {
             self.handle_canvas_mouse_move(event, window, cx);
@@ -1117,13 +1760,21 @@ impl LumeView {
     }
 
     /// Global mouse-up handler on the root container so releasing outside the canvas
-    /// never leaves an image stuck following the cursor.
+    /// never leaves an image stuck following the cursor (and completes fast edge swipes).
     pub fn handle_root_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
+        event: &MouseUpEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((sx, sy)) = self.swipe_start_pos.take() {
+            let dx = f32::from(event.position.x) - sx;
+            let dy = f32::from(event.position.y) - sy;
+            if dx.abs() >= 56.0 && dx.abs() > dy.abs() * 1.35 && self.entries.len() > 1 {
+                self.navigate(if dx < 0.0 { 1 } else { -1 }, window, cx);
+                return;
+            }
+        }
         let mut changed = false;
         if self.folder_tree_resizing {
             self.folder_tree_resizing = false;
@@ -1134,8 +1785,9 @@ impl LumeView {
             self.dragging = false;
             changed = true;
         }
-        if self.compare_dragging {
+        if self.compare_dragging || self.compare_wipe_dragging {
             self.compare_dragging = false;
+            self.compare_wipe_dragging = false;
             changed = true;
         }
         if changed {
@@ -1706,16 +2358,8 @@ impl LumeView {
     }
 
     pub fn video_toggle_muted_hint(&mut self, cx: &mut Context<Self>) {
-        self.config.video_muted = !self.config.video_muted;
-        self.config.save();
-        self.show_toast(
-            if self.config.video_muted {
-                "已静音（轻量视频后端默认无音轨输出）"
-            } else {
-                "提示：轻量视频后端为纯画面静音播放"
-            },
-            cx,
-        );
+        self.config.video_muted = true;
+        self.show_toast("当前轻量视频后端为纯画面静音播放（不输出音频）", cx);
         cx.notify();
     }
 
@@ -2358,13 +3002,38 @@ impl LumeView {
     }
 
     pub fn compare_toggle_view_mode(&mut self, cx: &mut Context<Self>) {
-        self.compare_view_mode = self.compare_view_mode.toggle();
+        let mut next = self.compare_view_mode.toggle();
+        if next.is_ab_mode() && self.compare_selection.len() < 2 {
+            next = CompareViewMode::Collage;
+        }
+        self.compare_set_view_mode(next, cx);
+    }
+
+    pub fn compare_set_view_mode(&mut self, mode: CompareViewMode, cx: &mut Context<Self>) {
+        if mode.is_ab_mode() && self.compare_selection.len() < 2 {
+            self.show_toast("卷帘/叠图对比至少需要选中 2 项", cx);
+            return;
+        }
+        self.compare_view_mode = mode;
+        self.compare_wipe_dragging = false;
         self.compare_reset_view_internal();
         self.show_toast(format!("对比视图: {}", self.compare_view_mode.label()), cx);
         cx.notify();
     }
 
+    pub fn compare_set_overlay_alpha(&mut self, alpha: f32, cx: &mut Context<Self>) {
+        self.compare_overlay_alpha = alpha.clamp(0.0, 1.0);
+        cx.notify();
+    }
+
+    pub fn compare_swap_ab(&mut self, cx: &mut Context<Self>) {
+        if self.compare_selection.len() >= 2 {
+            self.compare_move_item(0, 1, cx);
+        }
+    }
+
     pub fn compare_reset_view(&mut self, cx: &mut Context<Self>) {
+        self.compare_wipe_ratio = 0.5;
         self.compare_reset_view_internal();
         cx.notify();
     }
@@ -2392,7 +3061,7 @@ impl LumeView {
                         (self.compare_viewport.zoom * factor).clamp(MIN_COMPARE_ZOOM, MAX_COMPARE_ZOOM);
                 }
             }
-            CompareViewMode::SyncedTile => {
+            CompareViewMode::SyncedTile | CompareViewMode::SplitWipe | CompareViewMode::Overlay => {
                 let old_z = self
                     .compare_synced_zoom
                     .clamp(MIN_COMPARE_ZOOM, MAX_COMPARE_ZOOM);
@@ -2432,7 +3101,7 @@ impl LumeView {
                 self.compare_viewport
                     .pan_step_dir(dx_sign, dy_sign, 64.0, vw, vh, lw, lh);
             }
-            CompareViewMode::SyncedTile => {
+            CompareViewMode::SyncedTile | CompareViewMode::SplitWipe | CompareViewMode::Overlay => {
                 let step = 0.08 / self.compare_synced_zoom.max(0.5);
                 self.compare_synced_pan.0 =
                     (self.compare_synced_pan.0 + dx_sign * step).clamp(-0.5, 0.5);
@@ -2600,11 +3269,25 @@ impl LumeView {
             self.compare_reset_view(cx);
             return;
         }
+        if self.compare_view_mode == CompareViewMode::SplitWipe {
+            let local_x = f32::from(event.position.x) - f32::from(self.compare_viewport_origin.x);
+            let inner_w = (self.compare_viewport_size.0 - 24.0).max(1.0);
+            let divider_x = 12.0 + inner_w * self.compare_wipe_ratio;
+            if (local_x - divider_x).abs() <= 28.0 {
+                self.compare_wipe_dragging = true;
+                self.compare_dragging = false;
+                cx.notify();
+                return;
+            }
+        }
         self.compare_dragging = true;
+        self.compare_wipe_dragging = false;
         self.compare_drag_start_pos = (f32::from(event.position.x), f32::from(event.position.y));
         self.compare_drag_start_pan = match self.compare_view_mode {
             CompareViewMode::Collage => (self.compare_viewport.pan_x, self.compare_viewport.pan_y),
-            CompareViewMode::SyncedTile => self.compare_synced_pan,
+            CompareViewMode::SyncedTile | CompareViewMode::SplitWipe | CompareViewMode::Overlay => {
+                self.compare_synced_pan
+            }
         };
     }
 
@@ -2614,6 +3297,21 @@ impl LumeView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.compare_wipe_dragging {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.compare_wipe_dragging = false;
+                cx.notify();
+                return;
+            }
+            let local_x = f32::from(event.position.x) - f32::from(self.compare_viewport_origin.x);
+            let inner_w = (self.compare_viewport_size.0 - 24.0).max(1.0);
+            let next = ((local_x - 12.0) / inner_w).clamp(0.02, 0.98);
+            if (next - self.compare_wipe_ratio).abs() >= 0.001 {
+                self.compare_wipe_ratio = next;
+                cx.notify();
+            }
+            return;
+        }
         if !self.compare_dragging {
             return;
         }
@@ -2624,8 +3322,7 @@ impl LumeView {
         }
         let dx = f32::from(event.position.x) - self.compare_drag_start_pos.0;
         let dy = f32::from(event.position.y) - self.compare_drag_start_pos.1;
-        let mut changed = false;
-        match self.compare_view_mode {
+        let changed = match self.compare_view_mode {
             CompareViewMode::Collage => {
                 let (vw, vh) = self.compare_viewport_size;
                 let lw = self.compare_last_layout.canvas_w;
@@ -2634,10 +3331,10 @@ impl LumeView {
                 self.compare_viewport.pan_x = self.compare_drag_start_pan.0 + dx;
                 self.compare_viewport.pan_y = self.compare_drag_start_pan.1 + dy;
                 self.compare_viewport.clamp_pan(vw, vh, lw, lh);
-                changed = (self.compare_viewport.pan_x - prev.0).abs() >= 0.25
-                    || (self.compare_viewport.pan_y - prev.1).abs() >= 0.25;
+                (self.compare_viewport.pan_x - prev.0).abs() >= 0.25
+                    || (self.compare_viewport.pan_y - prev.1).abs() >= 0.25
             }
-            CompareViewMode::SyncedTile => {
+            CompareViewMode::SyncedTile | CompareViewMode::SplitWipe | CompareViewMode::Overlay => {
                 let (bw, bh) = self
                     .compare_last_synced_tiles
                     .first()
@@ -2652,11 +3349,12 @@ impl LumeView {
                     (self.compare_drag_start_pan.0 + dx / ref_w).clamp(-0.5, 0.5),
                     (self.compare_drag_start_pan.1 + dy / ref_h).clamp(-0.5, 0.5),
                 );
-                changed = (next.0 - self.compare_synced_pan.0).abs() >= 0.0005
+                let moved = (next.0 - self.compare_synced_pan.0).abs() >= 0.0005
                     || (next.1 - self.compare_synced_pan.1).abs() >= 0.0005;
                 self.compare_synced_pan = next;
+                moved
             }
-        }
+        };
         if changed {
             cx.notify();
         }
@@ -2668,8 +3366,9 @@ impl LumeView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.compare_dragging {
+        if self.compare_dragging || self.compare_wipe_dragging {
             self.compare_dragging = false;
+            self.compare_wipe_dragging = false;
             cx.notify();
         }
     }
@@ -3117,6 +3816,14 @@ impl LumeView {
         };
         let path = self.entries[idx].path.clone();
         let name = self.entries[idx].name.clone();
+        let companion_raw = if self.config.pair_raw_jpg {
+            self.entries[idx]
+                .companion_raw
+                .clone()
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
 
         // Release any active ffmpeg handles before trashing so Windows does not fail with sharing violation.
         let was_active_video = self
@@ -3134,37 +3841,19 @@ impl LumeView {
 
         match trash::delete(&path) {
             Ok(()) => {
-                let dropped = self.cache.remove_path(&path);
-                for img in dropped {
-                    cx.drop_image(img, Some(window));
+                let mut raw_trashed = None;
+                if let Some(raw_path) = companion_raw {
+                    if trash::delete(&raw_path).is_ok() {
+                        raw_trashed = Some(raw_path);
+                    }
                 }
-                self.compare_selection.remove(&path);
-                if self.selection_anchor.as_ref() == Some(&path) {
-                    self.selection_anchor = None;
-                }
-                self.compare_anim_frames.remove(&path);
-                self.compare_anim_deadlines.remove(&path);
-                self.all_entries.retain(|e| e.path != path);
-                self.ext_summary = summarize_extensions(&self.all_entries);
-                if self.favorites.remove(&fav_key(&path)) {
-                    save_favorites(&self.favorites);
-                }
-                self.refresh_fav_count();
-                self.entries.remove(idx);
-                if self.entries.is_empty() {
-                    self.current_index = None;
-                    self.clear_active_image(window, cx);
-                    self.clear_active_video(window, cx);
-                    self.folder_empty_message =
-                        Some("此文件夹已无匹配的图片或视频文件".to_string());
-                    self.update_window_title(window);
-                    self.show_toast(format!("已移至回收站: {name}"), cx);
-                    cx.notify();
+                let raw_note = if raw_trashed.is_some() {
+                    " (+同名 RAW)"
                 } else {
-                    let next_idx = idx.min(self.entries.len() - 1);
-                    self.select_index(next_idx, window, cx);
-                    self.show_toast(format!("已移至回收站: {name}"), cx);
-                }
+                    ""
+                };
+                self.remove_paths_from_state(&path, raw_trashed.as_deref(), Some(idx), window, cx);
+                self.show_toast(format!("已移至回收站: {name}{raw_note}"), cx);
             }
             Err(e) => {
                 if was_active_video {
@@ -3227,10 +3916,64 @@ impl LumeView {
         let alt = event.keystroke.modifiers.alt;
         let plain = !ctrl && !shift && !alt;
 
+        // Inline rename modal captures all text input.
+        if self.rename_active {
+            match key {
+                "escape" => self.cancel_rename(cx),
+                "enter" => self.commit_rename(window, cx),
+                "backspace" => {
+                    self.rename_stem.pop();
+                    cx.notify();
+                }
+                "v" if ctrl && !alt => {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let cleaned: String = clip
+                            .chars()
+                            .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+                            .take(120)
+                            .collect();
+                        self.rename_stem.push_str(&cleaned);
+                        cx.notify();
+                    }
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        for c in ch.chars() {
+                            if !c.is_control() {
+                                self.rename_stem.push(c);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Quick Archive 1..9 modal captures digits 1..9, Tab (Copy/Move), and Esc.
+        if self.show_quick_archive {
+            match key {
+                "escape" => {
+                    self.show_quick_archive = false;
+                    cx.notify();
+                }
+                "tab" if plain => self.toggle_quick_archive_move(cx),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if plain => {
+                    let slot = (key.as_bytes()[0] - b'1') as usize;
+                    self.quick_archive_run_slot(slot, window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Global shortcuts shared across normal and compare modes.
         match key {
             "escape" if plain => {
-                if self.show_toolbar_overflow {
+                if self.context_menu_pos.take().is_some() {
+                    cx.notify();
+                } else if self.show_toolbar_overflow {
                     self.show_toolbar_overflow = false;
                     cx.notify();
                 } else if self.show_settings {
@@ -3305,8 +4048,24 @@ impl LumeView {
                 self.copy_image_to_clipboard(cx);
                 return;
             }
+            "e" if ctrl && shift && !alt => {
+                self.export_favorites_to_folder(window, cx);
+                return;
+            }
             "e" if ctrl && !shift && !alt => {
                 self.reveal_current(cx);
+                return;
+            }
+            "m" if ctrl && !shift && !alt => {
+                self.toggle_quick_archive(cx);
+                return;
+            }
+            "v" if plain => {
+                self.toggle_quick_archive(cx);
+                return;
+            }
+            "f2" if plain => {
+                self.open_rename_dialog(cx);
                 return;
             }
             "h" if plain => {
@@ -3361,13 +4120,7 @@ impl LumeView {
                             cx.drop_image(img, Some(window));
                         }
                     }
-                    self.all_entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
-                    self.ext_summary = summarize_extensions(&self.all_entries);
-                    self.refresh_fav_count();
-                    self.apply_entries_filter(cur_path, window, cx);
-                    if self.compare_active {
-                        self.compare_sync_resources(window, cx);
-                    }
+                    self.load_directory_async(dir, cur_path, false, window, cx);
                     self.show_toast("已刷新", cx);
                     cx.notify();
                 }
@@ -3512,14 +4265,22 @@ impl LumeView {
         }
 
         if event.click_count >= 2 {
+            self.swipe_start_pos = None;
             self.toggle_fit_actual(Some((vx, vy)), cx);
             return;
         }
 
-        if matches!(self.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
+        // When the image fits horizontally (AutoFit/FitWindow or zoomed out), record left-drag
+        // start as a horizontal swipe gesture so phone RDP / touchpad users can swipe prev/next!
+        let can_pan = !matches!(self.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow)
+            && (self.last_rect.2 > self.viewport_size.0 + 2.0
+                || self.last_rect.3 > self.viewport_size.1 + 2.0);
+        if !can_pan {
             self.dragging = false;
+            self.swipe_start_pos = Some((f32::from(event.position.x), f32::from(event.position.y)));
             return;
         }
+        self.swipe_start_pos = None;
         self.dragging = true;
         self.drag_start_pos = (f32::from(event.position.x), f32::from(event.position.y));
         self.drag_start_pan = (self.viewport.pan_x, self.viewport.pan_y);
@@ -3586,10 +4347,18 @@ impl LumeView {
 
     pub fn handle_canvas_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
+        event: &MouseUpEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((sx, sy)) = self.swipe_start_pos.take() {
+            let dx = f32::from(event.position.x) - sx;
+            let dy = f32::from(event.position.y) - sy;
+            if dx.abs() >= 56.0 && dx.abs() > dy.abs() * 1.35 && self.entries.len() > 1 {
+                self.navigate(if dx < 0.0 { 1 } else { -1 }, window, cx);
+                return;
+            }
+        }
         if self.dragging {
             self.dragging = false;
             cx.notify();
@@ -3681,6 +4450,12 @@ impl LumeView {
     }
 }
 
+impl Drop for LumeView {
+    fn drop(&mut self) {
+        self.flush_window_bounds();
+    }
+}
+
 fn load_app_icon() -> Option<Arc<RenderImage>> {
     let bytes = include_bytes!("../assets/lumeview_128.png");
     let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
@@ -3693,17 +4468,6 @@ fn load_app_icon() -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(smallvec::smallvec![
         image::Frame::new(rgba)
     ])))
-}
-
-fn fav_key(path: &Path) -> String {
-    #[cfg(windows)]
-    {
-        path.to_string_lossy().to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_string_lossy().into_owned()
-    }
 }
 
 fn nearest_speed_idx(speed: f64) -> usize {

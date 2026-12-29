@@ -6,9 +6,9 @@
 //! external codecs or C dependencies, falling back to direct TIFF raster decoding
 //! for uncompressed DNG/TIFF RAW files.
 
+use crate::decoder::dynamic_to_bgra_capped;
 use crate::metadata::read_exif_orientation;
 use anyhow::{Context, Result, anyhow};
-use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -35,7 +35,7 @@ impl JpegCandidate {
 
 #[derive(Debug, Clone)]
 pub struct DecodedRaw {
-    pub rgba: RgbaImage,
+    pub bgra: RgbaImage,
     pub width: u32,
     pub height: u32,
     pub format_name: String,
@@ -71,9 +71,9 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
                     cand.orientation
                 };
                 let oriented = apply_orientation(img, orient);
-                let (rgba, w, h) = cap_rgba(oriented.to_rgba8(), max_dim);
+                let (bgra, w, h, _, _) = dynamic_to_bgra_capped(oriented, max_dim);
                 return Ok(DecodedRaw {
-                    rgba,
+                    bgra,
                     width: w,
                     height: h,
                     format_name: format!("RAW ({ext}) · 机内预览"),
@@ -97,9 +97,9 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
                         cand.orientation
                     };
                     let oriented = apply_orientation(img, orient);
-                    let (rgba, w, h) = cap_rgba(oriented.to_rgba8(), max_dim);
+                    let (bgra, w, h, _, _) = dynamic_to_bgra_capped(oriented, max_dim);
                     return Ok(DecodedRaw {
-                        rgba,
+                        bgra,
                         width: w,
                         height: h,
                         format_name: format!("RAW ({ext}) · 机内预览"),
@@ -115,9 +115,9 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
     let data = fs::read(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
     if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Tiff) {
         let oriented = apply_orientation(img, header_orient);
-        let (rgba, w, h) = cap_rgba(oriented.to_rgba8(), max_dim);
+        let (bgra, w, h, _, _) = dynamic_to_bgra_capped(oriented, max_dim);
         return Ok(DecodedRaw {
-            rgba,
+            bgra,
             width: w,
             height: h,
             format_name: format!("RAW ({ext})"),
@@ -169,7 +169,7 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
                     cand.orientation
                 };
                 let oriented = apply_orientation(img, orient);
-                return Ok(oriented.thumbnail(max_dim, max_dim).to_rgba8());
+                return Ok(resize_thumb_fast(oriented, max_dim));
             }
         }
     }
@@ -187,7 +187,7 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
                         cand.orientation
                     };
                     let oriented = apply_orientation(img, orient);
-                    return Ok(oriented.thumbnail(max_dim, max_dim).to_rgba8());
+                    return Ok(resize_thumb_fast(oriented, max_dim));
                 }
             }
         }
@@ -197,7 +197,7 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
     let data = fs::read(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
     if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Tiff) {
         let oriented = apply_orientation(img, header_orient);
-        return Ok(oriented.thumbnail(max_dim, max_dim).to_rgba8());
+        return Ok(resize_thumb_fast(oriented, max_dim));
     }
 
     Err(anyhow!("无法从 {ext} 提取缩略图"))
@@ -559,6 +559,7 @@ fn read_u32_array_file(
     out
 }
 
+#[cfg(test)]
 fn collect_jpeg_candidates(data: &[u8], ext: &str) -> Vec<JpegCandidate> {
     let mut out = Vec::new();
     let mut seen_offsets = HashSet::new();
@@ -605,6 +606,7 @@ fn is_isobmff(data: &[u8]) -> bool {
     data.len() >= 12 && &data[4..8] == b"ftyp"
 }
 
+#[cfg(test)]
 fn parse_fuji_raf_jpeg(data: &[u8]) -> Option<JpegCandidate> {
     if data.len() < 0x5C || !data.starts_with(b"FUJIFILMCCD-RAW") {
         return None;
@@ -614,12 +616,14 @@ fn parse_fuji_raf_jpeg(data: &[u8]) -> Option<JpegCandidate> {
     build_candidate(data, offset, length)
 }
 
+#[cfg(test)]
 fn parse_cr3_jpegs(data: &[u8]) -> Vec<JpegCandidate> {
     let mut out = Vec::new();
     walk_isobmff_boxes(data, 0, data.len(), 0, &mut out);
     out
 }
 
+#[cfg(test)]
 fn walk_isobmff_boxes(
     data: &[u8],
     start: usize,
@@ -700,29 +704,7 @@ fn parse_tiff_endian(data: &[u8]) -> Option<bool> {
     }
 }
 
-fn parse_tiff_orientation(data: &[u8]) -> Option<u32> {
-    let le = parse_tiff_endian(data)?;
-    let ifd0 = read_u32(data, 4, le)? as usize;
-    if ifd0 + 2 > data.len() {
-        return None;
-    }
-    let count = read_u16(data, ifd0, le)? as usize;
-    for i in 0..count.min(256) {
-        let off = ifd0 + 2 + i * 12;
-        if off + 12 > data.len() {
-            break;
-        }
-        let tag = read_u16(data, off, le)?;
-        if tag == 0x0112 {
-            let val = read_u16(data, off + 8, le)? as u32;
-            if (1..=8).contains(&val) {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
+#[cfg(test)]
 fn parse_tiff_jpegs(data: &[u8]) -> Vec<JpegCandidate> {
     let Some(le) = parse_tiff_endian(data) else {
         return Vec::new();
@@ -874,6 +856,7 @@ fn find_jpeg_soi(slice: &[u8]) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn build_candidate(data: &[u8], offset: usize, length: usize) -> Option<JpegCandidate> {
     if length < 512 {
         return None;
@@ -1029,16 +1012,16 @@ fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     }
 }
 
-fn cap_rgba(rgba: RgbaImage, max_dim: u32) -> (RgbaImage, u32, u32) {
+fn resize_thumb_fast(img: DynamicImage, max_dim: u32) -> RgbaImage {
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     if w <= max_dim && h <= max_dim {
-        return (rgba, w, h);
+        return rgba;
     }
     let scale = max_dim as f32 / w.max(h) as f32;
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
-    let resized = image::imageops::resize(&rgba, nw, nh, FilterType::Triangle);
-    (resized, nw, nh)
+    image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle)
 }
 
 fn read_u16(data: &[u8], off: usize, le: bool) -> Option<u16> {
@@ -1087,6 +1070,7 @@ fn read_scalar_usize(
     }
 }
 
+#[cfg(test)]
 fn read_u32_array(
     data: &[u8],
     field_type: u16,

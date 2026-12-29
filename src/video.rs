@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Maximum number of decoded BGRA frames buffered between the decoder worker and UI thread.
 const FRAME_QUEUE_CAP: usize = 2;
@@ -848,6 +848,7 @@ impl SharedState {
 /// `meta().has_audio` to show a muted/audio badge in the UI.
 pub struct VideoPlayer {
     path: PathBuf,
+    #[cfg(test)]
     tools: VideoTools,
     meta: VideoMeta,
     max_dim: u32,
@@ -919,6 +920,7 @@ impl VideoPlayer {
 
         Ok(Self {
             path,
+            #[cfg(test)]
             tools,
             meta,
             max_dim: clamped_max,
@@ -979,6 +981,7 @@ impl VideoPlayer {
         self.looping = looping;
     }
 
+    #[cfg(test)]
     pub fn is_looping(&self) -> bool {
         self.looping
     }
@@ -999,6 +1002,7 @@ impl VideoPlayer {
         self.reanchor_clock(now_pos);
     }
 
+    #[cfg(test)]
     pub fn speed(&self) -> f64 {
         self.speed
     }
@@ -1230,6 +1234,7 @@ impl VideoPlayer {
         update
     }
 
+    #[cfg(test)]
     pub fn current_image(&self) -> Option<(Arc<RenderImage>, u32, u32)> {
         self.current_image.clone()
     }
@@ -1259,10 +1264,12 @@ impl VideoPlayer {
         self.ended
     }
 
+    #[cfg(test)]
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
 
+    #[cfg(test)]
     pub fn tools(&self) -> &VideoTools {
         &self.tools
     }
@@ -1378,15 +1385,26 @@ fn run_decode_session(
         }
     };
 
-    let vf = format!("scale={}:{}:flags=bilinear,setsar=1", req.out_w, req.out_h);
+    let vf = format!("scale={}:{}:flags=fast_bilinear,setsar=1", req.out_w, req.out_h);
     let mut cmd = new_hidden_command(&tools.ffmpeg);
-    cmd.args(["-nostdin", "-nostats", "-loglevel", "error"]);
-    if req.start_pos > Duration::ZERO {
-        cmd.args(["-ss", &format!("{:.6}", req.start_pos.as_secs_f64())]);
+    cmd.args(["-nostdin", "-nostats", "-loglevel", "error", "-threads", "0"]);
+    // Two-stage seek: fast keyframe jump before `-i` + frame-accurate fine seek after `-i`
+    // avoids long-GOP / VFR drift without decoding from 0 on deep seeks.
+    let start_secs = req.start_pos.as_secs_f64();
+    let fine_seek = if start_secs > 2.5 {
+        let coarse = (start_secs - 2.0).max(0.0);
+        cmd.args(["-ss", &format!("{coarse:.6}")]);
+        Some(start_secs - coarse)
+    } else if start_secs > 0.0 {
+        Some(start_secs)
+    } else {
+        None
+    };
+    cmd.arg("-i").arg(path);
+    if let Some(fine) = fine_seek {
+        cmd.args(["-ss", &format!("{fine:.6}")]);
     }
-    cmd.arg("-i")
-        .arg(path)
-        .args([
+    cmd.args([
             "-an",
             "-sn",
             "-dn",
@@ -1681,6 +1699,7 @@ fn report_session_error(shared: &Arc<SharedState>, generation: u64, msg: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn missing_tools_message_mentions_discovery_env_vars() {

@@ -55,13 +55,19 @@ pub enum CompareViewMode {
     Collage,
     /// Zoom and pan every tile in lockstep around the same normalized coordinates.
     SyncedTile,
+    /// Side-by-side interactive curtain wipe comparing items #1 (left) and #2 (right).
+    SplitWipe,
+    /// Aligned translucent overlay comparing item #1 (base) and item #2 (top).
+    Overlay,
 }
 
 impl CompareViewMode {
     pub fn next(self) -> Self {
         match self {
             Self::Collage => Self::SyncedTile,
-            Self::SyncedTile => Self::Collage,
+            Self::SyncedTile => Self::SplitWipe,
+            Self::SplitWipe => Self::Overlay,
+            Self::Overlay => Self::Collage,
         }
     }
 
@@ -69,10 +75,16 @@ impl CompareViewMode {
         self.next()
     }
 
+    pub fn is_ab_mode(self) -> bool {
+        matches!(self, Self::SplitWipe | Self::Overlay)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Collage => "拼接画布",
-            Self::SyncedTile => "同步分屏",
+            Self::Collage => "整图拼接",
+            Self::SyncedTile => "同步视角",
+            Self::SplitWipe => "卷帘对比",
+            Self::Overlay => "叠图对比",
         }
     }
 }
@@ -96,6 +108,7 @@ impl CompareItemSize {
 }
 
 /// Lightweight descriptor for an item participating in a comparison session.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareItemRef {
     pub path: PathBuf,
@@ -104,6 +117,7 @@ pub struct CompareItemRef {
     pub aspect_h: u32,
 }
 
+#[cfg(test)]
 impl CompareItemRef {
     pub fn new(path: PathBuf, is_video: bool, aspect_w: u32, aspect_h: u32) -> Self {
         Self {
@@ -148,6 +162,7 @@ impl CompareSelection {
     }
 
     /// Toggles membership of `path`. Returns `true` if `path` is now selected.
+    #[cfg(test)]
     pub fn toggle(&mut self, path: PathBuf) -> bool {
         if self.set.contains(&path) {
             self.remove(&path);
@@ -170,6 +185,7 @@ impl CompareSelection {
     }
 
     /// Adds multiple paths in order, skipping duplicates. Returns the count newly added.
+    #[cfg(test)]
     pub fn add_many<I>(&mut self, paths: I) -> usize
     where
         I: IntoIterator<Item = PathBuf>,
@@ -188,6 +204,7 @@ impl CompareSelection {
     /// Existing selection order is preserved; missing items in the range are appended.
     /// If only `target` exists in `entries`, `target` alone is added.
     /// Returns the number of newly added paths.
+    #[cfg(test)]
     pub fn range_select<I, P>(&mut self, entries: I, anchor: &Path, target: &Path) -> usize
     where
         I: IntoIterator<Item = P>,
@@ -1428,9 +1445,16 @@ mod tests {
 
         let vm = CompareViewMode::Collage;
         assert_eq!(vm.toggle(), CompareViewMode::SyncedTile);
-        assert_eq!(vm.next().next(), CompareViewMode::Collage);
+        assert_eq!(vm.next().next(), CompareViewMode::SplitWipe);
+        assert_eq!(vm.next().next().next(), CompareViewMode::Overlay);
+        assert_eq!(vm.next().next().next().next(), CompareViewMode::Collage);
+        assert!(!vm.is_ab_mode());
+        assert!(CompareViewMode::SplitWipe.is_ab_mode());
+        assert!(CompareViewMode::Overlay.is_ab_mode());
         assert!(!vm.label().is_empty());
         assert!(!CompareViewMode::SyncedTile.label().is_empty());
+        assert!(!CompareViewMode::SplitWipe.label().is_empty());
+        assert!(!CompareViewMode::Overlay.label().is_empty());
     }
 
     #[test]

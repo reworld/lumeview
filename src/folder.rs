@@ -88,8 +88,76 @@ pub struct ImageEntry {
     pub name: String,
     pub name_lower: String,
     pub ext: String,
+    pub fav_key: String,
+    pub companion_raw: Option<PathBuf>,
     pub size_bytes: u64,
     pub modified: Option<SystemTime>,
+}
+
+/// Stable normalized key for favorites lookups (case-insensitive on Windows).
+pub fn fav_key_for_path(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Constructs an `ImageEntry` with precomputed lowercase name, extension, and favorite key.
+pub fn make_entry(path: PathBuf, size_bytes: u64, modified: Option<SystemTime>) -> ImageEntry {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name_lower = name.to_lowercase();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let fav_key = fav_key_for_path(&path);
+    ImageEntry {
+        path,
+        name,
+        name_lower,
+        ext,
+        fav_key,
+        companion_raw: None,
+        size_bytes,
+        modified,
+    }
+}
+
+/// Links non-RAW images (e.g. `DSC00516.JPG`) to same-stem RAW files (e.g. `DSC00516.ARW`)
+/// within the same directory so culling/delete/export/rename can optionally keep RAWs in sync.
+pub fn attach_raw_companions(entries: &mut [ImageEntry]) {
+    let mut raw_by_stem: std::collections::HashMap<String, PathBuf> =
+        std::collections::HashMap::new();
+    for e in entries.iter() {
+        if e.is_raw() {
+            if let Some(stem) = e.path.file_stem().and_then(|s| s.to_str()) {
+                raw_by_stem
+                    .entry(stem.to_lowercase())
+                    .or_insert_with(|| e.path.clone());
+            }
+        }
+    }
+    if raw_by_stem.is_empty() {
+        return;
+    }
+    for e in entries.iter_mut() {
+        if !e.is_raw() && !e.is_video() {
+            e.companion_raw = e
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|stem| raw_by_stem.get(&stem.to_lowercase()).cloned());
+        } else {
+            e.companion_raw = None;
+        }
+    }
 }
 
 impl ImageEntry {
@@ -120,6 +188,7 @@ impl ImageEntry {
     }
 }
 
+#[cfg(test)]
 pub fn is_supported_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -180,25 +249,10 @@ pub fn scan_directory(dir: &Path, sort_by: SortBy, desc: bool) -> Vec<ImageEntry
         if !meta.is_file() {
             continue;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let name_lower = name.to_lowercase();
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        entries.push(ImageEntry {
-            path,
-            name,
-            name_lower,
-            ext,
-            size_bytes: meta.len(),
-            modified: meta.modified().ok(),
-        });
+        entries.push(make_entry(path, meta.len(), meta.modified().ok()));
     }
 
+    attach_raw_companions(&mut entries);
     sort_entries(&mut entries, sort_by, desc);
     entries
 }
@@ -378,69 +432,47 @@ mod tests {
         assert_eq!(media_kind(Path::new("readme.md")), None);
         assert!(!is_supported_media(Path::new("readme.md")));
 
-        let video_entry = ImageEntry {
-            path: PathBuf::from("demo.MP4"),
-            name: "demo.MP4".to_string(),
-            name_lower: "demo.mp4".to_string(),
-            ext: "mp4".to_string(),
-            size_bytes: 42,
-            modified: None,
-        };
+        let video_entry = make_entry(PathBuf::from("demo.MP4"), 42, None);
         assert_eq!(video_entry.kind(), MediaKind::Video);
         assert!(video_entry.is_video());
 
-        let img_entry = ImageEntry {
-            path: PathBuf::from("demo.png"),
-            name: "demo.png".to_string(),
-            name_lower: "demo.png".to_string(),
-            ext: "png".to_string(),
-            size_bytes: 42,
-            modified: None,
-        };
+        let img_entry = make_entry(PathBuf::from("demo.png"), 42, None);
         assert_eq!(img_entry.kind(), MediaKind::Image);
         assert!(!img_entry.is_video());
     }
 
     #[test]
-    fn scan_directory_includes_images_and_videos() {
+    fn scan_directory_includes_images_and_videos_and_pairs_raw_companions() {
         let dir = std::env::temp_dir().join(format!("lumeview-folder-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("a.png"), b"img").unwrap();
+        fs::write(dir.join("DSC001.JPG"), b"jpg").unwrap();
+        fs::write(dir.join("DSC001.ARW"), b"raw").unwrap();
         fs::write(dir.join("b.mp4"), b"vid").unwrap();
         fs::write(dir.join("c.txt"), b"txt").unwrap();
 
         let entries = scan_directory(&dir, SortBy::Name, false);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].name, "a.png");
-        assert_eq!(entries[0].kind(), MediaKind::Image);
-        assert_eq!(entries[1].name, "b.mp4");
-        assert_eq!(entries[1].kind(), MediaKind::Video);
+        assert_eq!(entries.len(), 3);
+        let jpg = entries.iter().find(|e| e.name == "DSC001.JPG").unwrap();
+        assert_eq!(jpg.kind(), MediaKind::Image);
+        assert_eq!(jpg.companion_raw.as_deref(), Some(dir.join("DSC001.ARW").as_path()));
+        let arw = entries.iter().find(|e| e.name == "DSC001.ARW").unwrap();
+        assert!(arw.companion_raw.is_none());
+        let vid = entries.iter().find(|e| e.name == "b.mp4").unwrap();
+        assert_eq!(vid.kind(), MediaKind::Video);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn raw_filter_and_extension_summary_work() {
-        let mk = |name: &str, ext: &str| ImageEntry {
-            path: PathBuf::from(name),
-            name: name.to_string(),
-            name_lower: name.to_lowercase(),
-            ext: ext.to_string(),
-            size_bytes: 100,
-            modified: None,
-        };
+        let mk = |name: &str| make_entry(PathBuf::from(name), 100, None);
         assert!(is_supported_raw(Path::new("DSC00516.ARW")));
         assert!(is_supported_raw(Path::new("shot.CR3")));
         assert_eq!(media_kind(Path::new("photo.nef")), Some(MediaKind::Raw));
         assert!(!is_supported_image(Path::new("photo.arw")));
 
-        let all = vec![
-            mk("a.arw", "arw"),
-            mk("b.jpg", "jpg"),
-            mk("c.jpg", "jpg"),
-            mk("d.mp4", "mp4"),
-        ];
+        let all = vec![mk("a.arw"), mk("b.jpg"), mk("c.jpg"), mk("d.mp4")];
         assert_eq!(
             filter_and_sort_entries(&all, MediaFilter::All, false, None, SortBy::Name, false).len(),
             3

@@ -48,6 +48,7 @@ pub struct FolderTreeState {
     pub sort_by: FolderSortBy,
     pub sort_desc: bool,
     children_cache: HashMap<PathBuf, Vec<FolderNode>>,
+    has_subdirs_cache: HashMap<PathBuf, bool>,
     /// Cached visible rows wrapped in `Arc` for O(1) virtualized list sharing across drag frames.
     cached_rows: Arc<Vec<FlatFolderRow>>,
     rows_dirty: bool,
@@ -69,6 +70,7 @@ impl FolderTreeState {
             sort_by: FolderSortBy::Name,
             sort_desc: false,
             children_cache: HashMap::new(),
+            has_subdirs_cache: HashMap::new(),
             cached_rows: Arc::new(Vec::new()),
             rows_dirty: true,
         }
@@ -98,13 +100,6 @@ impl FolderTreeState {
             self.children_cache.remove(&dir);
         }
         self.expanded.insert(dir);
-        self.rows_dirty = true;
-    }
-
-    /// Switches to the top-level drives list (`此电脑`).
-    pub fn go_to_drives(&mut self) {
-        self.root = None;
-        self.drives = list_available_drives();
         self.rows_dirty = true;
     }
 
@@ -186,6 +181,7 @@ impl FolderTreeState {
     pub fn refresh(&mut self) {
         self.drives = list_available_drives();
         self.children_cache.clear();
+        self.has_subdirs_cache.clear();
         self.expanded.retain(|p| p.is_dir());
         if let Some(root) = self.root.clone() {
             if !root.is_dir() {
@@ -248,10 +244,15 @@ impl FolderTreeState {
                 break;
             }
             let expanded = self.expanded.contains(&path);
-            let has_subdirs = self
-                .children_cache
-                .get(&path)
-                .map_or_else(|| dir_has_subdirs(&path), |c| !c.is_empty());
+            let has_subdirs = if let Some(children) = self.children_cache.get(&path) {
+                !children.is_empty()
+            } else if let Some(&cached) = self.has_subdirs_cache.get(&path) {
+                cached
+            } else {
+                let probed = dir_has_subdirs(&path);
+                self.has_subdirs_cache.insert(path.clone(), probed);
+                probed
+            };
             out.push(FlatFolderRow {
                 name: folder_display_name(&path),
                 expanded,
