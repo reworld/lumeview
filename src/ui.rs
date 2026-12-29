@@ -1,6 +1,6 @@
 use crate::app::LumeView;
 use crate::compare::format_compare_time;
-use crate::folder::format_file_size;
+use crate::folder::{MediaFilter, SortBy, format_file_size};
 use crate::theme::{CheckerMode, Palette};
 use crate::viewport::ZoomMode;
 use gpui::{
@@ -364,6 +364,27 @@ pub fn render_root(
                             ),
                     )
                 })
+                .when(show_chrome && !this.config.show_folder_tree, |el| {
+                    el.child(
+                        div()
+                            .id("folder-tree-reopen")
+                            .w(px(16.0))
+                            .h_full()
+                            .flex_none()
+                            .bg(p.chrome_bg)
+                            .border_r_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(p.text_dim)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).text_color(p.accent))
+                            .on_click(cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)))
+                            .child("»"),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -395,6 +416,9 @@ pub fn render_root(
                         .when(this.show_help, |el| {
                             el.child(render_help_overlay(p, liquid_glass, cx))
                         })
+                        .when(this.show_settings, |el| {
+                            el.child(render_settings_overlay(this, p, cx))
+                        })
                         .when(!this.compare_active && this.slideshow_active, |el| {
                             el.child(
                                 glass_bar_surface(div(), p, liquid_glass, 999.0, true, true)
@@ -416,6 +440,9 @@ pub fn render_root(
                     |el| el.child(render_inspector(this, p, liquid_glass, cx)),
                 ),
         )
+        .when(show_chrome && !this.all_entries.is_empty(), |el| {
+            el.child(render_filter_sort_bar(this, p, cx))
+        })
         .when(show_chrome && this.config.show_gallery && !this.entries.is_empty(), |el| {
             el.child(render_gallery_strip(this, p, liquid_glass, cx))
         })
@@ -788,7 +815,7 @@ fn render_toolbar(
         .child(sep(p))
         .child(glass_pill_btn(
             "tb-rotl",
-            "↶",
+            "左转",
             false,
             has_img && !this.compare_active,
             p,
@@ -797,7 +824,7 @@ fn render_toolbar(
         ))
         .child(glass_pill_btn(
             "tb-rotr",
-            "↷",
+            "右转",
             false,
             has_img && !this.compare_active,
             p,
@@ -806,7 +833,7 @@ fn render_toolbar(
         ))
         .child(glass_pill_btn(
             "tb-fliph",
-            "⇄",
+            "水平",
             this.transform.flip_h,
             has_img && !this.compare_active,
             p,
@@ -815,7 +842,7 @@ fn render_toolbar(
         ))
         .child(glass_pill_btn(
             "tb-flipv",
-            "⇅",
+            "垂直",
             this.transform.flip_v,
             has_img && !this.compare_active,
             p,
@@ -905,7 +932,7 @@ fn render_toolbar(
         .gap(px(2.0))
         .child(glass_pill_btn(
             "tb-tree",
-            "侧栏",
+            "目录树",
             this.config.show_folder_tree,
             true,
             p,
@@ -929,6 +956,15 @@ fn render_toolbar(
             p,
             liquid_glass,
             cx.listener(|t, _, _, cx| t.toggle_inspector(cx)),
+        ))
+        .child(glass_pill_btn(
+            "tb-settings",
+            "设置",
+            this.show_settings,
+            true,
+            p,
+            liquid_glass,
+            cx.listener(|t, _, _, cx| t.toggle_settings(cx)),
         ))
         .child(glass_pill_btn(
             "tb-theme",
@@ -1517,6 +1553,20 @@ fn render_empty_folder_state(
                                 .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
                                 .child("打开其他文件夹"),
                         )
+                        .when(this.ext_filter.is_some() || this.config.media_filter != MediaFilter::All, |el| {
+                            el.child(glass_pill_btn_accent(
+                                "empty-dir-clear-filter",
+                                "重置筛选",
+                                true,
+                                true,
+                                p,
+                                p.accent,
+                                liquid_glass,
+                                cx.listener(|t, _, w, cx| {
+                                    t.set_media_filter(MediaFilter::All, w, cx);
+                                }),
+                            ))
+                        })
                         .when(!this.config.show_folder_tree, |el| {
                             el.child(glass_pill_btn(
                                 "empty-dir-show-tree",
@@ -1597,8 +1647,8 @@ fn tree_icon_btn(
         .id(id)
         .flex_none()
         .h(px(22.0))
-        .min_w(px(22.0))
-        .px(px(5.0))
+        .min_w(px(24.0))
+        .px(px(6.0))
         .rounded(px(4.0))
         .flex()
         .items_center()
@@ -1637,7 +1687,7 @@ fn render_folder_tree(
         .overflow_hidden()
         .child(
             div()
-                .h(px(34.0))
+                .h(px(32.0))
                 .px(px(8.0))
                 .flex_none()
                 .flex()
@@ -1657,49 +1707,53 @@ fn render_folder_tree(
                         .truncate()
                         .child(root_label),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(1.0))
-                        .child(tree_icon_btn(
-                            "ft-up",
-                            "↑",
-                            has_root,
-                            p,
-                            cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
-                        ))
-                        .child(tree_icon_btn(
-                            "ft-drives",
-                            "盘",
-                            has_root,
-                            p,
-                            cx.listener(|t, _, _, cx| t.folder_tree_show_drives(cx)),
-                        ))
-                        .child(tree_icon_btn(
-                            "ft-open",
-                            "+",
-                            true,
-                            p,
-                            cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
-                        ))
-                        .child(tree_icon_btn(
-                            "ft-refresh",
-                            "↻",
-                            true,
-                            p,
-                            cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
-                        ))
-                        .child(tree_icon_btn(
-                            "ft-close",
-                            "×",
-                            true,
-                            p,
-                            cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
-                        )),
-                ),
+                .child(tree_icon_btn(
+                    "ft-close",
+                    "« 收起",
+                    true,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
+                )),
+        )
+        .child(
+            div()
+                .h(px(28.0))
+                .px(px(6.0))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .border_b_1()
+                .border_color(p.border)
+                .child(tree_icon_btn(
+                    "ft-up",
+                    "上级",
+                    has_root,
+                    p,
+                    cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
+                ))
+                .child(tree_icon_btn(
+                    "ft-drives",
+                    "盘符",
+                    has_root,
+                    p,
+                    cx.listener(|t, _, _, cx| t.folder_tree_show_drives(cx)),
+                ))
+                .child(tree_icon_btn(
+                    "ft-open",
+                    "打开",
+                    true,
+                    p,
+                    cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
+                ))
+                .child(tree_icon_btn(
+                    "ft-refresh",
+                    "刷新",
+                    true,
+                    p,
+                    cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
+                )),
         )
         .child(
             div()
@@ -1776,9 +1830,6 @@ fn render_folder_tree(
                                 .text_color(p.text_dim)
                                 .when(row.has_subdirs, |el| {
                                     el.hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
                                         .on_click(cx.listener(move |t, _, _, cx| {
                                             cx.stop_propagation();
                                             t.folder_tree_toggle_expand(expand_path.clone(), cx);
@@ -1853,7 +1904,7 @@ fn render_empty_state(
                         .text_xs()
                         .text_color(p.text_muted)
                         .text_center()
-                        .child("拖拽图片、视频或文件夹到此处；支持 JPG / PNG / WebP / GIF / SVG / JXL / TIFF / EXR 及 MP4 / MOV / MKV / WebM（需 FFmpeg）"),
+                        .child("拖拽图片、RAW 照片、视频或文件夹到此处；支持 JPG / PNG / WebP / GIF / SVG / JXL / ARW / CR2 / CR3 / NEF / RAF / DNG 及 MP4 / MOV / MKV / WebM（视频需 FFmpeg）"),
                 )
                 .child(
                     div()
@@ -1917,6 +1968,500 @@ fn render_empty_state(
         )
 }
 
+fn filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<gpui::SharedString>,
+    active: bool,
+    p: Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(22.0))
+        .px(px(7.0))
+        .rounded(px(4.0))
+        .bg(if active {
+            p.surface_active
+        } else {
+            rgba(0x00000000)
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active { p.accent } else { p.text_muted })
+        .cursor_pointer()
+        .hover(move |s| {
+            if active {
+                s.bg(p.surface_active)
+            } else {
+                s.bg(p.surface_hover).text_color(p.text)
+            }
+        })
+        .on_click(on_click)
+        .child(label.into())
+}
+
+fn render_filter_sort_bar(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let shown = this.entries.len();
+    let total = this.all_entries.len();
+    let cur_filter = this.config.media_filter;
+    let cur_ext = this.ext_filter.clone();
+    let cur_sort = this.config.sort_by;
+    let sort_desc = this.config.sort_desc;
+    let ext_items = this.ext_summary.clone();
+
+    let scope_btn = |id: &'static str, f: MediaFilter| {
+        let active = cur_ext.is_none() && cur_filter == f;
+        filter_chip(
+            id,
+            f.label(),
+            active,
+            p,
+            cx.listener(move |t, _, w, cx| t.set_media_filter(f, w, cx)),
+        )
+    };
+
+    let sort_btn = |id: &'static str, s: SortBy, base_label: &'static str| {
+        let active = cur_sort == s;
+        let label = if active {
+            format!("{base_label} {}", if sort_desc { "↓" } else { "↑" })
+        } else {
+            base_label.to_string()
+        };
+        filter_chip(
+            id,
+            label,
+            active,
+            p,
+            cx.listener(move |t, _, w, cx| t.set_sort(s, w, cx)),
+        )
+    };
+
+    div()
+        .id("filter-sort-bar")
+        .h(px(30.0))
+        .w_full()
+        .flex_none()
+        .px(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .bg(p.chrome_bg)
+        .border_t_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .id("filter-bar-scroll")
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .flex_none()
+                        .pr(px(6.0))
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .child(format!("显示 {shown}/{total}")),
+                )
+                .child(scope_btn("flt-all", MediaFilter::All))
+                .child(scope_btn("flt-img", MediaFilter::ImagesOnly))
+                .child(scope_btn("flt-raw", MediaFilter::RawOnly))
+                .child(scope_btn("flt-vid", MediaFilter::VideosOnly))
+                .when(ext_items.len() > 1, |el| {
+                    el.child(sep(p))
+                        .child(filter_chip(
+                            "ext-all",
+                            "全部格式",
+                            cur_ext.is_none(),
+                            p,
+                            cx.listener(|t, _, w, cx| t.set_ext_filter(None, w, cx)),
+                        ))
+                        .children(ext_items.into_iter().enumerate().map(|(idx, (ext, cnt))| {
+                            let active = cur_ext.as_deref() == Some(ext.as_str());
+                            let label = format!("{} {cnt}", ext.to_ascii_uppercase());
+                            let ext_for_click = ext.clone();
+                            filter_chip(
+                                ElementId::named_usize("ext-chip", idx),
+                                label,
+                                active,
+                                p,
+                                cx.listener(move |t, _, w, cx| {
+                                    t.set_ext_filter(Some(ext_for_click.clone()), w, cx);
+                                }),
+                            )
+                        }))
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .pr(px(2.0))
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .child("排序:"),
+                )
+                .child(sort_btn("srt-name", SortBy::Name, "名称"))
+                .child(sort_btn("srt-time", SortBy::Modified, "时间"))
+                .child(sort_btn("srt-size", SortBy::Size, "大小"))
+                .child(sort_btn("srt-type", SortBy::Extension, "类型")),
+        )
+}
+
+fn render_settings_overlay(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let registered = this.file_assoc_registered;
+    let inc_raw = this.file_assoc_include_raw;
+    let inc_vid = this.file_assoc_include_video;
+    let ffmpeg_ok = this.video_tools.is_some();
+    let cur_interval = this.config.slideshow_interval_secs;
+    let cur_cache = this.config.max_cache_mb;
+    let wrap_around = this.config.wrap_around;
+    let show_tree = this.config.show_folder_tree;
+    let video_loop = this.config.video_loop;
+
+    div()
+        .id("settings-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0000007a))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .on_click(cx.listener(|t, _, _, cx| {
+            t.show_settings = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("settings-modal-card")
+                .max_w(px(560.0))
+                .w_full()
+                .max_h_full()
+                .p(px(20.0))
+                .rounded(px(10.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .overflow_hidden()
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(8.0))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("LumeView 设置"),
+                        )
+                        .child(
+                            div()
+                                .id("settings-close")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    t.show_settings = false;
+                                    cx.notify();
+                                }))
+                                .child("关闭 (Esc)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        // Default Image Viewer Association Section
+                        .child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child("系统默认图片打开方式 (Windows)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(if registered { p.accent_bg } else { p.chrome_bg })
+                                                .text_xs()
+                                                .text_color(if registered { p.success } else { p.text_dim })
+                                                .child(if registered { "已注册" } else { "未注册" }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("仅写入当前用户注册表 (HKCU)，无需管理员权限。Windows 10/11 需在系统“默认应用”页面中确认将 LumeView 设为默认。"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(filter_chip(
+                                            "set-assoc-raw",
+                                            if inc_raw { "✓ 包含 RAW 格式" } else { "○ 包含 RAW 格式" },
+                                            inc_raw,
+                                            p,
+                                            cx.listener(|t, _, _, cx| t.toggle_file_assoc_raw(cx)),
+                                        ))
+                                        .child(filter_chip(
+                                            "set-assoc-vid",
+                                            if inc_vid { "✓ 包含视频格式" } else { "○ 包含视频格式" },
+                                            inc_vid,
+                                            p,
+                                            cx.listener(|t, _, _, cx| t.toggle_file_assoc_video(cx)),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("set-reg-open")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(p.accent)
+                                                .text_color(p.accent_text)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|t, _, _, cx| {
+                                                    t.register_default_app(true, cx);
+                                                }))
+                                                .child("注册并打开默认应用设置"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("set-open-only")
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(p.chrome_bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_color(p.text)
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .on_click(cx.listener(|t, _, _, cx| {
+                                                    t.open_default_apps_settings(cx);
+                                                }))
+                                                .child("仅打开系统设置"),
+                                        )
+                                        .when(registered, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("set-unreg")
+                                                    .px(px(10.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(p.chrome_bg)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .text_color(p.danger_hover)
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(p.surface_hover))
+                                                    .on_click(cx.listener(|t, _, _, cx| {
+                                                        t.unregister_default_app(cx);
+                                                    }))
+                                                    .child("取消注册"),
+                                            )
+                                        }),
+                                ),
+                        )
+                        // General & Browse Preferences
+                        .child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .child("浏览与性能"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(filter_chip(
+                                            "set-tree",
+                                            if show_tree { "✓ 显示侧边目录树" } else { "○ 显示侧边目录树" },
+                                            show_tree,
+                                            p,
+                                            cx.listener(|t, _, _, cx| t.toggle_default_folder_tree(cx)),
+                                        ))
+                                        .child(filter_chip(
+                                            "set-wrap",
+                                            if wrap_around { "✓ 首尾循环翻页" } else { "○ 首尾循环翻页" },
+                                            wrap_around,
+                                            p,
+                                            cx.listener(|t, _, _, cx| t.toggle_wrap_around(cx)),
+                                        ))
+                                        .child(filter_chip(
+                                            "set-vloop",
+                                            if video_loop { "✓ 视频循环播放" } else { "○ 视频循环播放" },
+                                            video_loop,
+                                            p,
+                                            cx.listener(|t, _, w, cx| t.video_toggle_loop(w, cx)),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("幻灯片间隔:"),
+                                        )
+                                        .children([1.0_f32, 2.0, 3.0, 5.0, 10.0].into_iter().map(
+                                            |s| {
+                                                let active = (cur_interval - s).abs() < 0.1;
+                                                filter_chip(
+                                                    ElementId::named_usize(
+                                                        "set-slide",
+                                                        s as usize,
+                                                    ),
+                                                    format!("{s:.0}s"),
+                                                    active,
+                                                    p,
+                                                    cx.listener(move |t, _, _, cx| {
+                                                        t.set_slideshow_interval(s, cx);
+                                                    }),
+                                                )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("缓存上限:"),
+                                        )
+                                        .children([256usize, 512, 1024, 2048].into_iter().map(
+                                            |mb| {
+                                                filter_chip(
+                                                    ElementId::named_usize("set-cache", mb),
+                                                    format!("{mb} MB"),
+                                                    cur_cache == mb,
+                                                    p,
+                                                    cx.listener(move |t, _, _, cx| {
+                                                        t.set_max_cache_mb(mb, cx);
+                                                    }),
+                                                )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if ffmpeg_ok { p.success } else { p.warning })
+                                        .child(if ffmpeg_ok {
+                                            "FFmpeg 状态：已检测到，可正常播放视频与生成视频缩略图"
+                                        } else {
+                                            "FFmpeg 状态：未检测到（图片/RAW 浏览不受影响）"
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+}
+
 fn render_gallery_strip(
     this: &mut LumeView,
     p: Palette,
@@ -1941,6 +2486,7 @@ fn render_gallery_strip(
         let entry = &this.entries[i];
         let is_active = !this.compare_active && active_idx == Some(i);
         let is_video = entry.is_video();
+        let is_raw = entry.is_raw();
         let compare_idx = this.compare_selection.index_of(&entry.path);
         let is_compared = compare_idx.is_some();
         let thumb: Option<Arc<RenderImage>> = this.cache.get_thumb(&entry.path);
@@ -2005,8 +2551,9 @@ fn render_gallery_strip(
                         .child(ext_label)
                         .into_any_element()
                 })
-                // Bottom-right VID badge.
-                .when(is_video, |el| {
+                // Bottom-right VID / RAW badge.
+                .when(is_video || is_raw, |el| {
+                    let badge_bg = if is_video { p.badge_video } else { p.warning };
                     el.child(
                         div()
                             .absolute()
@@ -2015,14 +2562,14 @@ fn render_gallery_strip(
                             .px(px(4.0))
                             .h(px(14.0))
                             .rounded(px(4.0))
-                            .bg(p.badge_video)
+                            .bg(badge_bg)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(badge_fg(p.badge_video))
-                            .child("VID"),
+                            .text_color(badge_fg(badge_bg))
+                            .child(if is_video { "VID" } else { "RAW" }),
                     )
                 })
                 // Top-right compare selection badge (#1 / +).
@@ -2068,7 +2615,6 @@ fn render_gallery_strip(
                                 .border_color(p.badge_compare)
                                 .text_color(badge_fg(p.badge_compare))
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |t, _, w, cx| {
                             cx.stop_propagation();
                             t.compare_toggle_path(&badge_path, w, cx);

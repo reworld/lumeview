@@ -17,12 +17,40 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
     "3gp", "ogv",
 ];
 
+/// Supported camera RAW extensions (lowercase, without leading dot).
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "arw", "cr2", "cr3", "nef", "nrw", "dng", "raf", "orf", "rw2", "pef", "srw", "erf", "mrw",
+    "3fr", "iiq", "sr2", "srf", "kdc", "dcr",
+];
+
 /// High-level media category for a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaKind {
     #[default]
     Image,
+    Raw,
     Video,
+}
+
+/// Top-level media filter shown above the thumbnail strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    ImagesOnly,
+    RawOnly,
+    VideosOnly,
+}
+
+impl MediaFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::ImagesOnly => "仅图片",
+            Self::RawOnly => "仅RAW",
+            Self::VideosOnly => "仅视频",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,6 +97,8 @@ impl ImageEntry {
     pub fn kind(&self) -> MediaKind {
         if VIDEO_EXTENSIONS.contains(&self.ext.as_str()) {
             MediaKind::Video
+        } else if RAW_EXTENSIONS.contains(&self.ext.as_str()) {
+            MediaKind::Raw
         } else {
             MediaKind::Image
         }
@@ -78,6 +108,16 @@ impl ImageEntry {
     pub fn is_video(&self) -> bool {
         self.kind() == MediaKind::Video
     }
+
+    /// Returns `true` if this entry is a camera RAW file.
+    pub fn is_raw(&self) -> bool {
+        self.kind() == MediaKind::Raw
+    }
+
+    /// Returns `true` if this entry is a normal raster/vector image or camera RAW photo.
+    pub fn is_any_image(&self) -> bool {
+        !self.is_video()
+    }
 }
 
 pub fn is_supported_image(path: &Path) -> bool {
@@ -86,6 +126,14 @@ pub fn is_supported_image(path: &Path) -> bool {
     };
     let lower = ext.to_ascii_lowercase();
     SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+}
+
+pub fn is_supported_raw(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    RAW_EXTENSIONS.contains(&lower.as_str())
 }
 
 pub fn is_supported_video(path: &Path) -> bool {
@@ -101,6 +149,8 @@ pub fn media_kind(path: &Path) -> Option<MediaKind> {
     let lower = ext.to_ascii_lowercase();
     if SUPPORTED_EXTENSIONS.contains(&lower.as_str()) {
         Some(MediaKind::Image)
+    } else if RAW_EXTENSIONS.contains(&lower.as_str()) {
+        Some(MediaKind::Raw)
     } else if VIDEO_EXTENSIONS.contains(&lower.as_str()) {
         Some(MediaKind::Video)
     } else {
@@ -151,6 +201,43 @@ pub fn scan_directory(dir: &Path, sort_by: SortBy, desc: bool) -> Vec<ImageEntry
 
     sort_entries(&mut entries, sort_by, desc);
     entries
+}
+
+/// Filters `all` by high-level `media_filter` and optional lowercased `ext_filter`, then sorts.
+pub fn filter_and_sort_entries(
+    all: &[ImageEntry],
+    media_filter: MediaFilter,
+    ext_filter: Option<&str>,
+    sort_by: SortBy,
+    desc: bool,
+) -> Vec<ImageEntry> {
+    let mut out: Vec<ImageEntry> = all
+        .iter()
+        .filter(|e| match media_filter {
+            MediaFilter::All => true,
+            MediaFilter::ImagesOnly => e.is_any_image(),
+            MediaFilter::RawOnly => e.is_raw(),
+            MediaFilter::VideosOnly => e.is_video(),
+        })
+        .filter(|e| match ext_filter {
+            Some(ext) => e.ext == ext,
+            None => true,
+        })
+        .cloned()
+        .collect();
+    sort_entries(&mut out, sort_by, desc);
+    out
+}
+
+/// Summarizes available extensions and file counts inside `entries` (sorted by count desc, then name).
+pub fn summarize_extensions(entries: &[ImageEntry]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries {
+        *counts.entry(e.ext.clone()).or_insert(0) += 1;
+    }
+    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+    list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| natural_cmp(&a.0, &b.0)));
+    list
 }
 
 pub fn sort_entries(entries: &mut [ImageEntry], sort_by: SortBy, desc: bool) {
@@ -334,5 +421,46 @@ mod tests {
         assert_eq!(entries[1].kind(), MediaKind::Video);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_filter_and_extension_summary_work() {
+        let mk = |name: &str, ext: &str| ImageEntry {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            name_lower: name.to_lowercase(),
+            ext: ext.to_string(),
+            size_bytes: 100,
+            modified: None,
+        };
+        assert!(is_supported_raw(Path::new("DSC00516.ARW")));
+        assert!(is_supported_raw(Path::new("shot.CR3")));
+        assert_eq!(media_kind(Path::new("photo.nef")), Some(MediaKind::Raw));
+        assert!(!is_supported_image(Path::new("photo.arw")));
+
+        let all = vec![
+            mk("a.arw", "arw"),
+            mk("b.jpg", "jpg"),
+            mk("c.jpg", "jpg"),
+            mk("d.mp4", "mp4"),
+        ];
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::ImagesOnly, None, SortBy::Name, false).len(),
+            3
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::RawOnly, None, SortBy::Name, false).len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::VideosOnly, None, SortBy::Name, false).len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort_entries(&all, MediaFilter::All, Some("jpg"), SortBy::Name, false).len(),
+            2
+        );
+        let summary = summarize_extensions(&all);
+        assert_eq!(summary[0], ("jpg".to_string(), 2));
     }
 }

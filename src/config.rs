@@ -1,4 +1,4 @@
-use crate::folder::SortBy;
+use crate::folder::{MediaFilter, SortBy};
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ pub struct AppConfig {
     pub slideshow_interval_secs: f32,
     pub sort_by: SortBy,
     pub sort_desc: bool,
+    pub media_filter: MediaFilter,
     pub wrap_around: bool,
     pub window_width: f32,
     pub window_height: f32,
@@ -54,6 +55,7 @@ impl Default for AppConfig {
             slideshow_interval_secs: 3.0,
             sort_by: SortBy::Name,
             sort_desc: false,
+            media_filter: MediaFilter::All,
             wrap_around: true,
             window_width: 1280.0,
             window_height: 820.0,

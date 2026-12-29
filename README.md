@@ -5,7 +5,9 @@
 ## 特性
 
 - **简洁极简界面**：单行扁平无边框工具栏、清晰 1px 分隔线、无多余高光渐变与嵌套胶囊；根画布保持不透明以保留 D3D11 `OpaqueQuadPipeline` 渲染性能；支持深色 / 纯黑 / 浅色三套高对比主题。
-- **多格式原生图片解码**：JPG / PNG / APNG 动图 / WebP（含动图）/ GIF 动图 / BMP / TIFF / ICO / TGA / PNM / DDS / QOI / Farbfeld / HDR / EXR / SVG / SVGZ / JPEG XL（纯 Rust）。
+- **多格式原生图片与相机 RAW 解码**：JPG / PNG / APNG 动图 / WebP（含动图）/ GIF 动图 / BMP / TIFF / ICO / TGA / PNM / DDS / QOI / Farbfeld / HDR / EXR / SVG / SVGZ / JPEG XL（纯 Rust）；相机 RAW（`ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW` 等）采用纯 Rust 机内高质量 JPEG 预览提取与 EXIF 读取（毫秒级秒开）。
+- **分类筛选、扩展名筛选与多维度排序**：缩略图条上方常驻筛选排序栏，支持 **`全部 / 仅图片 / 仅RAW / 仅视频`**、动态扩展名筛选（如 `ARW` / `JPG` / `MP4`），以及 **`名称 / 时间 / 大小 / 类型` 正倒序**。
+- **Windows 默认应用注册（设置面板）**：支持在软件「设置」中写入用户级 `HKCU` 注册表关联（无需管理员权限，可选是否包含 RAW 与视频），并通过 `ms-settings:defaultapps?registeredAppUser=LumeView` 直达 Windows 11 专属默认应用页面确认。
 - **轻量 FFmpeg 视频播放**：动态发现本机 `ffmpeg` / `ffprobe`（纯视频画面播放，无额外音频库依赖），支持播放/暂停、逐帧步进、进度条点击/拖拽跳转、±5s 快进快退、倍速切换（`0.5x / 1x / 1.5x / 2x`）、循环开关、音轨/静音标识、视频元数据面板及缩略图 `VID` 徽章；窗口关闭或退出时同步清理子进程，零僵尸进程。
 - **智能拼接与同步视角对比模式**：支持多文件打开、拖拽多文件、缩略图右上角 `#1`/`+` 角标或 `Ctrl+Click` / `Shift+Click` 多选（最多 16 项）。提供 **自动（双轴 Justified 最优排版）/ 网格 / 横排 / 竖排** 四种布局，以及 **整图拼接（Collage）** 与 **同步视角（SyncedTile）** 两种模式，并配有底部统一视频/动图播放控制胶囊。
 - **高性能缓存与 GPU 渲染**：后台优先级解码池、方向性预读、512 MB LRU 内存与显存回收（`cx.drop_image`）、2-quad GPU 透明棋盘格、跨图缩放锁定、EXIF 与 PNG/AI 元数据读取、灰度预览、实时取色器 HUD、幻灯片、旋转翻转另存为、复制图片/路径、安全移至回收站。
@@ -69,8 +71,10 @@ src/
 ├── video.rs       # 零依赖 FFmpeg/FFprobe 探测、缩略图与有界队列视频播放器
 ├── decoder.rs     # 多格式图片解码、EXIF 方向、BGRA 转换、变换与导出
 ├── cache.rs       # LRU 显存/内存缓存与优先级后台解码/缩略图池（支持对比 pinning）
-├── folder.rs      # 图片/视频目录扫描、媒体类型识别与自然排序
+├── folder.rs      # 图片/RAW/视频目录扫描、媒体筛选、格式统计与自然排序
 ├── folder_tree.rs # 懒加载折叠目录树、盘符枚举与导航状态
+├── raw.rs         # 纯 Rust 相机 RAW 机内预览提取与方向处理（ARW/CR2/CR3/NEF/RAF/DNG 等）
+├── file_assoc.rs  # Windows 用户级 HKCU 文件关联与默认应用设置直达
 ├── metadata.rs    # EXIF 与 PNG 文本/AI 元数据解析
 ├── viewport.rs    # 游标锚定缩放、平移边界与适应模式计算
 ├── config.rs      # JSON 配置持久化（含视频/对比设置与数值消毒）

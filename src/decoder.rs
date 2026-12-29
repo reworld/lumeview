@@ -1,7 +1,9 @@
+use crate::folder::is_supported_raw;
 use crate::metadata::{
     ImageMetadata, format_system_time_utc, read_exif_fields, read_exif_orientation,
     read_png_text_metadata,
 };
+use crate::raw::{decode_raw_full, decode_raw_thumbnail};
 use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
 use gpui::RenderImage;
@@ -112,6 +114,23 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
                     downscaled,
                 )
             }
+            _ if is_supported_raw(path) => {
+                let mut raw = decode_raw_full(path, MAX_DISPLAY_DIM)?;
+                let (w, h) = (raw.width, raw.height);
+                rgba_to_bgra_in_place(raw.rgba.as_mut());
+                (
+                    smallvec::smallvec![Frame::new(raw.rgba)],
+                    vec![0],
+                    w,
+                    h,
+                    w,
+                    h,
+                    raw.format_name,
+                    "RGB8".to_string(),
+                    false,
+                    false,
+                )
+            }
             "gif" => decode_gif_frames(path, orientation)?,
             "webp" => decode_webp_frames(path, orientation)?,
             "png" | "apng" => decode_png_or_apng(path, orientation)?,
@@ -185,6 +204,7 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<Arc<RenderImage>> {
             let (full, _, _) = decode_jxl(path)?;
             resize_fit(full, max_dim)
         }
+        _ if is_supported_raw(path) => decode_raw_thumbnail(path, max_dim)?,
         _ => {
             let reader = open_image_reader(path, &ext)?;
             let img = reader.decode().with_context(|| format!("缩略图解码失败: {}", path.display()))?;

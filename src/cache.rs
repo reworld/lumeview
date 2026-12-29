@@ -195,6 +195,10 @@ impl ImageCacheManager {
         }
     }
 
+    pub fn set_max_cache_mb(&mut self, max_cache_mb: usize) {
+        self.max_bytes = max_cache_mb.max(64) * 1024 * 1024;
+    }
+
     pub fn is_cached_animated(&self, path: &Path) -> bool {
         self.entries.get(path).is_some_and(|d| d.meta.is_animated)
     }

@@ -695,9 +695,6 @@ fn render_compare_canvas(
                                             .border_color(p.danger_hover)
                                             .text_color(gpui::rgb(0xffffff))
                                     })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         cx.stop_propagation();
                                         t.compare_remove_path(&remove_path, w, cx);
