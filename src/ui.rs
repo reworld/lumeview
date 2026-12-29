@@ -309,7 +309,7 @@ pub fn render_root(
             .is_some_and(|i| i.meta.is_animated);
     let show_chrome = !this.show_clean_mode;
     let win_w = f32::from(window.bounds().size.width).max(320.0);
-    let (tb_inline, tb_overflow, tb_right_offset) = if show_chrome && this.config.show_toolbar {
+    let (tb_inline, tb_overflow, tb_left_offset) = if show_chrome && this.config.show_toolbar {
         compute_toolbar_overflow(this, win_w)
     } else {
         (Vec::new(), Vec::new(), 12.0)
@@ -472,7 +472,7 @@ pub fn render_root(
         .when(show_overflow_menu, |el| {
             el.child(render_toolbar_overflow_menu(
                 tb_overflow,
-                tb_right_offset,
+                tb_left_offset,
                 p,
                 cx,
             ))
@@ -722,6 +722,14 @@ struct ToolbarOverflowItem {
     action: ToolbarAction,
 }
 
+fn approx_pill_width(label: &str) -> f32 {
+    let text_w: f32 = label
+        .chars()
+        .map(|c| if c.is_ascii() { 6.6 } else { 12.0 })
+        .sum();
+    text_w + 16.0
+}
+
 fn estimate_btn_width(label: &str) -> f32 {
     let text_w: f32 = label
         .chars()
@@ -934,6 +942,7 @@ fn compute_toolbar_overflow(
     let overflow_btn_w = 40.0;
     let budget = (avail - overflow_btn_w).max(0.0);
     let mut used = 0.0;
+    let mut inline_anchor_w = 0.0;
     let mut inline = Vec::new();
     let mut overflow = Vec::new();
     let mut spilling = false;
@@ -947,6 +956,12 @@ fn compute_toolbar_overflow(
         let need = sep_w + it.est_w;
         if !spilling && used + need <= budget {
             used += need;
+            inline_anchor_w += if !inline.is_empty() && it.sep_before {
+                13.0
+            } else {
+                0.0
+            } + approx_pill_width(&it.label)
+                + 2.0;
             inline.push(it);
         } else {
             spilling = true;
@@ -954,7 +969,12 @@ fn compute_toolbar_overflow(
         }
     }
 
-    (inline, overflow, right_w + 18.0)
+    // Approximate left edge of `tb-overflow-btn` (placed immediately after inline items).
+    let left_anchor_w = 328.0 + if cmp_count > 0 { 26.0 } else { 0.0 };
+    let left_offset = (10.0 + left_anchor_w + 17.0 + inline_anchor_w)
+        .clamp(8.0, (window_w - 160.0).max(8.0));
+
+    (inline, overflow, left_offset)
 }
 
 fn render_toolbar(
@@ -1104,9 +1124,7 @@ fn render_toolbar(
         } else {
             format!("»{overflow_count}")
         };
-        center_group = center_group.child(
-            div().flex_1().min_w(px(2.0)),
-        ).child(glass_pill_btn_accent(
+        center_group = center_group.child(glass_pill_btn_accent(
             "tb-overflow-btn",
             ov_label,
             ov_active,
@@ -1200,7 +1218,7 @@ fn render_toolbar(
 
 fn render_toolbar_overflow_menu(
     items: Vec<ToolbarOverflowItem>,
-    right_offset: f32,
+    left_offset: f32,
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
@@ -1283,7 +1301,9 @@ fn render_toolbar_overflow_menu(
         .id("tb-overflow-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
             t.show_toolbar_overflow = false;
             cx.notify();
         }))
@@ -1292,7 +1312,7 @@ fn render_toolbar_overflow_menu(
                 .id("tb-overflow-card")
                 .absolute()
                 .top(px(76.0))
-                .right(px(right_offset))
+                .left(px(left_offset))
                 .w(px(148.0))
                 .p(px(6.0))
                 .rounded(px(8.0))
