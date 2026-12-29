@@ -2,8 +2,12 @@ use crate::folder::SortBy;
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +74,22 @@ impl AppConfig {
         Some(base.join("LumeView").join("config.json"))
     }
 
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        self.slideshow_interval_secs = sanitize_f32(
+            self.slideshow_interval_secs,
+            0.5,
+            60.0,
+            d.slideshow_interval_secs,
+        );
+        self.window_width = sanitize_f32(self.window_width, 640.0, 3840.0, d.window_width);
+        self.window_height = sanitize_f32(self.window_height, 420.0, 2160.0, d.window_height);
+        self.max_cache_mb = self.max_cache_mb.clamp(64, 8192);
+        self.prefetch_ahead = self.prefetch_ahead.clamp(0, 16);
+        self.prefetch_behind = self.prefetch_behind.clamp(0, 8);
+        self.compare_gap = sanitize_f32(self.compare_gap, 0.0, 64.0, d.compare_gap);
+    }
+
     pub fn load() -> Self {
         let Some(path) = Self::config_path() else {
             return Self::default();
@@ -77,20 +97,56 @@ impl AppConfig {
         let Ok(content) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&content).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_str(&content).unwrap_or_default();
+        cfg.sanitize();
+        cfg
     }
 
     pub fn save(&self) {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+            let _ = write_file_atomic(&path, json.as_bytes());
         }
     }
+}
+
+fn sanitize_f32(val: f32, min: f32, max: f32, default: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -160,5 +216,79 @@ mod tests {
         assert!(!decoded.video_muted);
         assert_eq!(decoded.compare_gap, 12.5);
         assert_eq!(decoded.ffmpeg_path.as_deref(), Some(r"C:\tools\ffmpeg.exe"));
+    }
+
+    #[test]
+    fn sanitize_clamps_bounds_and_replaces_non_finite_values() {
+        let defaults = AppConfig::default();
+        let mut bad = AppConfig {
+            slideshow_interval_secs: f32::NAN,
+            window_width: f32::INFINITY,
+            window_height: f32::NEG_INFINITY,
+            max_cache_mb: 0,
+            prefetch_ahead: 99,
+            prefetch_behind: 42,
+            compare_gap: f32::NAN,
+            ..AppConfig::default()
+        };
+        bad.sanitize();
+        assert_eq!(bad.slideshow_interval_secs, defaults.slideshow_interval_secs);
+        assert_eq!(bad.window_width, defaults.window_width);
+        assert_eq!(bad.window_height, defaults.window_height);
+        assert_eq!(bad.max_cache_mb, 64);
+        assert_eq!(bad.prefetch_ahead, 16);
+        assert_eq!(bad.prefetch_behind, 8);
+        assert_eq!(bad.compare_gap, defaults.compare_gap);
+
+        let mut out_of_range = AppConfig {
+            slideshow_interval_secs: -2.0,
+            window_width: 100.0,
+            window_height: 9999.0,
+            max_cache_mb: 100_000,
+            compare_gap: -5.0,
+            ..AppConfig::default()
+        };
+        out_of_range.sanitize();
+        assert_eq!(out_of_range.slideshow_interval_secs, 0.5);
+        assert_eq!(out_of_range.window_width, 640.0);
+        assert_eq!(out_of_range.window_height, 2160.0);
+        assert_eq!(out_of_range.max_cache_mb, 8192);
+        assert_eq!(out_of_range.compare_gap, 0.0);
+
+        let mut high = AppConfig {
+            slideshow_interval_secs: f32::INFINITY,
+            compare_gap: 128.0,
+            window_width: 5000.0,
+            window_height: 100.0,
+            ..AppConfig::default()
+        };
+        high.sanitize();
+        assert_eq!(high.slideshow_interval_secs, defaults.slideshow_interval_secs);
+        assert_eq!(high.compare_gap, 64.0);
+        assert_eq!(high.window_width, 3840.0);
+        assert_eq!(high.window_height, 420.0);
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumeview-config-atomic-{}-{}",
+            std::process::id(),
+            SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.json");
+        write_file_atomic(&path, br#"{"theme":"Dark"}"#).expect("initial atomic write");
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"theme":"Dark"}"#);
+
+        write_file_atomic(&path, br#"{"theme":"Light"}"#).expect("overwrite atomic write");
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"theme":"Light"}"#);
+
+        // No leftover temp files in directory.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.json")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

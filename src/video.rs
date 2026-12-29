@@ -20,12 +20,18 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum number of decoded BGRA frames buffered between the decoder worker and UI thread.
 const FRAME_QUEUE_CAP: usize = 2;
 /// Maximum bytes retained from `ffmpeg` stderr for error diagnostics.
 const MAX_STDERR_BYTES: usize = 4096;
+/// Timeout applied to `ffprobe` metadata probing subprocesses.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Timeout applied to single-frame thumbnail extraction subprocesses.
+const THUMB_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for captured `ffprobe` JSON stdout bytes.
+const MAX_PROBE_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Upper FPS cap when piping rawvideo frames to keep CPU and memory bounded.
 const MAX_PLAYBACK_FPS: f64 = 60.0;
 /// Fallback FPS when stream metadata does not expose a usable frame rate.
@@ -38,6 +44,8 @@ const MAX_SPEED: f64 = 4.0;
 const MIN_MAX_DIM: u32 = 64;
 /// Upper safety cap for video decoding dimensions.
 const HARD_MAX_DIM: u32 = 4096;
+/// Maximum wait for an `ffmpeg` subprocess to exit naturally after closing stdout at EOF.
+const EOF_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Paths to the discovered `ffmpeg` and `ffprobe` executables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,17 +66,21 @@ pub fn missing_video_tools_message() -> &'static str {
 /// 2. Environment variables `LUMEVIEW_FFMPEG`, then `FFMPEG_PATH`.
 /// 3. Directory containing the current executable (`lumeview.exe`).
 /// 4. Entries in `PATH`.
+///
+/// Leading/trailing ASCII quotes (`"`) are stripped from override and environment variable
+/// values. When an explicit `ffmpeg` lacks a sibling `ffprobe`, that `ffmpeg` path is kept
+/// and paired with the first `ffprobe` discovered later in the search order.
 pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Some(raw) = override_ffmpeg.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(PathBuf::from(raw));
+    if let Some(path) = override_ffmpeg.and_then(normalize_tool_path_str) {
+        candidates.push(path);
     }
     for var in ["LUMEVIEW_FFMPEG", "FFMPEG_PATH"] {
         if let Some(val) = env::var_os(var) {
-            let trimmed = val.to_string_lossy().trim().to_string();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
+            let lossy = val.to_string_lossy();
+            if let Some(path) = normalize_tool_path_str(&lossy) {
+                candidates.push(path);
             }
         }
     }
@@ -90,8 +102,8 @@ pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
             if is_executable_named(&candidate, "ffmpeg") {
                 if let Some(probe) = sibling_probe.filter(|p| p.is_file()) {
                     return Some(VideoTools {
-                        ffmpeg: candidate,
-                        ffprobe: probe,
+                        ffmpeg: found_ffmpeg.unwrap_or(candidate),
+                        ffprobe: found_ffprobe.unwrap_or(probe),
                     });
                 }
                 if found_ffmpeg.is_none() {
@@ -106,7 +118,10 @@ pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
             let ff = find_tool_in_dir(&candidate, "ffmpeg");
             let fp = find_tool_in_dir(&candidate, "ffprobe");
             if let (Some(ffmpeg), Some(ffprobe)) = (ff.clone(), fp.clone()) {
-                return Some(VideoTools { ffmpeg, ffprobe });
+                return Some(VideoTools {
+                    ffmpeg: found_ffmpeg.unwrap_or(ffmpeg),
+                    ffprobe: found_ffprobe.unwrap_or(ffprobe),
+                });
             }
             if found_ffmpeg.is_none() {
                 found_ffmpeg = ff;
@@ -120,6 +135,15 @@ pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
     match (found_ffmpeg, found_ffprobe) {
         (Some(ffmpeg), Some(ffprobe)) => Some(VideoTools { ffmpeg, ffprobe }),
         _ => None,
+    }
+}
+
+fn normalize_tool_path_str(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
     }
 }
 
@@ -158,10 +182,19 @@ fn sibling_tool_path(existing: &Path, target_base: &str) -> Option<PathBuf> {
 }
 
 fn is_executable_named(path: &Path, base: &str) -> bool {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    stem.eq_ignore_ascii_case(base)
+    tool_file_names(base).iter().any(|expected| {
+        #[cfg(windows)]
+        {
+            file_name.eq_ignore_ascii_case(expected)
+        }
+        #[cfg(not(windows))]
+        {
+            file_name == *expected
+        }
+    })
 }
 
 fn new_hidden_command(program: &Path) -> Command {
@@ -433,12 +466,25 @@ pub fn parse_ffprobe_json(json: &str, file_size_bytes: u64) -> Result<VideoMeta>
         .iter()
         .any(|s| s.codec_type.as_deref() == Some("audio"));
 
-    let duration = parsed
+    let format_duration = parsed
         .format
         .as_ref()
-        .and_then(|f| parse_duration_secs(f.duration.as_deref()))
-        .or_else(|| parse_duration_secs(video_stream.duration.as_deref()))
-        .unwrap_or(Duration::ZERO);
+        .and_then(|f| parse_duration_secs(f.duration.as_deref()));
+    let video_duration = parse_duration_secs(video_stream.duration.as_deref());
+    // Prefer the shorter positive duration so audio-longer containers do not seek past video EOF.
+    let duration = match (video_duration, format_duration) {
+        (Some(v), Some(f)) if !v.is_zero() && !f.is_zero() => v.min(f),
+        (Some(v), Some(f)) => {
+            if !v.is_zero() {
+                v
+            } else {
+                f
+            }
+        }
+        (Some(v), None) => v,
+        (None, Some(f)) => f,
+        (None, None) => Duration::ZERO,
+    };
 
     let fps = video_stream
         .avg_frame_rate
@@ -500,25 +546,25 @@ pub fn probe_video(path: &Path, tools: &VideoTools) -> Result<VideoMeta> {
         .with_context(|| format!("无法读取视频文件: {}", path.display()))?
         .len();
 
-    let output = new_hidden_command(&tools.ffprobe)
-        .args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-i"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("无法启动 ffprobe: {}", tools.ffprobe.display()))?;
+    let mut cmd = new_hidden_command(&tools.ffprobe);
+    cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-i"])
+        .arg(path);
+    let (status, stdout, stderr_text) = run_command_with_timeout(
+        cmd,
+        &format!("ffprobe ({})", tools.ffprobe.display()),
+        PROBE_TIMEOUT,
+        MAX_PROBE_STDOUT_BYTES,
+    )?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
+    if !status.success() {
+        let detail = stderr_text.trim();
         if detail.is_empty() {
-            return Err(anyhow!("ffprobe 解析失败 (状态码 {:?}): {}", output.status.code(), path.display()));
+            return Err(anyhow!("ffprobe 解析失败 (状态码 {:?}): {}", status.code(), path.display()));
         }
         return Err(anyhow!("ffprobe 解析失败: {detail}"));
     }
 
-    let json = String::from_utf8(output.stdout).context("ffprobe 输出不是有效 UTF-8")?;
+    let json = String::from_utf8(stdout).context("ffprobe 输出不是有效 UTF-8")?;
     parse_ffprobe_json(&json, file_size_bytes)
 }
 
@@ -585,37 +631,126 @@ fn extract_single_frame_bgra(
             "-pix_fmt",
             "bgra",
             "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        ]);
 
-    let mut output = cmd
-        .output()
-        .with_context(|| format!("无法启动 ffmpeg: {}", tools.ffmpeg.display()))?;
+    let (status, mut stdout, stderr_text) = run_command_with_timeout(
+        cmd,
+        &format!("ffmpeg ({})", tools.ffmpeg.display()),
+        THUMB_TIMEOUT,
+        expected_len.saturating_add(1024),
+    )?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
+    if !status.success() {
+        let detail = stderr_text.trim();
         return Err(anyhow!(
-            "ffmpeg 抽取缩略图失败 ({}): {}",
-            output.status,
+            "ffmpeg 抽取缩略图失败 ({status}): {}",
             if detail.is_empty() { "无错误详情" } else { detail }
         ));
     }
 
-    if output.stdout.len() < expected_len {
+    if stdout.len() < expected_len {
         return Err(anyhow!(
             "ffmpeg 输出帧数据不完整: 期望 {} 字节，实际 {} 字节",
             expected_len,
-            output.stdout.len()
+            stdout.len()
         ));
     }
-    output.stdout.truncate(expected_len);
+    stdout.truncate(expected_len);
 
-    let bgra = RgbaImage::from_raw(out_w, out_h, output.stdout)
+    let bgra = RgbaImage::from_raw(out_w, out_h, stdout)
         .ok_or_else(|| anyhow!("缩略图像素缓冲尺寸异常"))?;
     Ok(Arc::new(RenderImage::new(smallvec![Frame::new(bgra)])))
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    program_label: &str,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("无法启动 {program_label}"))?;
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_bounded_stdout_drain(s, max_stdout_bytes));
+    let stderr_handle = child.stderr.take().map(spawn_stderr_drain);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(anyhow!(
+                        "{program_label} 执行超时 (>{:.0}s)",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(anyhow!("等待 {program_label} 失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
+fn spawn_bounded_stdout_drain(
+    mut stdout: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> JoinHandle<Vec<u8>> {
+    thread::Builder::new()
+        .name("lumeview-cmd-stdout".to_string())
+        .spawn(move || {
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < max_bytes {
+                            let remain = max_bytes - captured.len();
+                            captured.extend_from_slice(&chunk[..n.min(remain)]);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            captured
+        })
+        .unwrap_or_else(|_| thread::spawn(Vec::new))
 }
 
 /// Result returned by [`VideoPlayer::poll_frame`].
@@ -696,9 +831,9 @@ impl SharedState {
                 out_h,
             });
         }
-        // Interrupt the current ffmpeg process immediately so rapid seeks stay responsive.
-        self.kill_active_child();
+        // Wake waiting worker right after dropping `inner` lock, then kill active ffmpeg.
         self.wake_worker.notify_all();
+        self.kill_active_child();
         next_gen
     }
 }
@@ -725,6 +860,8 @@ pub struct VideoPlayer {
     position: Duration,
     /// Generation currently active on the UI consumer side.
     current_gen: u64,
+    /// Start timestamp requested for `current_gen`.
+    current_stream_start_pos: Duration,
     /// Wall-clock anchor for smooth playback timing and arbitrary speed changes.
     clock_anchor_instant: Instant,
     clock_anchor_pts: Duration,
@@ -793,6 +930,7 @@ impl VideoPlayer {
             speed: 1.0,
             position: Duration::ZERO,
             current_gen: 1,
+            current_stream_start_pos: Duration::ZERO,
             clock_anchor_instant: Instant::now(),
             clock_anchor_pts: Duration::ZERO,
             awaiting_initial_frame: true,
@@ -876,7 +1014,7 @@ impl VideoPlayer {
         }
         self.out_w = nw;
         self.out_h = nh;
-        let target = self.position;
+        let target = self.clamp_seek_target(self.position);
         self.restart_stream_at(target, true);
     }
 
@@ -903,6 +1041,7 @@ impl VideoPlayer {
         if delta > 0 {
             // Try consuming directly from the already-decoded bounded lookahead queue first.
             let mut stepped: Option<DecodedVideoFrame> = None;
+            let mut notify_worker = false;
             {
                 let mut inner = self.shared.inner.lock();
                 let mut remaining = delta as usize;
@@ -910,19 +1049,21 @@ impl VideoPlayer {
                     match inner.queue.front() {
                         Some(f) if f.generation != self.current_gen => {
                             inner.queue.pop_front();
+                            notify_worker = true;
                         }
                         Some(_) => {
                             if let Some(f) = inner.queue.pop_front() {
                                 stepped = Some(f);
+                                notify_worker = true;
                                 remaining -= 1;
                             }
                         }
                         None => break,
                     }
                 }
-                if stepped.is_some() {
-                    self.shared.wake_worker.notify_all();
-                }
+            }
+            if notify_worker {
+                self.shared.wake_worker.notify_all();
             }
             if let Some(frame) = stepped {
                 self.position = frame.pts;
@@ -971,6 +1112,7 @@ impl VideoPlayer {
 
         let mut should_loop_restart = false;
         let mut notify_worker = false;
+        let queue_empty_after_poll;
         let target_pts = if self.playing {
             self.current_playback_clock()
         } else {
@@ -1021,12 +1163,17 @@ impl VideoPlayer {
                 }
             }
 
+            queue_empty_after_poll = inner.queue.is_empty();
+
             // Handle EOF once all queued frames of the current generation are consumed.
-            if chosen.is_none() && inner.queue.is_empty() && update.error.is_none() {
+            if chosen.is_none() && queue_empty_after_poll && update.error.is_none() {
                 if let Some((eof_gen, emitted_count)) = inner.eof_gen {
                     if eof_gen == self.current_gen {
                         inner.eof_gen = None;
-                        if self.looping && emitted_count > 0 && !self.meta.duration.is_zero() {
+                        if self.looping
+                            && (emitted_count > 0 || self.current_stream_start_pos > Duration::ZERO)
+                            && !self.meta.duration.is_zero()
+                        {
                             should_loop_restart = true;
                         } else if self.looping && emitted_count == 0 {
                             let msg = "视频解码提前结束（未输出任何帧）".to_string();
@@ -1068,8 +1215,16 @@ impl VideoPlayer {
             update.frame_size = (frame.width, frame.height);
         } else if should_loop_restart {
             self.restart_stream_at(Duration::ZERO, true);
-        } else if self.playing && !self.awaiting_initial_frame {
-            self.position = target_pts.min(self.max_clock_bound());
+        } else if self.playing && !self.awaiting_initial_frame && queue_empty_after_poll {
+            // Do not let playback timestamp or clock drift arbitrarily ahead of presented frames
+            // when decoding falls behind real time (e.g., high playback speeds on heavy clips).
+            let max_drift = self
+                .frame_duration()
+                .mul_f64(2.0)
+                .max(Duration::from_millis(100));
+            if target_pts > self.position.saturating_add(max_drift) {
+                self.reanchor_clock(self.position);
+            }
         }
 
         update.position = self.position;
@@ -1115,9 +1270,12 @@ impl VideoPlayer {
 
     fn restart_stream_at(&mut self, pos: Duration, await_first_frame: bool) {
         self.position = pos;
+        self.current_stream_start_pos = pos;
         self.reanchor_clock(pos);
         self.awaiting_initial_frame = await_first_frame;
-        self.staged_step_frame = None;
+        if let Some((img, _, _)) = self.staged_step_frame.take() {
+            self.pending_drops.push(img);
+        }
         self.current_gen = self.shared.request_stream(pos, self.out_w, self.out_h);
     }
 
@@ -1162,6 +1320,9 @@ impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        // Acquire and release `inner` before notifying so the worker cannot miss the wakeup
+        // between checking `shutdown`/`generation` and entering `wake_worker.wait`.
+        drop(self.shared.inner.lock());
         self.shared.wake_worker.notify_all();
         // Synchronously terminate and reap the active ffmpeg subprocess so zero zombies remain.
         self.shared.take_and_reap_child();
@@ -1319,9 +1480,9 @@ fn run_decode_session(
             }
         }
 
-        let mut buf = vec![0u8; frame_bytes];
-        match read_exact_or_eof(&mut stdout, &mut buf) {
-            Ok(true) => {
+        let mut buf = Vec::with_capacity(frame_bytes);
+        match read_frame_or_eof(&mut stdout, &mut buf, frame_bytes) {
+            Ok(ReadFrameStatus::Complete) => {
                 if shared.shutdown.load(Ordering::SeqCst)
                     || shared.generation.load(Ordering::SeqCst) != req.generation
                 {
@@ -1352,8 +1513,14 @@ fn run_decode_session(
                     break;
                 }
             }
-            Ok(false) => {
+            Ok(ReadFrameStatus::CleanEof) => {
                 eof_clean = true;
+                break;
+            }
+            Ok(ReadFrameStatus::Truncated(got)) => {
+                read_err = Some(format!(
+                    "视频帧数据不完整: 期望 {frame_bytes} 字节，实际 {got} 字节"
+                ));
                 break;
             }
             Err(e) => {
@@ -1376,8 +1543,15 @@ fn run_decode_session(
             }
         };
         if let Some(mut c) = owned {
-            let _ = c.kill();
-            c.wait().ok()
+            let should_graceful_wait = eof_clean
+                && !shared.shutdown.load(Ordering::SeqCst)
+                && shared.generation.load(Ordering::SeqCst) == req.generation;
+            if should_graceful_wait {
+                wait_child_with_cancel_or_timeout(&mut c, shared, req.generation, EOF_EXIT_GRACE)
+            } else {
+                let _ = c.kill();
+                c.wait().ok()
+            }
         } else {
             None
         }
@@ -1401,16 +1575,16 @@ fn run_decode_session(
         };
         report_session_error(shared, req.generation, detail);
     } else if eof_clean {
-        if frame_index == 0 {
-            if let Some(status) = exit_status {
-                if !status.success() && !stderr_text.trim().is_empty() {
-                    report_session_error(
-                        shared,
-                        req.generation,
-                        format!("ffmpeg 解码失败: {}", stderr_text.trim()),
-                    );
-                    return;
-                }
+        if let Some(status) = exit_status {
+            if !status.success() {
+                let detail = stderr_text.trim();
+                let msg = if detail.is_empty() {
+                    format!("ffmpeg 解码异常退出 ({status})")
+                } else {
+                    format!("ffmpeg 解码失败 ({status}): {detail}")
+                };
+                report_session_error(shared, req.generation, msg);
+                return;
             }
         }
         let mut inner = shared.inner.lock();
@@ -1418,6 +1592,40 @@ fn run_decode_session(
             inner.eof_gen = Some((req.generation, frame_index));
         }
     }
+}
+
+fn wait_child_with_cancel_or_timeout(
+    child: &mut Child,
+    shared: &SharedState,
+    generation: u64,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if shared.shutdown.load(Ordering::SeqCst)
+                    || shared.generation.load(Ordering::SeqCst) != generation
+                    || Instant::now() >= deadline
+                {
+                    let _ = child.kill();
+                    return child.wait().ok();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return child.wait().ok();
+            }
+        }
+    }
+}
+
+enum ReadFrameStatus {
+    Complete,
+    CleanEof,
+    Truncated(usize),
 }
 
 fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> JoinHandle<String> {
@@ -1428,7 +1636,7 @@ fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> JoinHandle<Stri
             let mut chunk = [0u8; 512];
             loop {
                 match stderr.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         if captured.len() < MAX_STDERR_BYTES {
                             let remain = MAX_STDERR_BYTES - captured.len();
@@ -1436,6 +1644,8 @@ fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> JoinHandle<Stri
                             captured.extend_from_slice(&chunk[..take]);
                         }
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             String::from_utf8_lossy(&captured).into_owned()
@@ -1443,18 +1653,21 @@ fn spawn_stderr_drain(mut stderr: impl Read + Send + 'static) -> JoinHandle<Stri
         .unwrap_or_else(|_| thread::spawn(String::new))
 }
 
-/// Reads exactly `buf.len()` bytes, returning `Ok(false)` on EOF (including truncated trailing frame).
-fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
+/// Reads up to `frame_bytes` directly into `buf` without pre-zeroing.
+fn read_frame_or_eof(
+    reader: &mut impl Read,
+    buf: &mut Vec<u8>,
+    frame_bytes: usize,
+) -> std::io::Result<ReadFrameStatus> {
+    buf.clear();
+    let read = reader.by_ref().take(frame_bytes as u64).read_to_end(buf)?;
+    if read == 0 {
+        Ok(ReadFrameStatus::CleanEof)
+    } else if read == frame_bytes {
+        Ok(ReadFrameStatus::Complete)
+    } else {
+        Ok(ReadFrameStatus::Truncated(read))
     }
-    Ok(true)
 }
 
 fn report_session_error(shared: &Arc<SharedState>, generation: u64, msg: String) {
@@ -1587,17 +1800,134 @@ mod tests {
     }
 
     #[test]
+    fn parse_ffprobe_json_prefers_shorter_video_duration_over_container() {
+        let sample = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 640,
+                    "height": 360,
+                    "r_frame_rate": "30/1",
+                    "duration": "5.0"
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "duration": "12.0"
+                }
+            ],
+            "format": {
+                "format_name": "mp4",
+                "duration": "12.0"
+            }
+        }"#;
+        let meta = parse_ffprobe_json(sample, 1000).unwrap();
+        assert!((meta.duration.as_secs_f64() - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tool_name_matching_and_quote_stripping_are_strict() {
+        assert_eq!(
+            normalize_tool_path_str(r#"  "C:\tools\ffmpeg.exe"  "#),
+            Some(PathBuf::from(r"C:\tools\ffmpeg.exe"))
+        );
+        assert_eq!(normalize_tool_path_str(r#" "" "#), None);
+
+        assert!(is_executable_named(Path::new("/usr/bin/ffmpeg"), "ffmpeg"));
+        assert!(!is_executable_named(Path::new("/usr/bin/ffmpeg.txt"), "ffmpeg"));
+        assert!(!is_executable_named(Path::new("/usr/bin/ffprobe.log"), "ffprobe"));
+        #[cfg(windows)]
+        {
+            assert!(is_executable_named(Path::new(r"C:\bin\FFMPEG.EXE"), "ffmpeg"));
+            assert!(is_executable_named(Path::new(r"C:\bin\ffprobe.exe"), "ffprobe"));
+            assert!(!is_executable_named(Path::new(r"C:\bin\ffmpeg.bat"), "ffmpeg"));
+        }
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        env::temp_dir().join(format!("{prefix}-{}-{ts}-{seq}", std::process::id()))
+    }
+
+    #[test]
+    fn find_video_tools_keeps_override_ffmpeg_when_sibling_ffprobe_missing() {
+        let dir_a = unique_test_dir("lumeview-tool-a");
+        fs::create_dir_all(&dir_a).unwrap();
+
+        let ff_a = dir_a.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        let txt_a = dir_a.join("ffprobe.txt");
+        fs::write(&ff_a, b"stub").unwrap();
+        fs::write(&txt_a, b"not-exe").unwrap();
+
+        let quoted = format!("\"{}\"", ff_a.display());
+        let found = find_video_tools(Some(&quoted));
+        if let Some(tools) = found {
+            assert_eq!(tools.ffmpeg, ff_a);
+            assert_ne!(tools.ffprobe, txt_a);
+        }
+
+        let _ = fs::remove_dir_all(&dir_a);
+    }
+
+    #[test]
+    fn read_frame_or_eof_distinguishes_complete_clean_and_truncated() {
+        let mut buf = Vec::with_capacity(8);
+
+        let mut complete_src: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert!(matches!(
+            read_frame_or_eof(&mut complete_src, &mut buf, 8).unwrap(),
+            ReadFrameStatus::Complete
+        ));
+        assert_eq!(buf, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(matches!(
+            read_frame_or_eof(&mut complete_src, &mut buf, 8).unwrap(),
+            ReadFrameStatus::Truncated(2)
+        ));
+        assert_eq!(buf, vec![9, 10]);
+        assert!(matches!(
+            read_frame_or_eof(&mut complete_src, &mut buf, 8).unwrap(),
+            ReadFrameStatus::CleanEof
+        ));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_stalled_subprocess() {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = new_hidden_command(Path::new("powershell"));
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut c = new_hidden_command(Path::new("sleep"));
+            c.arg("5");
+            c
+        };
+
+        let start = Instant::now();
+        let err = run_command_with_timeout(cmd, "sleep-test", Duration::from_millis(200), 1024)
+            .expect_err("stalled subprocess should time out");
+        let msg = err.to_string();
+        assert!(msg.contains("超时"), "unexpected timeout message: {msg}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
     fn integration_probe_thumb_player_seek_and_drop_no_zombie() {
         let Some(tools) = find_video_tools(None) else {
             eprintln!("skipping ffmpeg integration test: tools not found");
             return;
         };
 
-        let tmp_dir = env::temp_dir().join(format!(
-            "lumeview-video-test-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let tmp_dir = unique_test_dir("lumeview-video-test");
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
         let video_path = tmp_dir.join("testsrc.mp4");
@@ -1777,13 +2107,23 @@ mod tests {
 
     #[cfg(windows)]
     fn process_is_alive(pid: u32) -> bool {
+        let pid_str = pid.to_string();
         let out = new_hidden_command(Path::new("tasklist"))
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output();
         match out {
             Ok(o) => {
                 let txt = String::from_utf8_lossy(&o.stdout);
-                txt.contains(&pid.to_string())
+                txt.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    if !trimmed.starts_with('"') {
+                        return false;
+                    }
+                    trimmed
+                        .split(',')
+                        .nth(1)
+                        .is_some_and(|col| col.trim().trim_matches('"') == pid_str)
+                })
             }
             Err(_) => false,
         }

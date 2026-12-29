@@ -144,9 +144,9 @@ impl Palette {
                     surface_active,
                 ) = if liquid_glass {
                     (
-                        rgba(0x14161dc8),
-                        rgba(0x191c24cc),
-                        rgba(0x171a22e0),
+                        rgba(0x14161de2),
+                        rgba(0x191c24e8),
+                        rgba(0x171a22eb),
                         rgba(0xffffff12),
                         rgba(0xffffff20),
                         rgba(0x38bdf834),
@@ -193,7 +193,7 @@ impl Palette {
                     border,
                     text: rgb(0xf1f5f9),
                     text_muted: rgb(0xa8b1c0),
-                    text_dim: rgb(0x8892a3),
+                    text_dim: rgb(0x94a0b2),
                     accent: rgb(0x38bdf8),
                     accent_bg: rgba(0x38bdf824),
                     danger_hover: rgb(0xe11d48),
@@ -238,9 +238,9 @@ impl Palette {
                     surface_active,
                 ) = if liquid_glass {
                     (
-                        rgba(0x07080bd4),
-                        rgba(0x0c0e13d8),
-                        rgba(0x0a0c10e8),
+                        rgba(0x07080be2),
+                        rgba(0x0c0e13e8),
+                        rgba(0x0a0c10eb),
                         rgba(0xffffff11),
                         rgba(0xffffff1f),
                         rgba(0x38bdf838),
@@ -287,7 +287,7 @@ impl Palette {
                     border,
                     text: rgb(0xf8fafc),
                     text_muted: rgb(0xa1a8b5),
-                    text_dim: rgb(0x828a99),
+                    text_dim: rgb(0x8f99aa),
                     accent: rgb(0x38bdf8),
                     accent_bg: rgba(0x38bdf828),
                     danger_hover: rgb(0xe11d48),
@@ -332,9 +332,9 @@ impl Palette {
                     surface_active,
                 ) = if liquid_glass {
                     (
-                        rgba(0xf4f7fbd4),
-                        rgba(0xffffffcc),
-                        rgba(0xfcfdffeb),
+                        rgba(0xf4f7fbea),
+                        rgba(0xffffffed),
+                        rgba(0xfcfdffef),
                         rgba(0x0f172a0d),
                         rgba(0x0f172a18),
                         rgba(0x0369a122),
@@ -400,10 +400,10 @@ impl Palette {
                     glass_shadow,
                     accent_glow,
                     accent_text: rgb(0xffffff),
-                    badge_video: rgb(0x7c3aed),
+                    badge_video: rgb(0x6d28d9),
                     badge_compare: rgb(0x0f766e),
-                    success: rgb(0x15803d),
-                    warning: rgb(0xb45309),
+                    success: rgb(0x166534),
+                    warning: rgb(0x92400e),
                 }
             }
         }
@@ -538,6 +538,54 @@ mod tests {
                     assert!(
                         contrast_ratio(color, panel) >= 4.5,
                         "{theme:?} glass={liquid_glass} {name}/panel contrast too low"
+                    );
+                }
+
+                // Worst-case inverse photo/video backdrop directly behind floating glass chrome.
+                let worst_bg = match theme {
+                    ThemeMode::Dark | ThemeMode::Oled => rgb(0xffffff),
+                    ThemeMode::Light => rgb(0x000000),
+                };
+                let worst_shell = composite_over(p.glass_shell, worst_bg);
+                let worst_bar = composite_over(p.glass_bar, worst_bg);
+                let worst_panel = composite_over(p.glass_panel, worst_bg);
+
+                for (surface_name, surface_bg) in [
+                    ("shell", worst_shell),
+                    ("bar", worst_bar),
+                    ("panel", worst_panel),
+                ] {
+                    assert!(
+                        contrast_ratio(p.text, surface_bg) >= 4.5,
+                        "{theme:?} glass={liquid_glass} text/{surface_name} worst-bg={:.2}",
+                        contrast_ratio(p.text, surface_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.text_muted, surface_bg) >= 4.5,
+                        "{theme:?} glass={liquid_glass} text_muted/{surface_name} worst-bg={:.2}",
+                        contrast_ratio(p.text_muted, surface_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.text_dim, surface_bg) >= 4.5,
+                        "{theme:?} glass={liquid_glass} text_dim/{surface_name} worst-bg={:.2}",
+                        contrast_ratio(p.text_dim, surface_bg)
+                    );
+                    assert!(
+                        contrast_ratio(p.accent, surface_bg) >= 4.5,
+                        "{theme:?} glass={liquid_glass} accent/{surface_name} worst-bg={:.2}",
+                        contrast_ratio(p.accent, surface_bg)
+                    );
+                }
+                for (name, color) in [
+                    ("badge_video", p.badge_video),
+                    ("badge_compare", p.badge_compare),
+                    ("success", p.success),
+                    ("warning", p.warning),
+                ] {
+                    assert!(
+                        contrast_ratio(color, worst_panel) >= 4.5,
+                        "{theme:?} glass={liquid_glass} {name}/panel worst-bg={:.2}",
+                        contrast_ratio(color, worst_panel)
                     );
                 }
             }

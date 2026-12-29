@@ -339,6 +339,8 @@ impl CompareViewport {
             || !valid_positive(layout_w)
             || !valid_positive(layout_h)
             || !valid_positive(factor)
+            || !cursor_x.is_finite()
+            || !cursor_y.is_finite()
         {
             return;
         }
@@ -1139,9 +1141,14 @@ fn resolve_row_gap(
         if !total_w.is_finite() || total_w <= 0.0 {
             return false;
         }
+        let tol = if g > 0.0 {
+            (cw.min(ch) * 1e-6).min(1e-6)
+        } else {
+            0.0
+        };
         ranges
             .iter()
-            .all(|range| total_w > (range.len().saturating_sub(1)) as f64 * g + 1e-6)
+            .all(|range| total_w > (range.len().saturating_sub(1)) as f64 * g + tol)
     };
 
     if requested_gap <= 0.0 || gap_fits(requested_gap) {
@@ -1723,5 +1730,35 @@ mod tests {
         assert_eq!(format_compare_time(59.96, 120.0), "01:00.0 / 02:00.0");
         assert_eq!(format_compare_time(-5.0, f64::NAN), "00:00.0 / 00:00.0");
         assert_eq!(format_compare_time(3661.2, 7200.0), "1:01:01.2 / 2:00:00.0");
+    }
+
+    #[test]
+    fn zoom_at_ignores_non_finite_cursor_and_tiny_containers_keep_cells() {
+        let mut vp = CompareViewport {
+            zoom: 2.5,
+            pan_x: 12.0,
+            pan_y: -8.0,
+        };
+        let snapshot = vp;
+        vp.zoom_at(1.5, f32::NAN, 100.0, 1200.0, 800.0, 1200.0, 800.0);
+        assert_eq!(vp, snapshot);
+        vp.zoom_at(1.5, 100.0, f32::INFINITY, 1200.0, 800.0, 1200.0, 800.0);
+        assert_eq!(vp, snapshot);
+        vp.zoom_at(0.0, 100.0, 100.0, 1200.0, 800.0, 1200.0, 800.0);
+        assert_eq!(vp, snapshot);
+        vp.zoom_at(-2.0, 100.0, 100.0, 1200.0, 800.0, 1200.0, 800.0);
+        assert_eq!(vp, snapshot);
+
+        let items = vec![CompareItemSize::new(1920, 1080); 3];
+        for (cw, ch) in [(1e-7_f32, 100.0_f32), (100.0_f32, 1e-7_f32)] {
+            for mode in [CompareLayoutMode::Row, CompareLayoutMode::Column] {
+                let layout = compute_compare_layout(&items, cw, ch, 8.0, mode);
+                assert_eq!(layout.cells.len(), items.len(), "mode={mode:?} cw={cw} ch={ch}");
+                for cell in &layout.cells {
+                    assert!(cell.x.is_finite() && cell.y.is_finite());
+                    assert!(cell.w > 0.0 && cell.h > 0.0);
+                }
+            }
+        }
     }
 }
