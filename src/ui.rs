@@ -2382,8 +2382,6 @@ fn render_filter_sort_bar(
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let shown = this.entries.len();
-    let total = this.all_entries.len();
     let cur_filter = this.config.media_filter;
     let fav_only = this.favorites_only;
     let fav_count = this.current_dir_fav_count;
@@ -2444,14 +2442,6 @@ fn render_filter_sort_bar(
                 .items_center()
                 .gap(px(4.0))
                 .overflow_x_scroll()
-                .child(
-                    div()
-                        .flex_none()
-                        .pr(px(6.0))
-                        .text_xs()
-                        .text_color(p.text_dim)
-                        .child(format!("显示 {shown}/{total}")),
-                )
                 .child(scope_btn("flt-all", MediaFilter::All))
                 .child(scope_btn("flt-img", MediaFilter::ImagesOnly))
                 .child(scope_btn("flt-raw", MediaFilter::RawOnly))
