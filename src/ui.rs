@@ -330,6 +330,8 @@ pub fn render_root(
         .text_sm()
         .overflow_hidden()
         .on_key_down(cx.listener(LumeView::handle_key_down))
+        .on_mouse_move(cx.listener(LumeView::handle_tree_resize_move))
+        .on_mouse_up(MouseButton::Left, cx.listener(LumeView::handle_tree_resize_end))
         .on_drop::<ExternalPaths>(cx.listener(LumeView::handle_external_drop))
         .when(show_chrome, |el| {
             el.child(render_titlebar(this, p, liquid_glass, window, cx))
@@ -346,6 +348,22 @@ pub fn render_root(
                 .flex()
                 .flex_row()
                 .overflow_hidden()
+                .when(show_chrome && this.config.show_folder_tree, |el| {
+                    el.child(render_folder_tree(this, p, cx)).child(
+                        div()
+                            .id("folder-tree-splitter")
+                            .w(px(4.0))
+                            .h_full()
+                            .flex_none()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .bg(rgba(0x00000000))
+                            .hover(move |s| s.bg(p.accent_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(LumeView::handle_tree_resize_start),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -356,6 +374,9 @@ pub fn render_root(
                             crate::ui_compare::render_compare_view(this, p, cx).into_any_element()
                         } else if has_media {
                             render_viewport_canvas(this, p, liquid_glass, cx).into_any_element()
+                        } else if let Some(msg) = this.folder_empty_message.clone() {
+                            render_empty_folder_state(this, msg, p, liquid_glass, cx)
+                                .into_any_element()
                         } else {
                             render_empty_state(p, liquid_glass, cx).into_any_element()
                         })
@@ -883,6 +904,15 @@ fn render_toolbar(
         .items_center()
         .gap(px(2.0))
         .child(glass_pill_btn(
+            "tb-tree",
+            "侧栏",
+            this.config.show_folder_tree,
+            true,
+            p,
+            liquid_glass,
+            cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
+        ))
+        .child(glass_pill_btn(
             "tb-gal",
             if narrow { "缩略" } else { "缩略图" },
             this.config.show_gallery,
@@ -1407,6 +1437,372 @@ fn render_anim_controls(
                 ),
         )
         .into_any_element()
+}
+
+fn render_empty_folder_state(
+    this: &LumeView,
+    msg: String,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let dir_name = this
+        .current_dir
+        .as_deref()
+        .map(crate::folder_tree::folder_display_name)
+        .unwrap_or_else(|| "当前文件夹".to_string());
+    let dir_full = this
+        .current_dir
+        .as_ref()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .child(
+            glass_panel_surface(div(), p, liquid_glass, 10.0, false, false)
+                .max_w(px(460.0))
+                .w_full()
+                .p(px(28.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .child(folder_glyph(p, false))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(dir_name),
+                )
+                .when(!dir_full.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .max_w_full()
+                            .text_xs()
+                            .text_color(p.text_dim)
+                            .truncate()
+                            .child(dir_full),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .text_center()
+                        .child(msg),
+                )
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("empty-dir-pick")
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent)
+                                .text_color(p.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
+                                .child("打开其他文件夹"),
+                        )
+                        .when(!this.config.show_folder_tree, |el| {
+                            el.child(glass_pill_btn(
+                                "empty-dir-show-tree",
+                                "显示目录树 (F)",
+                                false,
+                                true,
+                                p,
+                                liquid_glass,
+                                cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
+                            ))
+                        }),
+                ),
+        )
+}
+
+fn folder_glyph(p: Palette, is_drive: bool) -> impl IntoElement {
+    let body_col = if is_drive {
+        p.text_muted
+    } else {
+        match p.canvas_bg.r > 0.5 {
+            true => rgb(0xc2820a),  // Warm amber on Light theme
+            false => rgb(0xd4a03a), // Clean muted amber on Dark/OLED
+        }
+    };
+    if is_drive {
+        div()
+            .flex_none()
+            .w(px(14.0))
+            .h(px(10.0))
+            .rounded(px(2.0))
+            .border_1()
+            .border_color(body_col)
+            .flex()
+            .items_end()
+            .justify_end()
+            .pb(px(1.5))
+            .pr(px(1.5))
+            .child(div().w(px(3.0)).h(px(2.0)).bg(p.accent))
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .w(px(14.0))
+            .h(px(12.0))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .left_0()
+                    .w(px(6.0))
+                    .h(px(3.0))
+                    .rounded_t(px(1.5))
+                    .bg(body_col),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .left_0()
+                    .w(px(14.0))
+                    .h(px(9.0))
+                    .rounded(px(1.5))
+                    .bg(body_col),
+            )
+            .into_any_element()
+    }
+}
+
+fn tree_icon_btn(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    p: Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(22.0))
+        .min_w(px(22.0))
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .text_color(if enabled { p.text_muted } else { p.text_dim })
+        .when(enabled, move |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                .on_click(on_click)
+        })
+        .child(label)
+}
+
+fn render_folder_tree(
+    this: &mut LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let sidebar_w = this.config.folder_tree_width.clamp(160.0, 520.0);
+    let root_label = this.folder_tree.root_label();
+    let has_root = this.folder_tree.root.is_some();
+    let active_dir = this.current_dir.clone();
+    let rows = this.folder_tree.visible_rows().to_vec();
+
+    div()
+        .id("folder-tree-sidebar")
+        .w(px(sidebar_w))
+        .h_full()
+        .flex_none()
+        .bg(p.chrome_bg)
+        .border_r_1()
+        .border_color(p.border)
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .h(px(34.0))
+                .px(px(8.0))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .truncate()
+                        .child(root_label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(1.0))
+                        .child(tree_icon_btn(
+                            "ft-up",
+                            "↑",
+                            has_root,
+                            p,
+                            cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
+                        ))
+                        .child(tree_icon_btn(
+                            "ft-drives",
+                            "盘",
+                            has_root,
+                            p,
+                            cx.listener(|t, _, _, cx| t.folder_tree_show_drives(cx)),
+                        ))
+                        .child(tree_icon_btn(
+                            "ft-open",
+                            "+",
+                            true,
+                            p,
+                            cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
+                        ))
+                        .child(tree_icon_btn(
+                            "ft-refresh",
+                            "↻",
+                            true,
+                            p,
+                            cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
+                        ))
+                        .child(tree_icon_btn(
+                            "ft-close",
+                            "×",
+                            true,
+                            p,
+                            cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("folder-tree-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .py(px(4.0))
+                .flex()
+                .flex_col()
+                .children(rows.into_iter().enumerate().map(|(idx, row)| {
+                    let is_active = active_dir.as_deref() == Some(row.path.as_path());
+                    let indent = (row.depth as f32 * 14.0).min(168.0) + 4.0;
+                    let expand_path = row.path.clone();
+                    let select_path = row.path.clone();
+                    let chevron = if !row.has_subdirs {
+                        ""
+                    } else if row.expanded {
+                        "▾"
+                    } else {
+                        "▸"
+                    };
+
+                    div()
+                        .id(ElementId::named_usize("ft-row", idx))
+                        .h(px(24.0))
+                        .w_full()
+                        .flex_none()
+                        .relative()
+                        .pl(px(indent))
+                        .pr(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .bg(if is_active {
+                            p.surface_active
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if is_active {
+                                s.bg(p.surface_active)
+                            } else {
+                                s.bg(p.surface_hover)
+                            }
+                        })
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            t.folder_tree_select(select_path.clone(), w, cx);
+                        }))
+                        .when(is_active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(3.0))
+                                    .bottom(px(3.0))
+                                    .w(px(2.0))
+                                    .bg(p.accent),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(ElementId::named_usize("ft-exp", idx))
+                                .w(px(16.0))
+                                .h(px(20.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.0))
+                                .text_xs()
+                                .text_color(p.text_dim)
+                                .when(row.has_subdirs, |el| {
+                                    el.hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |t, _, _, cx| {
+                                            cx.stop_propagation();
+                                            t.folder_tree_toggle_expand(expand_path.clone(), cx);
+                                        }))
+                                })
+                                .child(chevron),
+                        )
+                        .child(folder_glyph(p, row.is_drive))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active { p.text } else { p.text_muted })
+                                .truncate()
+                                .child(row.name),
+                        )
+                })),
+        )
 }
 
 fn render_empty_state(
@@ -2176,7 +2572,7 @@ fn render_help_overlay(
         ("N / Tab（对比模式）", "布局循环 / 整图拼接 ↔ 同步视角"),
         ("WASD / 方向键 / 0（对比模式）", "上下左右平移 / 重置对比视角"),
         ("B / G / K / S", "棋盘格 / 灰度 / 取色器 / 幻灯片"),
-        ("T / I / H / F11", "缩略图条 / 信息面板 / 纯净模式 / 全屏"),
+        ("T / F / I / H / F11", "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏"),
         ("Ctrl+O / Ctrl+Shift+O / Ctrl+S", "打开文件 / 打开文件夹 / 另存为"),
         ("Ctrl+C / Ctrl+Shift+C / Ctrl+E", "复制图片 / 复制路径 / 资源管理器定位"),
         ("Delete / F5 / F1 / ?", "移至回收站 / 刷新 / 帮助"),
@@ -2338,6 +2734,11 @@ fn render_status_bar(
         } else {
             format!("{idx}/{total}  ·  {}", format_file_size(entry.size_bytes))
         }
+    } else if let Some(dir) = &this.current_dir {
+        format!(
+            "{}  ·  0 项（可在左侧目录树切换）",
+            crate::folder_tree::folder_display_name(dir)
+        )
     } else {
         "就绪 — 拖入图片、视频或按 Ctrl+O 打开".to_string()
     };

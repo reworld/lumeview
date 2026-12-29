@@ -11,6 +11,7 @@ use crate::decoder::{
 use crate::folder::{
     ImageEntry, is_supported_media, is_supported_video, scan_directory, sort_entries,
 };
+use crate::folder_tree::FolderTreeState;
 use crate::theme::Palette;
 use crate::video::{VideoMeta, VideoPlayer, VideoTools, missing_video_tools_message};
 use crate::viewport::{Viewport, ZoomMode};
@@ -77,6 +78,11 @@ pub struct LumeView {
     pub is_dragging_files: bool,
 
     pub gallery_scroll_offset: f32,
+    pub folder_tree: FolderTreeState,
+    pub folder_tree_resizing: bool,
+    pub folder_tree_resize_start_x: f32,
+    pub folder_tree_resize_start_width: f32,
+    pub folder_empty_message: Option<String>,
     pub toast: Option<(String, Instant, u64)>,
     pub toast_seq: u64,
 
@@ -134,6 +140,7 @@ impl LumeView {
         );
         let video_tools = cache.video_tools();
         let compare_looping = config.video_loop;
+        let folder_tree_resize_start_width = config.folder_tree_width;
         let expected_fullscreen = window.is_fullscreen();
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
@@ -178,6 +185,11 @@ impl LumeView {
             is_dragging_files: false,
 
             gallery_scroll_offset: 0.0,
+            folder_tree: FolderTreeState::new(),
+            folder_tree_resizing: false,
+            folder_tree_resize_start_x: 0.0,
+            folder_tree_resize_start_width,
+            folder_empty_message: None,
             toast: None,
             toast_seq: 0,
 
@@ -341,6 +353,12 @@ impl LumeView {
         if media_paths.len() > 1 {
             if let Some(parent) = media_paths[0].parent().map(Path::to_path_buf) {
                 self.current_dir = Some(parent.clone());
+                if self.folder_tree.root.is_none() {
+                    self.folder_tree.set_root(parent.clone());
+                } else {
+                    self.folder_tree.sync_to_dir(&parent);
+                }
+                self.folder_empty_message = None;
                 self.entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
                 self.current_index = self.entries.iter().position(|e| e.path == media_paths[0]);
                 if let Some(idx) = self.current_index {
@@ -367,19 +385,8 @@ impl LumeView {
             self.release_all_compare_resources(window, cx);
         }
         if path.is_dir() {
-            let entries = scan_directory(&path, self.config.sort_by, self.config.sort_desc);
-            self.current_dir = Some(path);
-            self.entries = entries;
-            if self.entries.is_empty() {
-                self.current_index = None;
-                self.clear_active_image(window, cx);
-                self.clear_active_video(window, cx);
-                self.load_error = Some("此文件夹中没有找到支持的图片或视频文件".to_string());
-                self.update_window_title(window);
-                cx.notify();
-                return;
-            }
-            self.select_index(0, window, cx);
+            self.folder_tree.set_root(path.clone());
+            self.load_directory_into_view(path, window, cx);
             return;
         }
 
@@ -391,8 +398,18 @@ impl LumeView {
         let same_dir = self.current_dir.as_ref() == Some(&parent);
         if !same_dir || self.entries.is_empty() {
             self.current_dir = Some(parent.clone());
+            if self.folder_tree.root.is_none() {
+                self.folder_tree.set_root(parent.clone());
+            } else {
+                self.folder_tree.sync_to_dir(&parent);
+            }
             self.entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
+        } else if self.folder_tree.root.is_none() {
+            self.folder_tree.set_root(parent.clone());
+        } else {
+            self.folder_tree.sync_to_dir(&parent);
         }
+        self.folder_empty_message = None;
 
         if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
             self.select_index(idx, window, cx);
@@ -486,6 +503,8 @@ impl LumeView {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = weak_win.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |this, cx| {
+                            this.config.show_folder_tree = true;
+                            this.config.save();
                             this.open_path(path, window, cx);
                         });
                     });
@@ -493,6 +512,155 @@ impl LumeView {
             }
         })
         .detach();
+    }
+
+    /// Loads media entries from `dir` without resetting the sidebar tree root.
+    fn load_directory_into_view(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
+        self.current_dir = Some(dir.clone());
+        self.entries = entries;
+        if self.entries.is_empty() {
+            self.current_index = None;
+            self.clear_active_image(window, cx);
+            self.clear_active_video(window, cx);
+            self.load_error = None;
+            let subdir_count = self.folder_tree.immediate_subdir_count(&dir);
+            let msg = if subdir_count > 0 {
+                format!("此文件夹暂无直接图片或视频，左侧可切换 {subdir_count} 个子文件夹")
+            } else {
+                "此文件夹中没有找到支持的图片或视频文件".to_string()
+            };
+            self.folder_empty_message = Some(msg);
+            self.update_window_title(window);
+            cx.notify();
+            return;
+        }
+        self.folder_empty_message = None;
+        self.select_index(0, window, cx);
+    }
+
+    pub fn toggle_folder_tree(&mut self, cx: &mut Context<Self>) {
+        self.config.show_folder_tree = !self.config.show_folder_tree;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn folder_tree_toggle_expand(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.folder_tree.toggle_expand(&path);
+        cx.notify();
+    }
+
+    pub fn folder_tree_select(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_dir() {
+            self.show_toast("文件夹不存在或无法访问", cx);
+            self.folder_tree.refresh();
+            cx.notify();
+            return;
+        }
+        if self.compare_active {
+            self.compare_active = false;
+            self.compare_dragging = false;
+            self.release_all_compare_resources(window, cx);
+        }
+        self.folder_tree.sync_to_dir(&path);
+        self.load_directory_into_view(path, window, cx);
+    }
+
+    pub fn folder_tree_go_up(&mut self, cx: &mut Context<Self>) {
+        self.folder_tree.go_up();
+        cx.notify();
+    }
+
+    pub fn folder_tree_show_drives(&mut self, cx: &mut Context<Self>) {
+        self.folder_tree.go_to_drives();
+        cx.notify();
+    }
+
+    pub fn folder_tree_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_tree.refresh();
+        if let Some(dir) = self.current_dir.clone() {
+            if dir.is_dir() {
+                let cur_path = self.current_entry().map(|e| e.path.clone());
+                self.entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
+                if self.entries.is_empty() {
+                    self.current_index = None;
+                    self.clear_active_image(window, cx);
+                    self.clear_active_video(window, cx);
+                    let subdir_count = self.folder_tree.immediate_subdir_count(&dir);
+                    self.folder_empty_message = Some(if subdir_count > 0 {
+                        format!("此文件夹暂无直接图片或视频，左侧可切换 {subdir_count} 个子文件夹")
+                    } else {
+                        "此文件夹中没有找到支持的图片或视频文件".to_string()
+                    });
+                } else {
+                    self.folder_empty_message = None;
+                    if let Some(p) = cur_path {
+                        if let Some(idx) = self.entries.iter().position(|e| e.path == p) {
+                            self.current_index = Some(idx);
+                            self.center_gallery_on(idx);
+                        } else {
+                            self.select_index(0, window, cx);
+                        }
+                    }
+                }
+            }
+        }
+        self.show_toast("目录已刷新", cx);
+        cx.notify();
+    }
+
+    pub fn handle_tree_resize_start(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.folder_tree_resizing = true;
+        self.folder_tree_resize_start_x = f32::from(event.position.x);
+        self.folder_tree_resize_start_width = self.config.folder_tree_width;
+        cx.stop_propagation();
+    }
+
+    pub fn handle_tree_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.folder_tree_resizing {
+            return;
+        }
+        let dx = f32::from(event.position.x) - self.folder_tree_resize_start_x;
+        let next_w = (self.folder_tree_resize_start_width + dx).clamp(160.0, 520.0);
+        if (next_w - self.config.folder_tree_width).abs() >= 0.5 {
+            self.config.folder_tree_width = next_w;
+            cx.notify();
+        }
+    }
+
+    pub fn handle_tree_resize_end(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.folder_tree_resizing {
+            self.folder_tree_resizing = false;
+            self.config.save();
+        }
     }
 
     pub fn save_as_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2544,7 +2712,12 @@ impl LumeView {
                 self.toggle_gallery(cx);
                 return;
             }
+            "f" if plain => {
+                self.toggle_folder_tree(cx);
+                return;
+            }
             "f5" if plain => {
+                self.folder_tree.refresh();
                 if let Some(dir) = self.current_dir.clone() {
                     let cur_path = self.current_entry().map(|e| e.path.clone());
                     if let Some(p) = cur_path.clone() {

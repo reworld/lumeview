@@ -52,7 +52,7 @@ cargo build --release
 | `WASD / 方向键 / 0`（对比模式） | 统一上下左右平移 / 重置对比视角 |
 | `S` | 幻灯片播放 / 停止 |
 | `B / G / K` | 切换棋盘格 / 灰度 / 取色器 |
-| `T / I / H / F11` | 缩略图条 / 信息面板 / 纯净模式 / 全屏 |
+| `T / F / I / H / F11` | 缩略图条 / 侧边文件目录树 / 信息面板 / 纯净模式 / 全屏 |
 | `Ctrl+O / Ctrl+Shift+O / Ctrl+S` | 打开文件 / 打开文件夹 / 另存为 |
 | `Ctrl+C / Ctrl+Shift+C / Ctrl+E` | 复制图片 / 复制路径 / 资源管理器定位 |
 | `Delete / F5` | 移至回收站 / 刷新目录 |
@@ -70,6 +70,7 @@ src/
 ├── decoder.rs     # 多格式图片解码、EXIF 方向、BGRA 转换、变换与导出
 ├── cache.rs       # LRU 显存/内存缓存与优先级后台解码/缩略图池（支持对比 pinning）
 ├── folder.rs      # 图片/视频目录扫描、媒体类型识别与自然排序
+├── folder_tree.rs # 懒加载折叠目录树、盘符枚举与导航状态
 ├── metadata.rs    # EXIF 与 PNG 文本/AI 元数据解析
 ├── viewport.rs    # 游标锚定缩放、平移边界与适应模式计算
 ├── config.rs      # JSON 配置持久化（含视频/对比设置与数值消毒）

@@ -6,6 +6,7 @@ mod compare;
 mod config;
 mod decoder;
 mod folder;
+mod folder_tree;
 mod metadata;
 mod theme;
 mod ui;

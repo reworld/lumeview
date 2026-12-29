@@ -1,0 +1,484 @@
+use crate::folder::natural_cmp;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MAX_TREE_DEPTH: usize = 16;
+const MAX_VISIBLE_ROWS: usize = 2000;
+
+/// Metadata for a single lazy-loaded subdirectory entry.
+#[derive(Debug, Clone)]
+pub struct FolderNode {
+    pub path: PathBuf,
+    pub name: String,
+    pub name_lower: String,
+    pub has_subdirs: bool,
+}
+
+/// Flattened row ready for direct rendering in the sidebar tree.
+#[derive(Debug, Clone)]
+pub struct FlatFolderRow {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub expanded: bool,
+    pub has_subdirs: bool,
+    pub is_drive: bool,
+}
+
+/// Lazy, memory-bounded directory tree state for sidebar browsing.
+#[derive(Debug)]
+pub struct FolderTreeState {
+    /// Active tree root. `None` displays the top-level drives/computer list.
+    pub root: Option<PathBuf>,
+    pub drives: Vec<PathBuf>,
+    pub expanded: HashSet<PathBuf>,
+    children_cache: HashMap<PathBuf, Vec<FolderNode>>,
+    /// Cached visible rows, invalidated whenever root, expansion, or cache changes.
+    cached_rows: Vec<FlatFolderRow>,
+    rows_dirty: bool,
+}
+
+impl Default for FolderTreeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FolderTreeState {
+    pub fn new() -> Self {
+        let drives = list_available_drives();
+        Self {
+            root: None,
+            drives,
+            expanded: HashSet::new(),
+            children_cache: HashMap::new(),
+            cached_rows: Vec::new(),
+            rows_dirty: true,
+        }
+    }
+
+    /// Sets a new root directory and expands it so immediate subfolders appear right away.
+    pub fn set_root(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            return;
+        }
+        let changed = self.root.as_deref() != Some(dir.as_path());
+        self.root = Some(dir.clone());
+        if changed {
+            self.children_cache.remove(&dir);
+        }
+        self.expanded.insert(dir);
+        self.rows_dirty = true;
+    }
+
+    /// Switches to the top-level drives list (`此电脑`).
+    pub fn go_to_drives(&mut self) {
+        self.root = None;
+        self.drives = list_available_drives();
+        self.rows_dirty = true;
+    }
+
+    /// Moves the tree root up one level, or to the drives list when already at a drive root.
+    /// Keeps the previous root expanded if desired or visible as a direct child.
+    pub fn go_up(&mut self) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent_buf = parent.to_path_buf();
+            self.root = Some(parent_buf.clone());
+            self.children_cache.remove(&parent_buf);
+            self.expanded.insert(parent_buf);
+            self.expanded.insert(root);
+        } else {
+            self.root = None;
+            self.drives = list_available_drives();
+        }
+        self.rows_dirty = true;
+    }
+
+    /// Keeps the current root when `dir` is already inside it, expanding all ancestors
+    /// so `dir` is visible; otherwise re-roots the tree at `dir`.
+    pub fn sync_to_dir(&mut self, dir: &Path) {
+        if !dir.is_dir() {
+            return;
+        }
+        let under_root = match &self.root {
+            Some(root) => dir.starts_with(root),
+            None => self.drives.iter().any(|d| dir.starts_with(d)),
+        };
+        if !under_root {
+            self.set_root(dir.to_path_buf());
+            return;
+        }
+        self.ensure_ancestors_expanded(dir);
+    }
+
+    /// Expands all ancestor directories of `dir` within the active root (or drive list).
+    pub fn ensure_ancestors_expanded(&mut self, dir: &Path) {
+        let stop_at = self.root.as_deref();
+        let mut cur = dir.parent();
+        let mut changed = false;
+        while let Some(ancestor) = cur {
+            if let Some(root) = stop_at {
+                if !ancestor.starts_with(root) {
+                    break;
+                }
+            }
+            if self.expanded.insert(ancestor.to_path_buf()) {
+                changed = true;
+            }
+            if Some(ancestor) == stop_at {
+                break;
+            }
+            cur = ancestor.parent();
+        }
+        if changed {
+            self.rows_dirty = true;
+        }
+    }
+
+    /// Toggles expansion of `path`, lazily loading its child directories on expand.
+    pub fn toggle_expand(&mut self, path: &Path) -> bool {
+        let now_expanded = if self.expanded.contains(path) {
+            self.expanded.remove(path);
+            false
+        } else {
+            self.expanded.insert(path.to_path_buf());
+            self.load_children_if_needed(path);
+            true
+        };
+        self.rows_dirty = true;
+        now_expanded
+    }
+
+    /// Clears cached listings and re-scans drives and currently expanded nodes.
+    pub fn refresh(&mut self) {
+        self.drives = list_available_drives();
+        self.children_cache.clear();
+        self.expanded.retain(|p| p.is_dir());
+        if let Some(root) = self.root.clone() {
+            if !root.is_dir() {
+                self.root = None;
+            } else {
+                self.expanded.insert(root);
+            }
+        }
+        self.rows_dirty = true;
+    }
+
+    /// Display label for the current tree root header.
+    pub fn root_label(&self) -> String {
+        match &self.root {
+            None => "此电脑".to_string(),
+            Some(path) => folder_display_name(path),
+        }
+    }
+
+    /// Returns the number of immediate subfolders under `dir` (using cache when loaded).
+    pub fn immediate_subdir_count(&mut self, dir: &Path) -> usize {
+        self.load_children_if_needed(dir);
+        self.children_cache.get(dir).map_or(0, Vec::len)
+    }
+
+    /// Returns a slice of flattened visible rows, recomputing only when dirty.
+    pub fn visible_rows(&mut self) -> &[FlatFolderRow] {
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        &self.cached_rows
+    }
+
+    fn load_children_if_needed(&mut self, dir: &Path) {
+        if !self.children_cache.contains_key(dir) {
+            let children = list_subdirectories(dir);
+            self.children_cache.insert(dir.to_path_buf(), children);
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        let mut out = Vec::new();
+        let top_paths: Vec<(PathBuf, bool)> = match &self.root {
+            Some(root) => vec![(root.clone(), is_drive_root(root))],
+            None => self.drives.iter().cloned().map(|d| (d, true)).collect(),
+        };
+
+        for (path, is_drive) in top_paths {
+            if out.len() >= MAX_VISIBLE_ROWS {
+                break;
+            }
+            let expanded = self.expanded.contains(&path);
+            let has_subdirs = self
+                .children_cache
+                .get(&path)
+                .map_or_else(|| dir_has_subdirs(&path), |c| !c.is_empty());
+            out.push(FlatFolderRow {
+                name: folder_display_name(&path),
+                expanded,
+                has_subdirs,
+                is_drive,
+                depth: 0,
+                path: path.clone(),
+            });
+            if expanded {
+                self.push_children(&path, 1, &mut out);
+            }
+        }
+
+        self.cached_rows = out;
+        self.rows_dirty = false;
+    }
+
+    fn push_children(&mut self, parent: &Path, depth: usize, out: &mut Vec<FlatFolderRow>) {
+        if depth > MAX_TREE_DEPTH || out.len() >= MAX_VISIBLE_ROWS {
+            return;
+        }
+        self.load_children_if_needed(parent);
+        let children = match self.children_cache.get(parent) {
+            Some(list) => list.clone(),
+            None => return,
+        };
+        for child in children {
+            if out.len() >= MAX_VISIBLE_ROWS {
+                break;
+            }
+            let expanded = self.expanded.contains(&child.path);
+            out.push(FlatFolderRow {
+                path: child.path.clone(),
+                name: child.name,
+                depth,
+                expanded,
+                has_subdirs: child.has_subdirs,
+                is_drive: false,
+            });
+            if expanded && child.has_subdirs {
+                self.push_children(&child.path, depth + 1, out);
+            }
+        }
+    }
+}
+
+pub fn folder_display_name(path: &Path) -> String {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        raw.into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_drive_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "$recycle.bin" | "system volume information" | "recovery" | "$winreagent"
+    )
+}
+
+#[cfg(windows)]
+fn is_hidden_system_dir(meta: &fs::Metadata, name: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    if should_skip_dir(name) {
+        return true;
+    }
+    let attrs = meta.file_attributes();
+    (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 || ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && name.starts_with('$'))
+}
+
+#[cfg(not(windows))]
+fn is_hidden_system_dir(_meta: &fs::Metadata, name: &str) -> bool {
+    should_skip_dir(name)
+}
+
+/// Checks quickly whether `dir` has at least one visible subdirectory.
+fn dir_has_subdirs(dir: &Path) -> bool {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if should_skip_dir(&name_str) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if is_hidden_system_dir(&meta, &name_str) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Lists direct subdirectories of `dir`, naturally sorted by name.
+pub fn list_subdirectories(dir: &Path) -> Vec<FolderNode> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_dir(&name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_hidden_system_dir(&meta, &name) {
+            continue;
+        }
+        let path = entry.path();
+        let has_subdirs = dir_has_subdirs(&path);
+        let name_lower = name.to_lowercase();
+        nodes.push(FolderNode {
+            path,
+            name,
+            name_lower,
+            has_subdirs,
+        });
+    }
+    nodes.sort_unstable_by(|a, b| natural_cmp(&a.name_lower, &b.name_lower));
+    nodes
+}
+
+/// Enumerates mounted drive letters quickly without probing unmounted floppy drives.
+#[cfg(windows)]
+pub fn list_available_drives() -> Vec<PathBuf> {
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+    for i in 0..26u32 {
+        if (mask & (1 << i)) != 0 {
+            let letter = (b'A' + i as u8) as char;
+            drives.push(PathBuf::from(format!("{letter}:\\")));
+        }
+    }
+    drives
+}
+
+#[cfg(not(windows))]
+pub fn list_available_drives() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_tree() -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "lumeview-folder-tree-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("25宏村").join("day2")).unwrap();
+        fs::create_dir_all(root.join("24曲院风荷")).unwrap();
+        fs::create_dir_all(root.join("img10")).unwrap();
+        fs::create_dir_all(root.join("img2")).unwrap();
+        fs::create_dir_all(root.join("$RECYCLE.BIN")).unwrap();
+        fs::write(root.join("ignore.txt"), b"not a dir").unwrap();
+        root
+    }
+
+    #[test]
+    fn list_subdirectories_sorts_naturally_and_skips_system_dirs() {
+        let root = make_temp_tree();
+        let subs = list_subdirectories(&root);
+        let names: Vec<_> = subs.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["24曲院风荷", "25宏村", "img2", "img10"]);
+        assert!(subs[1].has_subdirs);
+        assert!(!subs[0].has_subdirs);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_expand_collapse_and_sync_ancestors() {
+        let root = make_temp_tree();
+        let mut tree = FolderTreeState::new();
+        tree.set_root(root.clone());
+
+        // Root is auto-expanded; nested child `day2` is still collapsed.
+        let rows = tree.visible_rows();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[2].name, "25宏村");
+        assert_eq!(rows[2].depth, 1);
+
+        // Expand `25宏村` lazily reveals `day2`.
+        let hongcun = root.join("25宏村");
+        assert!(tree.toggle_expand(&hongcun));
+        let rows = tree.visible_rows();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[3].name, "day2");
+        assert_eq!(rows[3].depth, 2);
+
+        // Collapsing hides `day2` again.
+        assert!(!tree.toggle_expand(&hongcun));
+        assert_eq!(tree.visible_rows().len(), 5);
+
+        // Syncing to `day2` expands its parent `25宏村` while preserving root.
+        tree.sync_to_dir(&hongcun.join("day2"));
+        assert_eq!(tree.root.as_deref(), Some(root.as_path()));
+        assert_eq!(tree.visible_rows().len(), 6);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_go_up_and_refresh_handle_parent_and_deleted_dirs() {
+        let root = make_temp_tree();
+        let child = root.join("25宏村");
+        let mut tree = FolderTreeState::new();
+        tree.set_root(child.clone());
+        assert_eq!(tree.root.as_deref(), Some(child.as_path()));
+
+        tree.go_up();
+        assert_eq!(tree.root.as_deref(), Some(root.as_path()));
+        assert!(tree.expanded.contains(&child));
+
+        let _ = fs::remove_dir_all(&child);
+        tree.refresh();
+        assert!(!tree.expanded.contains(&child));
+        assert_eq!(tree.visible_rows().len(), 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn available_drives_non_empty() {
+        let drives = list_available_drives();
+        assert!(!drives.is_empty());
+    }
+}

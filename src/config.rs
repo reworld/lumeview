@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub zoom_mode: ZoomMode,
     pub lock_zoom: bool,
     pub show_gallery: bool,
+    pub show_folder_tree: bool,
+    pub folder_tree_width: f32,
     pub show_inspector: bool,
     pub show_toolbar: bool,
     pub slideshow_interval_secs: f32,
@@ -45,6 +47,8 @@ impl Default for AppConfig {
             zoom_mode: ZoomMode::AutoFit,
             lock_zoom: false,
             show_gallery: true,
+            show_folder_tree: true,
+            folder_tree_width: 240.0,
             show_inspector: false,
             show_toolbar: true,
             slideshow_interval_secs: 3.0,
@@ -88,6 +92,8 @@ impl AppConfig {
         self.prefetch_ahead = self.prefetch_ahead.clamp(0, 16);
         self.prefetch_behind = self.prefetch_behind.clamp(0, 8);
         self.compare_gap = sanitize_f32(self.compare_gap, 0.0, 64.0, d.compare_gap);
+        self.folder_tree_width =
+            sanitize_f32(self.folder_tree_width, 160.0, 520.0, d.folder_tree_width);
     }
 
     pub fn load() -> Self {
@@ -180,6 +186,8 @@ mod tests {
         assert_eq!(cfg.zoom_mode, ZoomMode::ActualSize);
         assert!(cfg.lock_zoom);
         assert!(!cfg.show_gallery);
+        assert!(cfg.show_folder_tree);
+        assert_eq!(cfg.folder_tree_width, 240.0);
         assert!(cfg.show_inspector);
         assert!(!cfg.show_toolbar);
         assert_eq!(cfg.max_cache_mb, 256);
