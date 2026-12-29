@@ -9,6 +9,7 @@ mod folder;
 mod metadata;
 mod theme;
 mod ui;
+mod ui_compare;
 mod video;
 mod viewport;
 
