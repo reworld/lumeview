@@ -30,6 +30,7 @@ pub struct ThumbLoadResult {
 
 struct FullQueue {
     tasks: Vec<FullTask>,
+    executing_full: HashSet<PathBuf>,
     shutdown: bool,
 }
 
@@ -67,6 +68,7 @@ impl ImageCacheManager {
         let full_queue = Arc::new((
             Mutex::new(FullQueue {
                 tasks: Vec::new(),
+                executing_full: HashSet::new(),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -103,7 +105,9 @@ impl ImageCacheManager {
                                     .min_by_key(|(_, t)| (t.priority, std::cmp::Reverse(t.generation)))
                                     .map(|(i, _)| i)
                                     .unwrap();
-                                break guard.tasks.swap_remove(best_idx);
+                                let task = guard.tasks.swap_remove(best_idx);
+                                guard.executing_full.insert(task.path.clone());
+                                break task;
                             }
                             cv.wait(&mut guard);
                         }
@@ -113,17 +117,19 @@ impl ImageCacheManager {
                     let cur_gen = gen_ctr.load(Ordering::Relaxed);
                     if task.priority > 0 && task.generation + 2 < cur_gen {
                         df.lock().push(FullLoadResult {
-                            path: task.path,
+                            path: task.path.clone(),
                             result: Err("__stale__".to_string()),
                         });
+                        fq.0.lock().executing_full.remove(&task.path);
                         continue;
                     }
 
                     let res = decode_full(&task.path).map_err(|e| format!("{e:#}"));
                     df.lock().push(FullLoadResult {
-                        path: task.path,
+                        path: task.path.clone(),
                         result: res,
                     });
+                    fq.0.lock().executing_full.remove(&task.path);
                 })
                 .ok();
         }
@@ -308,9 +314,19 @@ impl ImageCacheManager {
 
     pub fn clear_pending_prefetch(&mut self) {
         let mut q = self.full_queue.0.lock();
-        let kept: Vec<FullTask> = q.tasks.drain(..).filter(|t| t.priority == 0).collect();
-        for t in &kept {
-            self.in_flight_full.insert(t.path.clone());
+        let mut kept = Vec::with_capacity(q.tasks.len());
+        let mut dropped = Vec::new();
+        for t in q.tasks.drain(..) {
+            if t.priority == 0 {
+                kept.push(t);
+            } else {
+                dropped.push(t.path);
+            }
+        }
+        for p in dropped {
+            if !q.executing_full.contains(&p) && !kept.iter().any(|t| t.path == p) {
+                self.in_flight_full.remove(&p);
+            }
         }
         q.tasks = kept;
     }
@@ -460,5 +476,38 @@ impl Drop for ImageCacheManager {
             lock.lock().1 = true;
             cv.notify_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_pending_prefetch_releases_dropped_in_flight_paths() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        let active = PathBuf::from("nonexistent_active.png");
+        let prefetch = PathBuf::from("nonexistent_prefetch.png");
+        // Seed queue directly with shutdown paused state avoided: insert under lock before workers spin.
+        {
+            let mut q = cache.full_queue.0.lock();
+            q.tasks.push(FullTask {
+                path: active.clone(),
+                priority: 0,
+                generation: 1,
+            });
+            q.tasks.push(FullTask {
+                path: prefetch.clone(),
+                priority: 1,
+                generation: 1,
+            });
+        }
+        cache.in_flight_full.insert(active.clone());
+        cache.in_flight_full.insert(prefetch.clone());
+
+        cache.clear_pending_prefetch();
+
+        assert!(cache.in_flight_full.contains(&active));
+        assert!(!cache.in_flight_full.contains(&prefetch));
     }
 }

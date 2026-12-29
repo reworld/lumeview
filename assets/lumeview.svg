@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="LumeView">
+  <defs>
+    <!-- Rounded app tile background: calm deep slate-indigo -->
+    <linearGradient id="bg" x1="0.15" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#202a3b"/>
+      <stop offset="52%" stop-color="#141b27"/>
+      <stop offset="100%" stop-color="#0b1019"/>
+    </linearGradient>
+
+    <!-- Smooth atmospheric glow radiating from the sun (zero stepped rings) -->
+    <radialGradient id="sunGlow" cx="168" cy="86" r="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe5a3" stop-opacity="0.52"/>
+      <stop offset="22%" stop-color="#f7b249" stop-opacity="0.30"/>
+      <stop offset="48%" stop-color="#7fa9c9" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#141b27" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Cool horizon mist behind the left sunlit ridge -->
+    <radialGradient id="skyMist" cx="84" cy="148" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24"/>
+      <stop offset="65%" stop-color="#1e4970" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0b1019" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Warm luminous sun disc -->
+    <linearGradient id="sunDisc" x1="0.25" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#fffaf0"/>
+      <stop offset="45%" stop-color="#fbd06e"/>
+      <stop offset="100%" stop-color="#e4871e"/>
+    </linearGradient>
+
+    <!-- Back horizon ridge: clear sunlit cyan-blue -->
+    <linearGradient id="ridgeBack" x1="0.36" y1="0" x2="0.55" y2="1">
+      <stop offset="0%" stop-color="#72d6ff"/>
+      <stop offset="42%" stop-color="#2f8fc9"/>
+      <stop offset="100%" stop-color="#143b63"/>
+    </linearGradient>
+
+    <!-- Sunlit crest highlight along back ridge -->
+    <linearGradient id="ridgeRim" x1="0" y1="0.5" x2="1" y2="0">
+      <stop offset="0%" stop-color="#9fe2ff" stop-opacity="0.35"/>
+      <stop offset="42%" stop-color="#dff4ff" stop-opacity="0.88"/>
+      <stop offset="72%" stop-color="#ffefc2" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#5cc8ff" stop-opacity="0.12"/>
+    </linearGradient>
+
+    <!-- Front ridge: calm deep slate-teal -->
+    <linearGradient id="ridgeFront" x1="0.82" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#255473"/>
+      <stop offset="50%" stop-color="#153045"/>
+      <stop offset="100%" stop-color="#0b1926"/>
+    </linearGradient>
+
+    <!-- Subtle golden-blue rim on front ridge -->
+    <linearGradient id="ridgeFrontRim" x1="0" y1="0.5" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="60%" stop-color="#80d4ff" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#ffe1a6" stop-opacity="0.50"/>
+    </linearGradient>
+
+    <!-- Gentle vertical top sheen (no diagonal cut across sun) -->
+    <linearGradient id="topSheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="32%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Crisp edge rim for visibility on both dark and light backgrounds -->
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#96bbd9" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0b1019" stop-opacity="0.58"/>
+    </linearGradient>
+
+    <clipPath id="tileClip">
+      <rect x="8" y="8" width="240" height="240" rx="56"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#tileClip)">
+    <!-- Base & atmospheric sky -->
+    <rect x="8" y="8" width="240" height="240" fill="url(#bg)"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#skyMist)"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#sunGlow)"/>
+
+    <!-- Luminous sun disc -->
+    <circle cx="168" cy="86" r="29" fill="url(#sunDisc)"/>
+
+    <!-- Back ridge (sweeping sunlit peak on left third) -->
+    <path d="M 4 190 C 34 166, 68 116, 98 116 C 126 116, 152 162, 188 176 C 212 185, 234 180, 252 172 L 252 252 L 4 252 Z"
+          fill="url(#ridgeBack)"/>
+    <path d="M 4 190 C 34 166, 68 116, 98 116 C 126 116, 152 162, 188 176"
+          fill="none" stroke="url(#ridgeRim)" stroke-width="2.8" stroke-linecap="round"/>
+
+    <!-- Front ridge (grounding right-weighted contour) -->
+    <path d="M 4 228 C 44 218, 86 206, 124 189 C 158 174, 180 148, 202 148 C 220 148, 236 160, 252 173 L 252 252 L 4 252 Z"
+          fill="url(#ridgeFront)"/>
+    <path d="M 100 200 C 142 183, 176 148, 202 148 C 220 148, 236 160, 252 173"
+          fill="none" stroke="url(#ridgeFrontRim)" stroke-width="2.4" stroke-linecap="round"/>
+
+    <!-- Subtle inner viewfinder corner brackets (whisper of framing) -->
+    <g fill="none" stroke="#f0f7ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" opacity="0.24">
+      <path d="M 36 52 L 36 40 Q 36 36 40 36 L 52 36"/>
+      <path d="M 204 36 L 216 36 Q 220 36 220 40 L 220 52"/>
+      <path d="M 36 204 L 36 216 Q 36 220 40 220 L 52 220"/>
+      <path d="M 204 220 L 216 220 Q 220 220 220 216 L 220 204"/>
+    </g>
+
+    <!-- Soft top optical sheen -->
+    <rect x="8" y="8" width="240" height="108" fill="url(#topSheen)"/>
+  </g>
+
+  <!-- Crisp outer border rim -->
+  <rect x="9" y="9" width="238" height="238" rx="55" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

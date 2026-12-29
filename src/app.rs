@@ -51,6 +51,9 @@ pub struct LumeView {
     pub favorites: HashSet<String>,
     pub favorites_only: bool,
     pub current_dir_fav_count: usize,
+    pub session_allow_raw: bool,
+    pub app_icon: Option<Arc<RenderImage>>,
+    pub last_window_width: f32,
     pub current_index: Option<usize>,
     pub active_image: Option<DecodedImage>,
     /// Transformed GPU image when user rotates/flips.
@@ -161,6 +164,8 @@ impl LumeView {
         let expected_fullscreen = window.is_fullscreen();
         let file_assoc_registered = file_assoc::is_registered();
         let favorites = load_favorites();
+        let app_icon = load_app_icon();
+        let last_window_width = config.window_width.clamp(560.0, 3840.0);
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
 
@@ -175,6 +180,9 @@ impl LumeView {
             favorites,
             favorites_only: false,
             current_dir_fav_count: 0,
+            session_allow_raw: false,
+            app_icon,
+            last_window_width,
             current_index: None,
             active_image: None,
             transformed_override: None,
@@ -394,7 +402,7 @@ impl LumeView {
                 self.favorites_only = false;
                 self.config.media_filter = MediaFilter::All;
                 if media_paths.iter().any(|p| is_supported_raw(p)) {
-                    self.config.show_raw = true;
+                    self.session_allow_raw = true;
                 }
                 self.all_entries = scan_directory(&parent, self.config.sort_by, self.config.sort_desc);
                 self.ext_summary = summarize_extensions(&self.all_entries);
@@ -459,10 +467,11 @@ impl LumeView {
         if is_supported_media(&path) && !self.entries.iter().any(|e| e.path == path) {
             self.config.media_filter = MediaFilter::All;
             if is_supported_raw(&path) {
-                self.config.show_raw = true;
+                self.session_allow_raw = true;
             }
             self.ext_filter = None;
             self.favorites_only = false;
+            self.refresh_fav_count();
             self.entries = self.compute_filtered_entries();
         }
 
@@ -587,15 +596,20 @@ impl LumeView {
         self.apply_entries_filter(None, window, cx);
     }
 
+    pub fn effective_show_raw(&self) -> bool {
+        self.config.show_raw || self.session_allow_raw
+    }
+
     pub fn is_favorite(&self, path: &Path) -> bool {
         self.favorites.contains(&fav_key(path))
     }
 
     fn refresh_fav_count(&mut self) {
+        let show_raw = self.effective_show_raw();
         self.current_dir_fav_count = self
             .all_entries
             .iter()
-            .filter(|e| self.favorites.contains(&fav_key(&e.path)))
+            .filter(|e| (show_raw || !e.is_raw()) && self.favorites.contains(&fav_key(&e.path)))
             .count();
     }
 
@@ -603,7 +617,7 @@ impl LumeView {
         let mut list = filter_and_sort_entries(
             &self.all_entries,
             self.config.media_filter,
-            self.config.show_raw,
+            self.effective_show_raw(),
             self.ext_filter.as_deref(),
             self.config.sort_by,
             self.config.sort_desc,
@@ -661,14 +675,24 @@ impl LumeView {
 
     pub fn toggle_show_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cur_path = self.current_entry().map(|e| e.path.clone());
-        self.config.show_raw = !self.config.show_raw;
-        if !self.config.show_raw && self.config.media_filter == MediaFilter::RawOnly {
-            self.config.media_filter = MediaFilter::All;
+        let next = !self.effective_show_raw();
+        self.config.show_raw = next;
+        self.session_allow_raw = false;
+        if !next {
+            if self.config.media_filter == MediaFilter::RawOnly {
+                self.config.media_filter = MediaFilter::All;
+            }
+            if let Some(ext) = self.ext_filter.as_deref() {
+                if crate::folder::RAW_EXTENSIONS.contains(&ext) {
+                    self.ext_filter = None;
+                }
+            }
         }
         self.config.save();
+        self.refresh_fav_count();
         self.apply_entries_filter(cur_path, window, cx);
         self.show_toast(
-            if self.config.show_raw {
+            if next {
                 "已显示 RAW 文件"
             } else {
                 "已隐藏 RAW 文件"
@@ -697,10 +721,12 @@ impl LumeView {
         self.entries = self.compute_filtered_entries();
 
         if self.entries.is_empty() {
-            self.current_index = None;
-            self.clear_active_image(window, cx);
-            self.clear_active_video(window, cx);
-            self.load_error = None;
+            if !self.compare_active {
+                self.current_index = None;
+                self.clear_active_image(window, cx);
+                self.clear_active_video(window, cx);
+                self.load_error = None;
+            }
             let msg = if self.all_entries.is_empty() {
                 let subdir_count = self
                     .current_dir
@@ -713,7 +739,8 @@ impl LumeView {
                     "此文件夹中没有找到支持的图片、RAW 或视频文件".to_string()
                 }
             } else {
-                let raw_hidden = !self.config.show_raw && self.all_entries.iter().any(|e| e.is_raw());
+                let raw_hidden =
+                    !self.effective_show_raw() && self.all_entries.iter().any(|e| e.is_raw());
                 if !self.favorites_only
                     && self.ext_filter.is_none()
                     && self.config.media_filter == MediaFilter::All
@@ -746,6 +773,13 @@ impl LumeView {
         }
 
         self.folder_empty_message = None;
+        if self.compare_active {
+            self.current_index = preserve_path
+                .and_then(|p| self.entries.iter().position(|e| e.path == p))
+                .or(Some(0));
+            cx.notify();
+            return;
+        }
         if let Some(p) = preserve_path {
             if let Some(idx) = self.entries.iter().position(|e| e.path == p) {
                 self.current_index = Some(idx);
@@ -972,6 +1006,7 @@ impl LumeView {
                 let cur_path = self.current_entry().map(|e| e.path.clone());
                 self.all_entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
                 self.ext_summary = summarize_extensions(&self.all_entries);
+                self.refresh_fav_count();
                 self.apply_entries_filter(cur_path, window, cx);
             }
         }
@@ -1325,10 +1360,11 @@ impl LumeView {
     }
 
     fn center_gallery_on(&mut self, index: usize) {
-        const ITEM_PITCH: f32 = 82.0;
-        let view_w = self.viewport_size.0.max(400.0);
-        let total_w = self.entries.len() as f32 * ITEM_PITCH;
-        let desired = (index as f32 * ITEM_PITCH + ITEM_PITCH * 0.5) - view_w * 0.5;
+        let view_w = self.last_window_width.max(400.0);
+        let total_w = self.entries.len() as f32 * crate::ui::GALLERY_ITEM_PITCH;
+        let desired = (index as f32 * crate::ui::GALLERY_ITEM_PITCH
+            + crate::ui::GALLERY_ITEM_PITCH * 0.5)
+            - view_w * 0.5;
         let max_scroll = (total_w - view_w).max(0.0);
         self.gallery_scroll_offset = desired.clamp(0.0, max_scroll);
     }
@@ -3018,6 +3054,10 @@ impl LumeView {
     }
 
     pub fn delete_current_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare_active {
+            self.show_toast("对比模式下请先退出对比 (C) 再删除文件", cx);
+            return;
+        }
         let Some(idx) = self.current_index else {
             return;
         };
@@ -3025,7 +3065,11 @@ impl LumeView {
         let name = self.entries[idx].name.clone();
 
         // Release any active ffmpeg handles before trashing so Windows does not fail with sharing violation.
-        if self.active_video.as_ref().is_some_and(|p| p.path() == path.as_path()) {
+        let was_active_video = self
+            .active_video
+            .as_ref()
+            .is_some_and(|p| p.path() == path.as_path());
+        if was_active_video {
             self.clear_active_video(window, cx);
         }
         if self.compare_players.contains_key(&path)
@@ -3053,18 +3097,12 @@ impl LumeView {
                 }
                 self.refresh_fav_count();
                 self.entries.remove(idx);
-                if self.compare_active {
-                    self.current_index = if self.entries.is_empty() {
-                        None
-                    } else {
-                        Some(idx.min(self.entries.len() - 1))
-                    };
-                    self.compare_sync_resources(window, cx);
-                    self.show_toast(format!("已移至回收站: {name}"), cx);
-                } else if self.entries.is_empty() {
+                if self.entries.is_empty() {
                     self.current_index = None;
                     self.clear_active_image(window, cx);
                     self.clear_active_video(window, cx);
+                    self.folder_empty_message =
+                        Some("此文件夹已无匹配的图片或视频文件".to_string());
                     self.update_window_title(window);
                     self.show_toast(format!("已移至回收站: {name}"), cx);
                     cx.notify();
@@ -3075,6 +3113,9 @@ impl LumeView {
                 }
             }
             Err(e) => {
+                if was_active_video {
+                    self.select_index(idx, window, cx);
+                }
                 self.show_toast(format!("删除失败: {e}"), cx);
             }
         }
@@ -3162,12 +3203,23 @@ impl LumeView {
             }
             "f1" if plain => {
                 self.show_help = !self.show_help;
+                if self.show_help {
+                    self.show_settings = false;
+                    self.show_toolbar_overflow = false;
+                }
                 cx.notify();
                 return;
             }
             "?" if !ctrl && !alt => {
                 self.show_help = !self.show_help;
+                if self.show_help {
+                    self.show_settings = false;
+                    self.show_toolbar_overflow = false;
+                }
                 cx.notify();
+                return;
+            }
+            _ if self.show_settings || self.show_help => {
                 return;
             }
             "o" if ctrl && shift && !alt => {
@@ -3225,6 +3277,16 @@ impl LumeView {
             }
             "f5" if plain => {
                 self.folder_tree.refresh();
+                if self.compare_active {
+                    self.release_all_compare_resources(window, cx);
+                    let sel_paths: Vec<PathBuf> = self.compare_selection.paths().to_vec();
+                    for p in sel_paths {
+                        let dropped = self.cache.remove_path(&p);
+                        for img in dropped {
+                            cx.drop_image(img, Some(window));
+                        }
+                    }
+                }
                 if let Some(dir) = self.current_dir.clone() {
                     let cur_path = self.current_entry().map(|e| e.path.clone());
                     if let Some(p) = cur_path.clone() {
@@ -3238,6 +3300,7 @@ impl LumeView {
                     }
                     self.all_entries = scan_directory(&dir, self.config.sort_by, self.config.sort_desc);
                     self.ext_summary = summarize_extensions(&self.all_entries);
+                    self.refresh_fav_count();
                     self.apply_entries_filter(cur_path, window, cx);
                     if self.compare_active {
                         self.compare_sync_resources(window, cx);
@@ -3527,11 +3590,12 @@ impl LumeView {
                 }
             }
         };
-        const ITEM_PITCH: f32 = 82.0;
-        let total_w = self.entries.len() as f32 * ITEM_PITCH;
-        let max_scroll = (total_w - self.viewport_size.0.max(400.0)).max(0.0);
+        let win_w = f32::from(window.bounds().size.width).max(400.0);
+        self.last_window_width = win_w;
+        let total_w = self.entries.len() as f32 * crate::ui::GALLERY_ITEM_PITCH;
+        let max_scroll = (total_w - win_w).max(0.0);
         self.gallery_scroll_offset = (self.gallery_scroll_offset + delta).clamp(0.0, max_scroll);
-        let center = ((self.gallery_scroll_offset + self.viewport_size.0 * 0.5) / ITEM_PITCH)
+        let center = ((self.gallery_scroll_offset + win_w * 0.5) / crate::ui::GALLERY_ITEM_PITCH)
             .floor()
             .max(0.0) as usize;
         if !self.entries.is_empty() {
@@ -3551,6 +3615,20 @@ impl LumeView {
         let dropped: Vec<PathBuf> = paths.paths().to_vec();
         self.open_paths(dropped, window, cx);
     }
+}
+
+fn load_app_icon() -> Option<Arc<RenderImage>> {
+    let bytes = include_bytes!("../assets/lumeview_128.png");
+    let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    // GPUI RenderImage expects BGRA pixel order.
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![
+        image::Frame::new(rgba)
+    ])))
 }
 
 fn fav_key(path: &Path) -> String {

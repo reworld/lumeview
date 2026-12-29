@@ -293,6 +293,10 @@ pub(crate) fn render_scrubber_track(
 
 // ---- Root view ----
 
+pub(crate) const GALLERY_ITEM_W: f32 = 76.0;
+pub(crate) const GALLERY_ITEM_GAP: f32 = 8.0;
+pub(crate) const GALLERY_ITEM_PITCH: f32 = GALLERY_ITEM_W + GALLERY_ITEM_GAP;
+
 pub fn render_root(
     this: &mut LumeView,
     window: &mut Window,
@@ -309,6 +313,7 @@ pub fn render_root(
             .is_some_and(|i| i.meta.is_animated);
     let show_chrome = !this.show_clean_mode;
     let win_w = f32::from(window.bounds().size.width).max(320.0);
+    this.last_window_width = win_w;
     let (tb_inline, tb_overflow, tb_left_offset) = if show_chrome && this.config.show_toolbar {
         compute_toolbar_overflow(this, win_w)
     } else {
@@ -419,7 +424,8 @@ pub fn render_root(
                             render_empty_folder_state(this, msg, p, liquid_glass, cx)
                                 .into_any_element()
                         } else {
-                            render_empty_state(p, liquid_glass, cx).into_any_element()
+                            render_empty_state(this.app_icon.clone(), p, liquid_glass, cx)
+                                .into_any_element()
                         })
                         .when(show_single_video_bar, |el| {
                             el.child(render_video_controls(this, p, liquid_glass, cx))
@@ -464,7 +470,7 @@ pub fn render_root(
             el.child(render_filter_sort_bar(this, p, cx))
         })
         .when(show_chrome && this.config.show_gallery && !this.entries.is_empty(), |el| {
-            el.child(render_gallery_strip(this, p, liquid_glass, cx))
+            el.child(render_gallery_strip(this, win_w, p, liquid_glass, cx))
         })
         .when(show_chrome, |el| {
             el.child(render_status_bar(this, p, liquid_glass, cx))
@@ -542,7 +548,13 @@ fn render_titlebar(
                 .items_center()
                 .gap(px(8.0))
                 .window_control_area(WindowControlArea::Drag)
-                .child(
+                .child(if let Some(icon) = this.app_icon.clone() {
+                    img(icon)
+                        .flex_none()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .into_any_element()
+                } else {
                     div()
                         .flex_none()
                         .w(px(20.0))
@@ -555,8 +567,9 @@ fn render_titlebar(
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.accent)
-                        .child("L"),
-                )
+                        .child("L")
+                        .into_any_element()
+                })
                 .when_some(mode_badge, |el, (label, col)| {
                     el.child(
                         div()
@@ -1881,7 +1894,7 @@ fn render_empty_folder_state(
                                 .child("打开其他文件夹"),
                         )
                         .when(
-                            !this.config.show_raw && this.all_entries.iter().any(|e| e.is_raw()),
+                            !this.effective_show_raw() && this.all_entries.iter().any(|e| e.is_raw()),
                             |el| {
                                 el.child(glass_pill_btn_accent(
                                     "empty-dir-show-raw",
@@ -2262,6 +2275,7 @@ fn render_folder_tree(
 }
 
 fn render_empty_state(
+    app_icon: Option<Arc<RenderImage>>,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
@@ -2284,7 +2298,12 @@ fn render_empty_state(
                 .items_center()
                 .gap(px(14.0))
                 .child(glass_highlight_strip(p, liquid_glass))
-                .child(
+                .child(if let Some(icon) = app_icon {
+                    img(icon)
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .into_any_element()
+                } else {
                     div()
                         .w(px(56.0))
                         .h(px(56.0))
@@ -2296,8 +2315,9 @@ fn render_empty_state(
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.accent)
-                        .child("LV"),
-                )
+                        .child("LV")
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .text_lg()
@@ -2420,7 +2440,7 @@ fn render_filter_sort_bar(
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let cur_filter = this.config.media_filter;
-    let show_raw = this.config.show_raw;
+    let show_raw = this.effective_show_raw();
     let has_raw = this.all_entries.iter().any(|e| e.is_raw());
     let fav_only = this.favorites_only;
     let fav_count = this.current_dir_fav_count;
@@ -2576,7 +2596,9 @@ fn render_settings_overlay(
         .items_center()
         .justify_center()
         .p(px(20.0))
+        .occlude()
         .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
             t.show_settings = false;
             cx.notify();
         }))
@@ -2884,15 +2906,15 @@ fn render_settings_overlay(
 
 fn render_gallery_strip(
     this: &mut LumeView,
+    win_w: f32,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    const ITEM_W: f32 = 76.0;
-    const ITEM_GAP: f32 = 8.0;
-    const ITEM_PITCH: f32 = ITEM_W + ITEM_GAP;
+    const ITEM_W: f32 = GALLERY_ITEM_W;
+    const ITEM_PITCH: f32 = GALLERY_ITEM_PITCH;
 
-    let view_w = this.viewport_size.0.max(600.0);
+    let view_w = win_w.max(600.0);
     let scroll = this.gallery_scroll_offset;
     let total = this.entries.len();
     let first = ((scroll / ITEM_PITCH).floor() as isize - 2).max(0) as usize;
@@ -3597,7 +3619,9 @@ fn render_help_overlay(
         .items_center()
         .justify_center()
         .p(px(20.0))
+        .occlude()
         .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
             t.show_help = false;
             cx.notify();
         }))
@@ -3635,10 +3659,29 @@ fn render_help_overlay(
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent)
-                                .child("F1 / ? / Esc 关闭"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_dim)
+                                        .child("F1 / ? / Esc 关闭"),
+                                )
+                                .child(glass_pill_btn(
+                                    "help-close-btn",
+                                    "×",
+                                    false,
+                                    true,
+                                    p,
+                                    liquid_glass,
+                                    cx.listener(|t, _, _, cx| {
+                                        t.show_help = false;
+                                        cx.notify();
+                                    }),
+                                )),
                         ),
                 )
                 .child(

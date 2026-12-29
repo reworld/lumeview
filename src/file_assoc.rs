@@ -4,7 +4,7 @@
 //! and `OpenWithProgids` entries, then opens Windows Default Apps (`ms-settings:defaultapps`)
 //! so the user can confirm LumeView as their default viewer cleanly on Windows 10/11.
 
-use crate::folder::{RAW_EXTENSIONS, VIDEO_EXTENSIONS};
+use crate::folder::{RAW_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS};
 use anyhow::{Result, anyhow};
 
 #[cfg(windows)]
@@ -18,11 +18,11 @@ const REGISTERED_APPS_KEY: &str = r"HKCU\Software\RegisteredApplications";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Core image extensions registered for Windows Default Apps.
-const IMAGE_ASSOC_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "tif", "tiff", "ico",
-    "tga", "qoi", "jxl", "svg", "svgz",
-];
+#[cfg(windows)]
+fn is_reg_not_found(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    s.contains("找不到") || s.contains("unable to find") || s.contains("cannot find")
+}
 
 #[cfg(windows)]
 fn reg_cmd(args: &[&str]) -> Result<String> {
@@ -43,8 +43,18 @@ fn reg_cmd(args: &[&str]) -> Result<String> {
 
 #[cfg(windows)]
 pub fn is_registered() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_lower = exe.to_string_lossy().to_ascii_lowercase();
     let key = format!(r"HKCU\Software\Classes\{PROG_ID}\shell\open\command");
-    reg_cmd(&["query", &key, "/ve"]).is_ok()
+    let Ok(cmd_out) = reg_cmd(&["query", &key, "/ve"]) else {
+        return false;
+    };
+    if !cmd_out.to_ascii_lowercase().contains(&exe_lower) {
+        return false;
+    }
+    reg_cmd(&["query", REGISTERED_APPS_KEY, "/v", "LumeView"]).is_ok()
 }
 
 #[cfg(not(windows))]
@@ -134,7 +144,7 @@ pub fn register_file_associations(include_raw: bool, include_video: bool) -> Res
     ])?;
 
     let assoc_key = format!(r"{CAPABILITIES_KEY}\FileAssociations");
-    let mut exts: Vec<&str> = IMAGE_ASSOC_EXTENSIONS.to_vec();
+    let mut exts: Vec<&str> = SUPPORTED_EXTENSIONS.to_vec();
     if include_raw {
         exts.extend_from_slice(RAW_EXTENSIONS);
     }
@@ -169,18 +179,39 @@ pub fn register_file_associations(_include_raw: bool, _include_video: bool) -> R
 
 #[cfg(windows)]
 pub fn unregister_file_associations() -> Result<()> {
-    let mut all_exts: Vec<&str> = IMAGE_ASSOC_EXTENSIONS.to_vec();
+    let mut all_exts: Vec<&str> = SUPPORTED_EXTENSIONS.to_vec();
     all_exts.extend_from_slice(RAW_EXTENSIONS);
     all_exts.extend_from_slice(VIDEO_EXTENSIONS);
 
+    let mut errors = Vec::new();
     for ext in all_exts {
         let open_with = format!(r"HKCU\Software\Classes\.{ext}\OpenWithProgids");
-        let _ = reg_cmd(&["delete", &open_with, "/v", PROG_ID, "/f"]);
+        if let Err(e) = reg_cmd(&["delete", &open_with, "/v", PROG_ID, "/f"]) {
+            if !is_reg_not_found(&e) {
+                errors.push(format!(".{ext}: {e}"));
+            }
+        }
     }
-    let _ = reg_cmd(&["delete", REGISTERED_APPS_KEY, "/v", "LumeView", "/f"]);
-    let _ = reg_cmd(&["delete", r"HKCU\Software\LumeView", "/f"]);
-    let _ = reg_cmd(&["delete", &format!(r"HKCU\Software\Classes\{PROG_ID}"), "/f"]);
-    Ok(())
+    for args in [
+        &["delete", REGISTERED_APPS_KEY, "/v", "LumeView", "/f"][..],
+        &["delete", r"HKCU\Software\LumeView", "/f"][..],
+        &[
+            "delete",
+            &format!(r"HKCU\Software\Classes\{PROG_ID}"),
+            "/f",
+        ][..],
+    ] {
+        if let Err(e) = reg_cmd(args) {
+            if !is_reg_not_found(&e) {
+                errors.push(e.to_string());
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("部分注册表项清理失败: {}", errors.join("; ")))
+    }
 }
 
 #[cfg(not(windows))]

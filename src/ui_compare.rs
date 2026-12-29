@@ -11,7 +11,7 @@ use crate::ui::{
 };
 use gpui::{
     BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, FontWeight, MouseButton, Pixels,
-    RenderImage, canvas, div, point, prelude::*, px, quad, rgba, size,
+    RenderImage, canvas, div, img, point, prelude::*, px, quad, rgba, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -352,7 +352,12 @@ fn render_compare_canvas(
                     .items_center()
                     .gap(px(14.0))
                     .child(glass_highlight_strip(p, liquid_glass))
-                    .child(
+                    .child(if let Some(icon) = this.app_icon.clone() {
+                        img(icon)
+                            .w(px(52.0))
+                            .h(px(52.0))
+                            .into_any_element()
+                    } else {
                         div()
                             .w(px(48.0))
                             .h(px(48.0))
@@ -366,8 +371,9 @@ fn render_compare_canvas(
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.badge_compare)
-                            .child("⊞"),
-                    )
+                            .child("⊞")
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .text_base()
