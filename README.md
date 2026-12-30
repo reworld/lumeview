@@ -5,108 +5,197 @@
 <h1 align="center">LumeView</h1>
 
 <p align="center">
-  <strong>超轻量、原生 GPU 加速的 Rust + GPUI 图片 / 相机 RAW / 视频浏览器与多图对比选片工具</strong>
+  <strong>极速、超轻量、原生 GPU 加速的 Windows 图片 / 相机 RAW / HDR 视频浏览器与摄影选片对比工具</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/reworld/lumeview/actions/workflows/ci.yml"><img src="https://github.com/reworld/lumeview/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-38bdf8.svg" alt="MIT License" /></a>
-  <a href="https://github.com/reworld/lumeview/releases"><img src="https://img.shields.io/github/v/release/reworld/lumeview?include_prereleases" alt="Release" /></a>
+  <a href="https://github.com/reworld/lumeview/releases"><img src="https://img.shields.io/github/v/release/reworld/lumeview?color=38bdf8" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI%20(D3D11)-f97316" alt="Rust + GPUI" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License" /></a>
 </p>
 
-参考 ImageGlass 与专业摄影选片体验、基于 **Rust + GPUI 0.3.0（Windows D3D11 原生 GPU 渲染）** 构建的轻量高性能图片、RAW 与视频浏览器，单文件便携（~15 MiB，无 Electron / WebView2 / .NET 运行时依赖）。
+<p align="center">
+  <a href="#-下载与快速上手">快速下载</a> ·
+  <a href="#-核心特性">核心特性</a> ·
+  <a href="#-支持格式一览">支持格式</a> ·
+  <a href="#-视频引擎与组件管理">视频与 HDR</a> ·
+  <a href="#-常用快捷键">快捷键</a> ·
+  <a href="#-架构设计与构建">架构与构建</a>
+</p>
 
-## 特性
+---
 
-- **简洁极简界面**：单行扁平无边框工具栏、清晰 1px 分隔线、无多余高光渐变与嵌套胶囊；根画布保持不透明以保留 D3D11 `OpaqueQuadPipeline` 渲染性能；支持深色 / 纯黑 / 浅色三套高对比主题。
-- **多格式原生图片与相机 RAW 解码**：JPG / PNG / APNG 动图 / WebP（含动图）/ GIF 动图 / BMP / TIFF / ICO / TGA / PNM / DDS / QOI / Farbfeld / HDR / EXR / SVG / SVGZ / JPEG XL（纯 Rust）；相机 RAW（`ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW` 等）采用纯 Rust 机内高质量 JPEG 预览提取与 EXIF 读取（毫秒级秒开）。
-- **分类筛选、RAW+JPG 同名联动、收藏精选、原生拖出与选片闭环**：缩略图条右上角默认显示收藏星标（`☆`/`★`，按 `Q` 快速收藏并持久化至 `%APPDATA%\LumeView\favorites.json`），支持 **RAW+JPG 同名成组联动**（`J+R` 徽章，删除/导出/归档/重命名/拖出自动同步同名 RAW）；非对比状态下支持 **`Ctrl+A` 全选 / `Shift+点击` / `Ctrl+点击` 无上限批量多选**，并通过 Windows Shell 原生 OLE 拖放（`SHCreateDataObject` + `DoDragDrop`）将缩略图直接拖到桌面或资源管理器文件夹，自动执行 **同盘移动 / 跨盘复制**（`Ctrl` 复制、`Shift` 移动）；底部筛选排序栏提供 **`全部 / 仅图片 / 仅RAW / 仅视频`**、**`★ 仅收藏`**、**`导出收藏`**（`Ctrl+Shift+E`）、**`写XMP`**（`xmp:Rating="5"`）、**`归档`**（`V` / `Ctrl+M` 1–9 预设目录）、按需切换的 **`含RAW`**、动态扩展名筛选以及 **`名称 / 时间 / 大小 / 类型` 正倒序**，小屏自动收束至 `▾ +N` 向上弹出面板，彻底告别横向截断滚动；支持 `F2` 快捷重命名。
-- **响应式工具栏、竖屏远程适配与交互精修**：工具栏采用 Priority+ 自动溢出下拉菜单（`»N`）与统一极简线性 SVG 图标 + Tooltip 快捷键提示，内嵌多尺寸 Windows 应用/任务栏/文件关联图标（`assets/lumeview.ico`），自动持久化窗口尺寸与最大化状态。针对手机通过 Windows 远程桌面访问等窄屏/竖屏场景（`< 780px`，最小支持 `360×420`）：目录树与信息面板自动切换为侧滑浮层抽屉不挤压画布、自动适应模式下支持**左右滑动手势切图**、底部呈现单手触控快控栏（上/下一张、收藏、1:1/适应、旋转、归档）并放大缩略图星标热区；桌面端支持画布边缘悬浮翻页箭与右键/手机长按快捷菜单。
-- **四分栏设置、Windows 默认应用注册、组件管理与按需更新**：设置弹窗分为「浏览与性能 / 文件关联 / 视频与组件 / 关于与更新」四栏；文件关联采用 Win32 原生注册表 API 毫秒级写入用户级 `HKCU`（无需管理员权限）并直达 Windows 默认应用页；「视频与组件」与「关于与更新」基于 Windows 原生 `winhttp.dll`（自动走系统代理）+ `bcrypt.dll`（CNG SHA-256 校验）+ 系统 `tar.exe`，纯手动按需触发（启动零联网、零后台常驻），支持检查/更新 `reworld/lumeview` 发行版，以及一键检测、下载、校验、更新和清理托管的 LGPL `libmpv-2.dll` 与 `FFmpeg / FFprobe` 组件。
-- **双引擎高性能视频与 HDR 支持（`libmpv` 优先 + `FFmpeg` 兜底）**：支持 20 种视频容器格式（`MP4 / MOV / MKV / WebM / AVI / TS / M2TS / MXF` 等）。优先按需动态加载 `libmpv-2.dll`（`vo=gpu-next` + `D3D11` + `D3D11VA` 硬件零拷贝 + 原声音轨与音量调节 + 原生 HDR10/HLG 直通与 libplacebo 色调映射，弹窗自动避让，停止播放即释放 DLL）；无 `libmpv` 或多视频对比时无缝回退至增强版 FFmpeg（`D3D11VA` 硬解与自动 CPU 降级、PQ/HLG/DoVi 元数据识别与 `HDR` 徽标、`zscale + Hable` HDR→SDR 自动色调映射、双段精准 Seek、逐帧步进与倍速循环）。
-- **智能拼接、同步视角、卷帘与叠图对比模式**：支持命令行多文件参数直进对比、多文件打开、拖拽多文件、缩略图右上角 `#1`/`+` 角标或 `Ctrl+Click` / `Shift+Click` 多选（最多 16 项）。提供 **自动（双轴 Justified 最优排版）/ 网格 / 横排 / 竖排** 四种布局，以及 **整图拼接（Collage）/ 同步视角（SyncedTile）/ 卷帘对比（SplitWipe）/ 叠图对比（Overlay）** 四种视图模式；每个对比槽位均支持直接点星收藏（`★`）、左右换位（`←`/`→`）与淘汰移出（`×`），并配有底部统一视频/动图播放控制胶囊。
-- **高性能缓存、实时直方图与 GPU 渲染**：相机 JPEG 128 KB 前缀 EXIF 内嵌缩略图秒提、多核缩略图池 + 有界 QOI 持久化磁盘缩略图缓存（`%LOCALAPPDATA%\LumeView\thumb_cache`）、单遍融合 `RGB8→BGRA8` 与向量化通道翻转、后台线程派生缩略图零主线程卡顿、异步目录扫描 + 点击单图零等待优先解码、目录树子目录探针缓存、单次 EXIF 与 PNG/WebP 静态图解码、SVG 系统字体支持、可配置 LRU 显存回收（默认 512 MB，`cx.drop_image`）、RAW `File + Seek` 机内预览切片读取、信息抽屉实时 RGB/亮度直方图、本地时区时间显示、PNG/JPEG/WebP AI 元数据读取、2-quad GPU 透明棋盘格、跨图缩放锁定、灰度预览、实时取色器 HUD、幻灯片、透明白底合成导出、复制图片/路径、安全移至回收站。
-- **轻量便携**：单文件无控制台窗口，配置保存于 `%APPDATA%\LumeView\config.json`；默认不写入注册表，仅在「设置」中点击注册默认应用时按用户级 `HKCU` 写入（可随时取消）。
+**LumeView** 基于 **Rust + GPUI 0.3.0（Windows Direct3D 11 原生 GPU 渲染）** 构建，专注解决传统看图软件“启动慢、拖动卡、选片效率低、大屏小屏难兼顾、视频支持弱”的痛点。单文件绿色便携（约 **15.5 MiB**），零 Electron / WebView2 / .NET 运行时依赖，启动零联网、零后台常驻进程。
 
-## 视频引擎与组件配置（`libmpv` / `FFmpeg`）
+## 📥 下载与快速上手
 
-可在软件内 **「设置 → 视频与组件」** 一键下载安装官方 LGPL 构建至 `%LOCALAPPDATA%\LumeView\components\`（含 SHA-256 校验，可随时移除），或按以下优先级自动发现本机组件（无任何硬编码路径）：
+1. 前往 [**GitHub Releases**](https://github.com/reworld/lumeview/releases/latest) 下载 `lumeview-vX.Y.Z-windows-x64.zip`。
+2. 解压后直接运行 `lumeview.exe` 即可看图与浏览相机 RAW（支持拖入文件/文件夹或直接作为命令行参数传入）。
+3. **可选增强**（均在软件右上角 **「设置」** 内一键完成）：
+   - **设为默认看图软件**：「设置 → 文件关联」写入当前用户 `HKCU` 注册表（无需管理员权限），一键直达 Windows 默认应用页确认。
+   - **启用 GPU 视频硬解、原声与 HDR**：「设置 → 视频与组件」一键下载校验官方 LGPL 构建的 `libmpv-2.dll` 和 `FFmpeg`。
+   - **版本检查与更新**：「设置 → 关于与更新」手动按需检查 GitHub 新版本并支持 SHA-256 校验后自动替换重启。
 
-1. 配置中自定义的路径（`mpv_path` / `ffmpeg_path`）；
+---
+
+## ✨ 核心特性
+
+### ⚡ 极致流畅与毫秒冷启动
+- **原生 D3D11 渲染管线**：根画布保持不透明以走满 GPUI `OpaqueQuadPipeline` 硬件快路径，缩放、拖拽、滚轮切图丝滑不卡顿；双击缩放精准锚定点击点，支持跨图锁定缩放。
+- **相机 JPEG & RAW 秒开**：128 KB 前缀直提 EXIF 内嵌缩略图、纯 Rust `File + Seek` 切片提取相机 RAW 机内高质量预览、单遍融合 `RGB8→BGRA8` 与向量化通道翻转、后台线程派生缩略图不阻塞主线程。
+- **有界磁盘与显存双缓存**：多核缩略图池配合基于 QOI 的有界持久化磁盘缓存（`%LOCALAPPDATA%\LumeView\thumb_cache`，超限自动淘汰），搭配可调上限的 LRU 显存缓存（默认 512 MB）与实时 RGB/亮度直方图。
+
+### 📸 摄影选片、批量多选与原生拖出
+- **RAW+JPG 同名联动（`J+R`）**：同目录自动配对同名 JPG 与 RAW（默认折叠 RAW 提升选片速度，可按需切出 `含RAW`），删除、导出、归档、重命名、拖出自动同步同名 RAW。
+- **Windows 原生资源管理器拖出（OLE）**：非对比状态下支持 **`Ctrl+A` 全选**、**`Shift+点击` 区间多选** 与 **`Ctrl+点击` 任意多选**（无数量上限，缩略图左上角带 `✓` 标识）。直接将缩略图拖到桌面或资源管理器文件夹，通过 Windows Shell 原生 `SHCreateDataObject + DoDragDrop` 执行与系统完全一致的语义：**同盘移动 / 跨盘复制**（`Ctrl` 强制复制、`Shift` 强制移动），移动后自动刷新列表与缓存。
+- **完整选片工作流**：一键星标收藏（`Q`，持久化至 `%APPDATA%\LumeView\favorites.json`）、`★ 仅收藏` 筛选、`导出收藏`（`Ctrl+Shift+E`）、写入兼容 Lightroom / Darktable 的标准 `xmp:Rating="5"` 伴生文件、1–9 预设目录快捷归档（`V` / `Ctrl+M`）、`F2` 快捷重命名。
+
+### 🎬 双引擎视频播放与 HDR 支持
+- **优先引擎 — 动态 `libmpv-2.dll`（推荐）**：无编译期强依赖，仅播放视频时按需加载、停止即 `FreeLibrary` 卸载（看图零内存占用）。使用 `vo=gpu-next` + `gpu-api=d3d11` + `hwdec=auto-safe`（D3D11VA 零拷贝），支持 **WASAPI 原声音轨、静音切换（`M`）与音量调节、原生 HDR10/HLG 直通及 libplacebo 高质量色调映射**；打开弹窗/菜单时自动避让嵌入子窗口，无遮挡穿帮。
+- **兜底与对比引擎 — 增强版 `FFmpeg / FFprobe`**：自动探测 `D3D11VA` 硬件解码（不支持时 0 帧自动降级 CPU）、识别 `HDR10 (PQ) / HLG / Dolby Vision` 并展示 `HDR` 徽标、自动启用 `zscale + Hable` HDR→SDR 色调映射（缩略图与播放均生效），采用双段精准 Seek（防长 GOP/VFR 漂移），退出时同步清理子进程零僵尸进程。
+
+### 🧩 多图 / 多视频同屏对比（最多 16 项）
+- 支持命令行多文件启动、多选打开、拖拽多文件，或在缩略图多选后按 `C` 一键进入对比。
+- **4 种排版布局**：自动（双轴 Justified 空间最优排版）/ 网格 / 横排 / 竖排（`N` 循环切换）。
+- **4 种对比视图**：整图拼接（Collage）/ 同步视角（SyncedTile）/ 卷帘对比（SplitWipe，可拖动分割幕布）/ 叠图对比（Overlay，`0%–100%` 透明度与 `A↔B` 切换）（`Tab` 切换）。
+- 统一缩放、同步平移、统一播放/暂停/逐帧/倍速/进度跳转；每个槽位支持直接收藏（`★`）、换位（`←`/`→`）与淘汰移出（`×`）。
+
+### 📱 扁平极简 UI、双重自动收束与手机远程桌面适配
+- **高对比扁平主题**：深色 / 纯黑 (OLED) / 浅色三套主题，内置统一极简线性 SVG 矢量图标（`resvg` 超采样着色缓存）与 Tooltip 快捷键提示，自动记住窗口尺寸与最大化状态。
+- **顶部工具栏 + 底部筛选排序栏双重 Priority+ 自动收束**：窗口变窄时自动将放不下的按钮收束到下拉/上拉展开面板（顶部 `»N`、底部 `▾ +N`），无文字截断、告别繁琐的横向滚动条。
+- **窄屏 / 手机 Windows 远程桌面（RDP）适配（`< 780px`，最小支持 `360×420`）**：目录树与信息面板自动转为侧滑浮层抽屉不挤压画布，适应模式下支持左右滑动手势切图，底部提供单手触控快控栏并放大缩略图热区；桌面端提供画布边缘悬浮翻页箭与右键快捷菜单。
+
+### ⚙️ 四分栏设置、组件管理与原生按需更新
+- 设置弹窗分为 **「浏览与性能」 / 「文件关联」 / 「视频与组件」 / 「关于与更新」** 四栏。
+- **零重依赖实现**：基于 Windows 原生 `winhttp.dll`（自动跟随系统代理与 Schannel TLS）+ `bcrypt.dll`（CNG SHA-256 完整性校验）+ 系统内置 `tar.exe`，**绝不在启动时自动联网或常驻后台**，仅在用户主动点击时检查更新或下载组件。
+
+---
+
+## 📁 支持格式一览
+
+| 类别 | 支持格式 | 解码方式 |
+| :--- | :--- | :--- |
+| **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL` | 纯 Rust 原生解码（含透明白底导出、EXIF 方向、PNG/JPEG/WebP AI 提示词读取） |
+| **动图与矢量** | `GIF / APNG / 动图 WebP / SVG / SVGZ` | 逐帧播放控制 + 全局系统字体 SVG 渲染（`resvg`） |
+| **相机 RAW（19 种）** | `ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW / ERF / MRW / 3FR / IIQ / SR2 / SRF / KDC / DCR` | 纯 Rust 机内高质量预览切片直读 + EXIF / 原始传感器尺寸识别 |
+| **视频容器（20 种）** | `MP4 / M4V / MOV / MKV / WebM / AVI / WMV / FLV / MPG / MPEG / TS / MTS / M2TS / 3GP / OGV / MXF / F4V / ASF / VOB / RMVB` | 动态 `libmpv-2.dll` 优先 + 增强版 `FFmpeg` 兜底（含 HDR10 / HLG / DoVi 识别） |
+
+---
+
+## 🎬 视频引擎与组件管理
+
+无需手动配置环境变量，在软件内打开 **「设置 → 视频与组件」** 即可一键下载并校验官方 LGPL 构建至 `%LOCALAPPDATA%\LumeView\components\`（支持版本检测、更新与随时移除清理）：
+
+- **`libmpv-2.dll`**（单视频推荐，约 29 MB）：来源 `zhongfly/mpv-winbuild` 官方 LGPL 构建 + `sha256.txt` 校验。
+- **`FFmpeg / FFprobe`**（视频缩略图、对比模式与兜底播放，约 82 MB）：来源 `BtbN/FFmpeg-Builds` 官方 LGPL 共享构建 + `checksums.sha256` 校验。
+
+组件按以下优先级自动发现（无硬编码个人路径）：
+1. 设置中手动指定的自定义路径（`config.json` 中的 `mpv_path` / `ffmpeg_path`）；
 2. 环境变量 `LUMEVIEW_MPV` / `MPV_PATH`、`LUMEVIEW_FFMPEG` / `FFMPEG_PATH`；
 3. LumeView 托管组件目录 `%LOCALAPPDATA%\LumeView\components\`；
 4. `lumeview.exe` 同级目录；
 5. 系统 `PATH`。
 
-未安装任何视频组件时，图片/RAW 浏览与对比功能完全正常，打开视频时会提供一键前往设置安装的引导。
+> 纯看图用户完全不需要下载任何组件，图片、RAW 与图片对比功能 100% 开箱即用。
 
-## 构建与测试
+---
+
+## ⌨️ 常用快捷键
+
+软件内随时按 `F1` 或 `?` 查看完整快捷键速查。
+
+### 浏览与缩放
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `← / → / A / D / Shift+滚轮` | 上一张 / 下一张（对比模式下平移） |
+| `Home / End` | 跳到首项 / 末项 |
+| `滚轮 / + / - / 双击左键` | 以鼠标为中心缩放 / 自动适应 ↔ 100% |
+| `0 / 1 / 9 / W / Z` | 自动适应 / 100% / 适应窗口 / 适宽 / 锁定缩放 |
+| `R / L`（或 `Ctrl+→ / ←`） | 顺时针 / 逆时针旋转 90° |
+| `Shift+H / Shift+V` | 水平 / 垂直翻转 |
+| `S / B / G / K` | 幻灯片 / 透明棋盘格 / 灰度预览 / 实时取色器 |
+
+### 选片、批量多选与文件操作
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Q / Ctrl+Shift+E` | 收藏当前项 / 批量导出当前目录收藏（联动同名 RAW） |
+| `Ctrl+A`（非对比模式） | 全选当前筛选列表缩略图，拖动即可原生拖出到桌面/文件夹 |
+| `缩略图 Ctrl+点击 / Shift+点击` | 非对比模式无上限多选或区间选（对比模式下增删对比项） |
+| `Esc` | 依次关闭菜单/弹窗、退出对比或清空批量选区 |
+| `V / Ctrl+M`（面板内 `1–9` / `Tab`） | 快捷归档面板 / 一键复制或移动至预设槽位 / 切换复制与移动 |
+| `F2 / Delete / F5` | 重命名（联动同名 RAW）/ 移至回收站 / 刷新目录 |
+| `Ctrl+O / Ctrl+Shift+O / Ctrl+S` | 打开文件 / 打开文件夹 / 另存为 |
+| `Ctrl+C / Ctrl+Shift+C / Ctrl+E` | 复制图片 / 复制路径 / 在资源管理器中定位 |
+
+### 视频与动图
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Space / [ / ]` | 播放暂停 / 上一帧 / 下一帧 |
+| `Shift+← / Shift+→` | 快退 / 快进 5 秒 |
+| `Ctrl+↑ / Ctrl+↓` | 倍速加 / 减（`0.5x – 2.0x`） |
+| `P / M` | 循环播放开关 / 静音切换（`libmpv` 原声模式生效） |
+
+### 对比模式与界面
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `C / X / Shift+X` | 进入或退出对比模式 / 加入或移出当前项 / 清空对比选区 |
+| `N / Tab`（对比模式） | 布局循环（自动/网格/横排/竖排）/ 视图切换（拼接/同步/卷帘/叠图） |
+| `WASD / 方向键 / 0`（对比模式） | 统一平移 / 重置对比视角 |
+| `T / F / I / H / F11` | 缩略图条 / 侧边目录树（或点左缘 `»`）/ 信息面板 / 纯净模式 / 全屏 |
+
+---
+
+## 🏗️ 架构设计与构建
+
+### 关键工程取舍
+- **为什么采用 Direct3D 11 而不是 Direct3D 12？**  
+  GPUI 0.3.0 在 Windows 上原生使用 `gpui_renderer_d3d11`。对于每帧仅绘制数十个 2D 纹理矩形的图片浏览器，D3D11 单帧 GPU 耗时已 `< 0.5 ms`，且冷启动开销更低、核显与 Windows 远程桌面（RDP）兼容性最好；同时 DX11 + DXGI 本身完全支持原生 HDR10（`libmpv` 的 `gpu-api=d3d11` 即可直通系统 HDR）。
+- **为什么内置更新器与组件管理不会导致软件臃肿？**  
+  全链路直接调用 Windows 原生 `winhttp.dll`、`bcrypt.dll`、`shell32.dll`、`ole32.dll` 与系统 `tar.exe`，未引入 `tokio`/`reqwest`/`rustls` 等重型依赖，且所有联网动作均为纯手动触发、可选组件外置存放在 `%LOCALAPPDATA%\LumeView\components\`，保持主程序单文件 ~15.5 MiB 与毫秒级冷启动。
+
+### 从源码构建
+
+需要 Windows 10/11 与最新稳定版 Rust 工具链（Edition 2024）：
 
 ```powershell
 cargo test
 cargo build --release
 ```
 
-产物位于 `target\release\lumeview.exe`。可直接传入图片、视频或文件夹路径作为启动参数，也支持拖拽单文件/多文件/文件夹打开。
+Release 产物位于 `target\release\lumeview.exe`。配置保存于 `%APPDATA%\LumeView\config.json`，磁盘缩略图缓存位于 `%LOCALAPPDATA%\LumeView\thumb_cache`。
 
-## 常用快捷键（软件内按 `F1` 或 `?`）
-
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `← / → / A / D / Shift+滚轮` | 上一项 / 下一项（对比模式下平移） |
-| `Home / End` | 跳到首项 / 末项 |
-| `滚轮 / + / - / 双击左键` | 以鼠标为中心缩放 / 自动适应 ↔ 100% |
-| `0 / 1 / 9 / W / Z` | 自动适应 / 100% / 适应窗口 / 适宽 / 锁缩放 |
-| `R / L`（或 `Ctrl+→/←`） | 顺时针 / 逆时针旋转 90° |
-| `Shift+H / Shift+V` | 水平 / 垂直翻转 |
-| `Space / [ / ]` | 动图、视频或对比统一播放暂停 / 上一帧 / 下一帧 |
-| `Shift+← / Shift+→` | 视频或对比统一快退 / 快进 5 秒 |
-| `Ctrl+↑ / Ctrl+↓` | 单视频倍速加 / 减（`0.5x–2x`） |
-| `P / M` | 视频/对比循环开关 / 静音切换（`libmpv` 原声） |
-| `Ctrl+A`（非对比模式） | 全选当前列表缩略图（拖动到桌面/文件夹同盘移动、跨盘复制） |
-| `C` | 进入 / 退出对比模式（开启后缩略图显示 `+`） |
-| `Q / Ctrl+Shift+E` | 收藏当前项 / 一键批量导出当前目录收藏（联动同名 RAW） |
-| `V / Ctrl+M`（面板内 `1–9` / `Tab`） | 打开快捷归档面板 / 瞬间复制或移动至预设目录 / 切换复制与移动 |
-| `F2` | 重命名当前文件（开启联动时同步重命名同名 RAW） |
-| `X / Shift+X` | 加入或移出当前项 / 清空对比选区 |
-| `缩略图 Ctrl+点击 / Shift+点击` | 多选加入 / 范围选择对比 |
-| `N / Tab`（对比模式） | 布局循环（自动/网格/横排/竖排）/ 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图 |
-| `WASD / 方向键 / 0`（对比模式） | 统一上下左右平移 / 重置对比视角 |
-| `S` | 幻灯片播放 / 停止 |
-| `B / G / K` | 切换棋盘格 / 灰度 / 取色器 |
-| `T / F / I / H / F11` | 缩略图条 / 侧边文件目录树（或点左侧边缘 `»` 把手）/ 信息面板 / 纯净模式 / 全屏 |
-| `Ctrl+O / Ctrl+Shift+O / Ctrl+S` | 打开文件 / 打开文件夹 / 另存为 |
-| `Ctrl+C / Ctrl+Shift+C / Ctrl+E` | 复制图片 / 复制路径 / 资源管理器定位 |
-| `Delete / F5` | 移至回收站 / 刷新目录 |
-
-## 目录结构
+### 目录结构
 
 ```text
 src/
-├── main.rs        # 入口、窗口初始化（Opaque D3D11）与 CLI 参数
-├── app.rs         # 状态机、事件处理、视频/对比调度与快捷键
-├── ui.rs          # 简洁标题栏、单行工具栏、单视口视频控制、缩略图条与信息抽屉
-├── ui_compare.rs  # 智能拼接与同步视角对比视图、顶部 HUD 与统一播控条
-├── compare.rs     # 双轴 Justified 智能排版、同步瓦片计算与选择集
-├── culling.rs     # 批量导出/快捷归档、标准 XMP 评分读写与联动重命名
-├── icons.rs       # 20 枚线性 SVG 矢量图标（resvg 48×48 超采样缓存着色）
-├── video.rs       # 零依赖 FFmpeg/FFprobe 探测、D3D11VA 硬解、HDR→SDR 映射与双段精准 Seek
-├── mpv.rs         # 按需动态加载 libmpv-2.dll（gpu-next / D3D11VA / 音频 / HDR 直通与子窗口避让）
-├── updater.rs     # 基于 WinHTTP + CNG SHA-256 + 系统 tar 的按需 GitHub 更新与组件管理
-├── drag_out.rs    # Windows Shell 原生 OLE 文件拖出（SHCreateDataObject + DoDragDrop 同盘移动/跨盘复制）
-├── decoder.rs     # 多格式图片单次解码、SVG 系统字体、EXIF 方向、透明白底合成与导出
-├── cache.rs       # LRU 显存/内存缓存与优先级后台解码/缩略图池（支持对比 pinning）
-├── folder.rs      # 图片/RAW/视频目录扫描、RAW+JPG 同名配对、媒体筛选与自然排序
-├── folder_tree.rs # 懒加载折叠目录树、子目录探针缓存与导航状态
-├── raw.rs         # 纯 Rust 相机 RAW 机内预览切片提取与方向处理（ARW/CR2/CR3/NEF/RAF/DNG 等）
+├── main.rs        # 入口、窗口初始化（Opaque D3D11）与 CLI 多文件参数
+├── app.rs         # 核心状态机、双视频引擎调度、批量拖出、更新任务与快捷键
+├── ui.rs          # 扁平标题栏、双重自动收束栏、四分栏设置弹窗、缩略图条与信息抽屉
+├── ui_compare.rs  # 拼接 / 同步视角 / 卷帘 / 叠图对比视图与统一播控条
+├── compare.rs     # 双轴 Justified 智能排版、同步瓦片计算与对比选择集
+├── culling.rs     # 批量导出 / 快捷归档、标准 XMP 评分读写与 RAW 同名联动重命名
+├── drag_out.rs    # Windows Shell 原生 OLE 文件拖出（SHCreateDataObject + DoDragDrop）
+├── mpv.rs         # 按需动态加载 libmpv-2.dll（gpu-next / D3D11VA / 音频 / HDR 与避让）
+├── video.rs       # 零依赖 FFmpeg/FFprobe 探测、D3D11VA 硬解、HDR→SDR 映射与双段 Seek
+├── updater.rs     # 基于 WinHTTP + CNG SHA-256 + 系统 tar 的按需更新与组件管理器
+├── decoder.rs     # 多格式图片单次解码、EXIF 缩略图秒提、SVG 字体、白底合成与导出
+├── cache.rs       # LRU 显存缓存与多核优先级解码 / 缩略图后台池
+├── folder.rs      # 图片/RAW/视频目录扫描、RAW+JPG 配对、媒体筛选与零分配自然排序
+├── folder_tree.rs # 懒加载折叠目录树与子目录探针缓存
+├── raw.rs         # 纯 Rust 相机 RAW 机内预览切片提取与方向处理
 ├── file_assoc.rs  # Windows Win32 原生 HKCU 文件关联与默认应用设置直达
-├── metadata.rs    # 单次 EXIF、本地时区、PNG/JPEG/WebP AI 元数据与 RGB/亮度直方图
+├── metadata.rs    # 单次 EXIF、本地时区、AI 元数据读取与 64-bin RGB/亮度直方图
+├── thumb_cache.rs # 基于 QOI 的有界持久化磁盘缩略图缓存
+├── icons.rs       # 统一线性 SVG 矢量图标（resvg 超采样着色缓存）
 ├── viewport.rs    # 游标锚定缩放、平移边界与适应模式计算
-├── config.rs      # JSON 配置持久化（含窗口尺寸/最大化、归档槽位、RAW 联动与数值消毒）
-├── thumb_cache.rs # 基于 QOI 的有界持久化磁盘缩略图缓存（自动淘汰旧项）
+├── config.rs      # JSON 配置原子持久化与边界消毒
 └── theme.rs       # 深色 / 纯黑 / 浅色三套高对比扁平主题配色
 ```
 
-## 开源协议
+---
+
+## 📄 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
