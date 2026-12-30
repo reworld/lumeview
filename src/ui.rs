@@ -838,7 +838,7 @@ fn render_titlebar(
                         .cursor_pointer()
                         .tooltip(icons::build_tooltip(
                             if minimal {
-                                "切换到增强模式：展开工具栏、目录树、缩略图与对比 (E)"
+                                "切换到专业模式：展开工具栏、目录树、缩略图与对比 (E)"
                             } else {
                                 "切换到极简模式：隐藏工具栏与侧边栏 (E)"
                             },
@@ -856,7 +856,7 @@ fn render_titlebar(
                             }
                         })
                         .on_click(cx.listener(|t, _, w, cx| t.toggle_minimal_mode(w, cx)))
-                        .child(if minimal { "增强模式" } else { "极简" }),
+                        .child(if minimal { "专业模式" } else { "极简" }),
                 )
                 .when(minimal, |el| {
                     el.child(
@@ -2228,7 +2228,7 @@ fn render_minimal_image_bar(
                 .text_color(p.text_muted)
                 .cursor_pointer()
                 .tooltip(icons::build_tooltip(
-                    "切换到增强模式 (E)",
+                    "切换到专业模式 (E)",
                     p.panel_bg,
                     p.border,
                     p.text,
@@ -2238,7 +2238,7 @@ fn render_minimal_image_bar(
                     cx.stop_propagation();
                     t.set_minimal_mode(false, w, cx);
                 }))
-                .child("增强"),
+                .child("专业"),
         );
 
     div()
@@ -4797,7 +4797,7 @@ fn render_settings_tab_general(
                 .flex_col()
                 .child(settings_control_row(
                     "打开图片默认模式",
-                    "极简模式隐藏全部工具栏（底部悬停浮现），开文件夹自动进增强模式",
+                    "极简模式隐藏全部工具栏（底部悬停浮现），开文件夹自动进专业模式",
                     false,
                     p,
                     settings_segment_group(p)
@@ -4810,7 +4810,7 @@ fn render_settings_tab_general(
                         ))
                         .child(settings_segment_item(
                             "set-mode-enhanced",
-                            "增强模式",
+                            "专业模式",
                             !start_minimal,
                             p,
                             cx.listener(|t, _, _, cx| t.set_start_minimal(false, cx)),
@@ -4818,7 +4818,7 @@ fn render_settings_tab_general(
                 ))
                 .child(settings_toggle_row(
                     "set-tree",
-                    "增强模式显示侧边目录树",
+                    "专业模式显示侧边目录树",
                     "在左侧展示当前目录结构，随时可用快捷键 F 展开或收起",
                     show_tree,
                     true,
@@ -7491,7 +7491,7 @@ fn render_help_overlay(
         ("N / Tab（对比模式）", "布局循环 / 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图"),
         ("WASD / 方向键 / 0（对比模式）", "上下左右平移 / 重置对比视角"),
         ("B / G / K / S", "棋盘格 / 灰度 / 取色器 / 幻灯片"),
-        ("E", "极简模式 ↔ 增强模式"),
+        ("E", "极简模式 ↔ 专业模式"),
         ("T / F / I / H / F11", "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏"),
         ("Ctrl+O / Ctrl+Shift+O / Ctrl+S", "打开文件 / 打开文件夹 / 另存为"),
         ("Ctrl+C / Ctrl+Shift+C / Ctrl+E", "复制图片 / 复制路径 / 资源管理器定位"),
@@ -7698,7 +7698,7 @@ fn render_context_menu(
                 .child(item(
                     "ctx-toggle-mode",
                     if this.minimal_mode {
-                        "切换到增强模式"
+                        "切换到专业模式"
                     } else {
                         "切换到极简模式"
                     },

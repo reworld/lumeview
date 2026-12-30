@@ -2107,7 +2107,7 @@ impl LumeView {
             if minimal {
                 "打开图片将默认以极简模式启动"
             } else {
-                "打开图片将默认以增强模式启动"
+                "打开图片将默认以专业模式启动"
             },
             cx,
         );
@@ -2157,11 +2157,11 @@ impl LumeView {
             self.color_picker_active = false;
             self.sampled_color = None;
             self.gallery_selection.clear();
-            self.show_toast("已切换至极简模式（按 E 展开增强模式）", cx);
+            self.show_toast("已切换至极简模式（按 E 展开专业模式）", cx);
             cx.notify();
         } else {
             self.promote_to_enhanced(window, cx);
-            self.show_toast("已切换至增强模式（按 E 返回极简模式）", cx);
+            self.show_toast("已切换至专业模式（按 E 返回极简模式）", cx);
         }
     }
 
