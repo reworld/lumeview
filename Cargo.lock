@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "lumeview"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2785,6 +2785,7 @@ dependencies = [
  "kamadak-exif",
  "parking_lot",
  "png",
+ "raw-window-handle",
  "resvg",
  "serde",
  "serde_json",

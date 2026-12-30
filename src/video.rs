@@ -11,14 +11,14 @@ use image::{Frame, RgbaImage};
 use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 use smallvec::smallvec;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -54,9 +54,131 @@ pub struct VideoTools {
     pub ffprobe: PathBuf,
 }
 
+/// Discovery source reported in the Settings UI for optional external media tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSource {
+    Custom,
+    EnvVar,
+    Managed,
+    AppDir,
+    SystemPath,
+}
+
+impl ToolSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "自定义路径",
+            Self::EnvVar => "环境变量",
+            Self::Managed => "LumeView 托管目录",
+            Self::AppDir => "程序同级目录",
+            Self::SystemPath => "系统 PATH",
+        }
+    }
+}
+
+/// Cached runtime capabilities probed from a discovered `ffmpeg` binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FfmpegCapabilities {
+    pub version_line: String,
+    pub has_d3d11va: bool,
+    pub has_zscale_tonemap: bool,
+    pub has_colorspace: bool,
+}
+
+static FFMPEG_CAPS_CACHE: LazyLock<Mutex<HashMap<PathBuf, FfmpegCapabilities>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Clears cached FFmpeg capability probes (call after installing/updating FFmpeg).
+pub fn invalidate_ffmpeg_caps_cache() {
+    FFMPEG_CAPS_CACHE.lock().clear();
+}
+
+/// Probes and caches `ffmpeg` version, D3D11VA hardware acceleration, and HDR tone-map filters.
+pub fn probe_ffmpeg_capabilities(ffmpeg_path: &Path) -> FfmpegCapabilities {
+    if let Some(cached) = FFMPEG_CAPS_CACHE.lock().get(ffmpeg_path).cloned() {
+        return cached;
+    }
+
+    let timeout = Duration::from_secs(4);
+    let version_line = {
+        let mut cmd = new_hidden_command(ffmpeg_path);
+        cmd.args(["-hide_banner", "-version"]);
+        run_command_with_timeout(cmd, "ffmpeg -version", timeout, 8192)
+            .ok()
+            .filter(|(st, _, _)| st.success())
+            .and_then(|(_, out, _)| {
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .next()
+                    .map(|l| {
+                        let trimmed = l.trim();
+                        trimmed
+                            .split(" Copyright")
+                            .next()
+                            .unwrap_or(trimmed)
+                            .trim()
+                            .to_string()
+                    })
+            })
+            .unwrap_or_default()
+    };
+
+    let has_d3d11va = {
+        let mut cmd = new_hidden_command(ffmpeg_path);
+        cmd.args(["-hide_banner", "-hwaccels"]);
+        run_command_with_timeout(cmd, "ffmpeg -hwaccels", timeout, 16 * 1024)
+            .ok()
+            .filter(|(st, _, _)| st.success())
+            .is_some_and(|(_, out, _)| {
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case("d3d11va"))
+            })
+    };
+
+    let (has_zscale_tonemap, has_colorspace) = {
+        let mut cmd = new_hidden_command(ffmpeg_path);
+        cmd.args(["-hide_banner", "-filters"]);
+        run_command_with_timeout(cmd, "ffmpeg -filters", timeout, 256 * 1024)
+            .ok()
+            .filter(|(st, _, _)| st.success())
+            .map(|(_, out, _)| {
+                let text = String::from_utf8_lossy(&out);
+                let mut zscale = false;
+                let mut tonemap = false;
+                let mut colorspace = false;
+                for line in text.lines() {
+                    let mut parts = line.split_whitespace();
+                    let _flags = parts.next();
+                    if let Some(name) = parts.next() {
+                        match name {
+                            "zscale" => zscale = true,
+                            "tonemap" => tonemap = true,
+                            "colorspace" => colorspace = true,
+                            _ => {}
+                        }
+                    }
+                }
+                (zscale && tonemap, colorspace)
+            })
+            .unwrap_or((false, false))
+    };
+
+    let caps = FfmpegCapabilities {
+        version_line,
+        has_d3d11va,
+        has_zscale_tonemap,
+        has_colorspace,
+    };
+    FFMPEG_CAPS_CACHE
+        .lock()
+        .insert(ffmpeg_path.to_path_buf(), caps.clone());
+    caps
+}
+
 /// User-facing guidance displayed when `ffmpeg` / `ffprobe` cannot be located.
 pub fn missing_video_tools_message() -> &'static str {
-    "未找到 ffmpeg / ffprobe。请将它们放在 LumeView 可执行文件同级目录、加入系统 PATH，或设置环境变量 LUMEVIEW_FFMPEG / FFMPEG_PATH（或在配置中指定 ffmpeg_path）。"
+    "未找到视频引擎（libmpv 或 ffmpeg / ffprobe）。你可以在「设置 → 视频与组件」中一键下载安装，或将其加入系统 PATH / 环境变量 LUMEVIEW_FFMPEG / FFMPEG_PATH。"
 }
 
 /// Discovers `ffmpeg` and `ffprobe` without hardcoded personal paths.
@@ -64,50 +186,65 @@ pub fn missing_video_tools_message() -> &'static str {
 /// Search priority:
 /// 1. `override_ffmpeg` (file path to `ffmpeg` or directory containing `ffmpeg` & `ffprobe`).
 /// 2. Environment variables `LUMEVIEW_FFMPEG`, then `FFMPEG_PATH`.
-/// 3. Directory containing the current executable (`lumeview.exe`).
-/// 4. Entries in `PATH`.
-///
-/// Leading/trailing ASCII quotes (`"`) are stripped from override and environment variable
-/// values. When an explicit `ffmpeg` lacks a sibling `ffprobe`, that `ffmpeg` path is kept
-/// and paired with the first `ffprobe` discovered later in the search order.
+/// 3. Managed components directory (`%LOCALAPPDATA%\LumeView\components\ffmpeg[\bin]`).
+/// 4. Directory containing the current executable (`lumeview.exe`).
+/// 5. Entries in `PATH`.
 pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    locate_video_tools_with_source(override_ffmpeg).map(|(tools, _)| tools)
+}
+
+/// Discovers `ffmpeg` and `ffprobe` along with the discovery source for the Settings UI.
+pub fn locate_video_tools_with_source(
+    override_ffmpeg: Option<&str>,
+) -> Option<(VideoTools, ToolSource)> {
+    let mut candidates: Vec<(PathBuf, ToolSource)> = Vec::new();
 
     if let Some(path) = override_ffmpeg.and_then(normalize_tool_path_str) {
-        candidates.push(path);
+        candidates.push((path, ToolSource::Custom));
     }
     for var in ["LUMEVIEW_FFMPEG", "FFMPEG_PATH"] {
         if let Some(val) = env::var_os(var) {
             let lossy = val.to_string_lossy();
             if let Some(path) = normalize_tool_path_str(&lossy) {
-                candidates.push(path);
+                candidates.push((path, ToolSource::EnvVar));
             }
         }
     }
+    if let Some(managed) = crate::config::managed_components_dir() {
+        let ff_root = managed.join("ffmpeg");
+        candidates.push((ff_root.join("bin"), ToolSource::Managed));
+        candidates.push((ff_root, ToolSource::Managed));
+    }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.to_path_buf());
+            candidates.push((dir.to_path_buf(), ToolSource::AppDir));
         }
     }
     if let Some(path_var) = env::var_os("PATH") {
-        candidates.extend(env::split_paths(&path_var));
+        for p in env::split_paths(&path_var) {
+            candidates.push((p, ToolSource::SystemPath));
+        }
     }
 
-    let mut found_ffmpeg: Option<PathBuf> = None;
+    let mut found_ffmpeg: Option<(PathBuf, ToolSource)> = None;
     let mut found_ffprobe: Option<PathBuf> = None;
 
-    for candidate in candidates {
+    for (candidate, source) in candidates {
         if candidate.is_file() {
             let sibling_probe = sibling_tool_path(&candidate, "ffprobe");
             if is_executable_named(&candidate, "ffmpeg") {
                 if let Some(probe) = sibling_probe.filter(|p| p.is_file()) {
-                    return Some(VideoTools {
-                        ffmpeg: found_ffmpeg.unwrap_or(candidate),
-                        ffprobe: found_ffprobe.unwrap_or(probe),
-                    });
+                    let (ffmpeg, src) = found_ffmpeg.unwrap_or((candidate, source));
+                    return Some((
+                        VideoTools {
+                            ffmpeg,
+                            ffprobe: found_ffprobe.unwrap_or(probe),
+                        },
+                        src,
+                    ));
                 }
                 if found_ffmpeg.is_none() {
-                    found_ffmpeg = Some(candidate);
+                    found_ffmpeg = Some((candidate, source));
                 }
             } else if is_executable_named(&candidate, "ffprobe") {
                 if found_ffprobe.is_none() {
@@ -118,13 +255,19 @@ pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
             let ff = find_tool_in_dir(&candidate, "ffmpeg");
             let fp = find_tool_in_dir(&candidate, "ffprobe");
             if let (Some(ffmpeg), Some(ffprobe)) = (ff.clone(), fp.clone()) {
-                return Some(VideoTools {
-                    ffmpeg: found_ffmpeg.unwrap_or(ffmpeg),
-                    ffprobe: found_ffprobe.unwrap_or(ffprobe),
-                });
+                let (ffmpeg_final, src) = found_ffmpeg.unwrap_or((ffmpeg, source));
+                return Some((
+                    VideoTools {
+                        ffmpeg: ffmpeg_final,
+                        ffprobe: found_ffprobe.unwrap_or(ffprobe),
+                    },
+                    src,
+                ));
             }
             if found_ffmpeg.is_none() {
-                found_ffmpeg = ff;
+                if let Some(f) = ff {
+                    found_ffmpeg = Some((f, source));
+                }
             }
             if found_ffprobe.is_none() {
                 found_ffprobe = fp;
@@ -133,7 +276,7 @@ pub fn find_video_tools(override_ffmpeg: Option<&str>) -> Option<VideoTools> {
     }
 
     match (found_ffmpeg, found_ffprobe) {
-        (Some(ffmpeg), Some(ffprobe)) => Some(VideoTools { ffmpeg, ffprobe }),
+        (Some((ffmpeg, src)), Some(ffprobe)) => Some((VideoTools { ffmpeg, ffprobe }, src)),
         _ => None,
     }
 }
@@ -208,7 +351,41 @@ fn new_hidden_command(program: &Path) -> Command {
     cmd
 }
 
-/// Technical metadata extracted from a video container via `ffprobe`.
+/// Detected HDR transfer characteristic for a video stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdrTransfer {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+    DolbyVision,
+}
+
+impl HdrTransfer {
+    pub fn is_hdr(self) -> bool {
+        !matches!(self, Self::Sdr)
+    }
+
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Sdr => None,
+            Self::Pq => Some("HDR10"),
+            Self::Hlg => Some("HLG"),
+            Self::DolbyVision => Some("DoVi"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Pq => "HDR10 (PQ)",
+            Self::Hlg => "HLG",
+            Self::DolbyVision => "Dolby Vision",
+        }
+    }
+}
+
+/// Technical metadata extracted from a video container via `ffprobe` or `libmpv`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoMeta {
     pub width: u32,
@@ -224,6 +401,11 @@ pub struct VideoMeta {
     pub bit_rate: Option<u64>,
     /// Normalized clockwise display rotation in degrees (`0`, `90`, `180`, `270`).
     pub rotation_degrees: i32,
+    pub hdr_transfer: HdrTransfer,
+    pub pix_fmt: Option<String>,
+    pub color_space: Option<String>,
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
 }
 
 impl VideoMeta {
@@ -234,6 +416,10 @@ impl VideoMeta {
         } else {
             DEFAULT_FPS
         }
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        self.hdr_transfer.is_hdr()
     }
 }
 
@@ -314,6 +500,14 @@ struct FfprobeStream {
     #[serde(default)]
     bit_rate: Option<serde_json::Value>,
     #[serde(default)]
+    pix_fmt: Option<String>,
+    #[serde(default)]
+    color_space: Option<String>,
+    #[serde(default)]
+    color_primaries: Option<String>,
+    #[serde(default)]
+    color_transfer: Option<String>,
+    #[serde(default)]
     disposition: Option<FfprobeDisposition>,
     #[serde(default)]
     tags: Option<FfprobeTags>,
@@ -335,6 +529,8 @@ struct FfprobeTags {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeSideData {
+    #[serde(default)]
+    side_data_type: Option<String>,
     #[serde(default)]
     rotation: Option<serde_json::Value>,
 }
@@ -524,6 +720,45 @@ pub fn parse_ffprobe_json(json: &str, file_size_bytes: u64) -> Result<VideoMeta>
         .and_then(parse_json_u64)
         .or_else(|| video_stream.bit_rate.as_ref().and_then(parse_json_u64));
 
+    let has_dovi = video_stream.side_data_list.iter().any(|sd| {
+        sd.side_data_type.as_deref().is_some_and(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("dovi") || lower.contains("dolby vision")
+        })
+    });
+    let color_transfer = video_stream
+        .color_transfer
+        .clone()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let color_primaries = video_stream
+        .color_primaries
+        .clone()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let color_space = video_stream
+        .color_space
+        .clone()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let pix_fmt = video_stream
+        .pix_fmt
+        .clone()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+
+    let hdr_transfer = if has_dovi {
+        HdrTransfer::DolbyVision
+    } else if color_transfer
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("smpte2084"))
+    {
+        HdrTransfer::Pq
+    } else if color_transfer
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("arib-std-b67"))
+    {
+        HdrTransfer::Hlg
+    } else {
+        HdrTransfer::Sdr
+    };
+
     Ok(VideoMeta {
         width,
         height,
@@ -537,6 +772,11 @@ pub fn parse_ffprobe_json(json: &str, file_size_bytes: u64) -> Result<VideoMeta>
         file_size_bytes: resolved_size,
         bit_rate,
         rotation_degrees,
+        hdr_transfer,
+        pix_fmt,
+        color_space,
+        color_primaries,
+        color_transfer,
     })
 }
 
@@ -588,14 +828,60 @@ pub fn decode_video_thumbnail(
     } else {
         0.0
     };
+    let caps = if meta.is_hdr() {
+        probe_ffmpeg_capabilities(&tools.ffmpeg)
+    } else {
+        FfmpegCapabilities::default()
+    };
 
-    match extract_single_frame_bgra(path, tools, target_secs, tw, th) {
-        Ok(img) => Ok(img),
-        Err(_first_err) if target_secs > 0.0 => {
-            extract_single_frame_bgra(path, tools, 0.0, tw, th)
+    let try_extract = |seek: f64| -> Result<Arc<RenderImage>> {
+        if meta.is_hdr() {
+            let vf_hdr = build_video_filter(tw, th, "bilinear", meta.hdr_transfer, &caps, true);
+            if let Ok(img) = extract_single_frame_bgra(path, tools, seek, tw, th, &vf_hdr) {
+                return Ok(img);
+            }
         }
+        let vf_sdr = build_video_filter(tw, th, "bilinear", HdrTransfer::Sdr, &caps, false);
+        extract_single_frame_bgra(path, tools, seek, tw, th, &vf_sdr)
+    };
+
+    match try_extract(target_secs) {
+        Ok(img) => Ok(img),
+        Err(_first_err) if target_secs > 0.0 => try_extract(0.0),
         Err(err) => Err(err),
     }
+}
+
+/// Builds the FFmpeg `-vf` filter graph, adding HDR→SDR tone-mapping when appropriate.
+pub fn build_video_filter(
+    out_w: u32,
+    out_h: u32,
+    scale_flag: &str,
+    hdr: HdrTransfer,
+    caps: &FfmpegCapabilities,
+    enable_tonemap: bool,
+) -> String {
+    if enable_tonemap && hdr.is_hdr() {
+        if caps.has_zscale_tonemap {
+            let trc = match hdr {
+                HdrTransfer::Hlg => "arib-std-b67",
+                _ => "smpte2084",
+            };
+            return format!(
+                "scale={out_w}:{out_h}:flags={scale_flag},setsar=1,\
+                 setparams=range=tv:color_primaries=bt2020:color_trc={trc}:colorspace=bt2020nc,\
+                 zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+                 tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=bgra"
+            );
+        }
+        if caps.has_colorspace {
+            return format!(
+                "scale={out_w}:{out_h}:flags={scale_flag},setsar=1,\
+                 colorspace=all=bt709:iall=bt2020:fast=1"
+            );
+        }
+    }
+    format!("scale={out_w}:{out_h}:flags={scale_flag},setsar=1")
 }
 
 fn extract_single_frame_bgra(
@@ -604,13 +890,13 @@ fn extract_single_frame_bgra(
     seek_secs: f64,
     out_w: u32,
     out_h: u32,
+    vf: &str,
 ) -> Result<Arc<RenderImage>> {
     let expected_len = (out_w as usize)
         .checked_mul(out_h as usize)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| anyhow!("缩略图尺寸溢出"))?;
 
-    let vf = format!("scale={out_w}:{out_h}:flags=bilinear,setsar=1");
     let mut cmd = new_hidden_command(&tools.ffmpeg);
     cmd.args(["-nostdin", "-nostats", "-loglevel", "error"]);
     if seek_secs > 0.0 {
@@ -625,7 +911,7 @@ fn extract_single_frame_bgra(
             "-sn",
             "-dn",
             "-vf",
-            &vf,
+            vf,
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -788,6 +1074,8 @@ struct DecodeRequest {
 struct SharedState {
     generation: AtomicU64,
     shutdown: AtomicBool,
+    hwaccel_active: AtomicBool,
+    tonemap_active: AtomicBool,
     active_child: Mutex<Option<(u64, Child)>>,
     inner: Mutex<SharedInner>,
     wake_worker: Condvar,
@@ -881,7 +1169,20 @@ pub struct VideoPlayer {
 
 impl VideoPlayer {
     /// Probes `path`, starts a background `ffmpeg` BGRA decoder pipeline, and begins playing.
+    #[cfg(test)]
     pub fn open(path: PathBuf, tools: VideoTools, max_dim: u32, looping: bool) -> Result<Self> {
+        Self::open_with_options(path, tools, max_dim, looping, true)
+    }
+
+    /// Probes `path` with explicit hardware decode preference (`d3d11va` with auto CPU fallback)
+    /// and automatic HDR→SDR tone-mapping when `meta.is_hdr()`.
+    pub fn open_with_options(
+        path: PathBuf,
+        tools: VideoTools,
+        max_dim: u32,
+        looping: bool,
+        hwdec_enabled: bool,
+    ) -> Result<Self> {
         let meta = probe_video(&path, &tools)?;
         let clamped_max = clamp_max_dim(max_dim);
         let (out_w, out_h) = compute_scaled_dims(meta.display_width, meta.display_height, clamped_max);
@@ -889,10 +1190,17 @@ impl VideoPlayer {
             return Err(anyhow!("视频缩放目标尺寸无效: {out_w}x{out_h}"));
         }
 
+        let caps = probe_ffmpeg_capabilities(&tools.ffmpeg);
+        let use_hwaccel = cfg!(windows) && hwdec_enabled && caps.has_d3d11va;
+        let use_tonemap = meta.is_hdr() && (caps.has_zscale_tonemap || caps.has_colorspace);
+
         let effective_fps = meta.effective_fps();
+        let hdr_transfer = meta.hdr_transfer;
         let shared = Arc::new(SharedState {
             generation: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
+            hwaccel_active: AtomicBool::new(use_hwaccel),
+            tonemap_active: AtomicBool::new(use_tonemap),
             active_child: Mutex::new(None),
             inner: Mutex::new(SharedInner {
                 pending_request: Some(DecodeRequest {
@@ -914,7 +1222,14 @@ impl VideoPlayer {
         let worker = thread::Builder::new()
             .name("lumeview-video-decoder".to_string())
             .spawn(move || {
-                decoder_worker_loop(worker_shared, worker_tools, worker_path, effective_fps);
+                decoder_worker_loop(
+                    worker_shared,
+                    worker_tools,
+                    worker_path,
+                    effective_fps,
+                    hdr_transfer,
+                    caps,
+                );
             })
             .context("无法启动视频解码线程")?;
 
@@ -1022,6 +1337,7 @@ impl VideoPlayer {
         self.restart_stream_at(target, true);
     }
 
+    #[cfg(test)]
     pub fn max_dim(&self) -> u32 {
         self.max_dim
     }
@@ -1264,6 +1580,17 @@ impl VideoPlayer {
         self.ended
     }
 
+    pub fn backend_label(&self) -> &'static str {
+        let hw = self.shared.hwaccel_active.load(Ordering::Relaxed);
+        let tm = self.shared.tonemap_active.load(Ordering::Relaxed);
+        match (hw, tm) {
+            (true, true) => "FFmpeg (D3D11VA · HDR映射)",
+            (true, false) => "FFmpeg (D3D11VA)",
+            (false, true) => "FFmpeg (CPU · HDR映射)",
+            (false, false) => "FFmpeg (CPU)",
+        }
+    }
+
     #[cfg(test)]
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
@@ -1342,7 +1669,14 @@ fn clamp_max_dim(max_dim: u32) -> u32 {
     max_dim.clamp(MIN_MAX_DIM, HARD_MAX_DIM)
 }
 
-fn decoder_worker_loop(shared: Arc<SharedState>, tools: VideoTools, path: PathBuf, fps: f64) {
+fn decoder_worker_loop(
+    shared: Arc<SharedState>,
+    tools: VideoTools,
+    path: PathBuf,
+    fps: f64,
+    hdr: HdrTransfer,
+    caps: FfmpegCapabilities,
+) {
     loop {
         let req = {
             let mut inner = shared.inner.lock();
@@ -1363,17 +1697,59 @@ fn decoder_worker_loop(shared: Arc<SharedState>, tools: VideoTools, path: PathBu
             continue;
         }
 
-        run_decode_session(&shared, &tools, &path, fps, req);
+        // Attempt with hardware decode + HDR tone-mapping first; if a session yields 0 frames
+        // and errors out (e.g. RDP virtual GPU lacking D3D11VA or exotic colorspace), gracefully
+        // fall back to CPU decode and then plain SDR scale before surfacing any error.
+        let mut attempt = 0u8;
+        loop {
+            let use_hw = shared.hwaccel_active.load(Ordering::Relaxed);
+            let use_tm = shared.tonemap_active.load(Ordering::Relaxed);
+            let outcome = run_decode_session(
+                &shared, &tools, &path, fps, hdr, &caps, use_hw, use_tm, &req,
+            );
+            match outcome {
+                SessionOutcome::Done => break,
+                SessionOutcome::ZeroFrameFailure(err_msg) => {
+                    if shared.shutdown.load(Ordering::SeqCst)
+                        || shared.generation.load(Ordering::SeqCst) != req.generation
+                    {
+                        break;
+                    }
+                    if use_hw && attempt < 2 {
+                        shared.hwaccel_active.store(false, Ordering::Relaxed);
+                        attempt += 1;
+                        continue;
+                    }
+                    if use_tm && attempt < 2 {
+                        shared.tonemap_active.store(false, Ordering::Relaxed);
+                        attempt += 1;
+                        continue;
+                    }
+                    report_session_error(&shared, req.generation, err_msg);
+                    break;
+                }
+            }
+        }
     }
 }
 
+enum SessionOutcome {
+    Done,
+    ZeroFrameFailure(String),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_decode_session(
     shared: &Arc<SharedState>,
     tools: &VideoTools,
     path: &Path,
     fps: f64,
-    req: DecodeRequest,
-) {
+    hdr: HdrTransfer,
+    caps: &FfmpegCapabilities,
+    use_hwaccel: bool,
+    use_tonemap: bool,
+    req: &DecodeRequest,
+) -> SessionOutcome {
     let frame_bytes = match (req.out_w as usize)
         .checked_mul(req.out_h as usize)
         .and_then(|v| v.checked_mul(4))
@@ -1381,13 +1757,16 @@ fn run_decode_session(
         Some(n) if n > 0 => n,
         _ => {
             report_session_error(shared, req.generation, "视频帧缓冲尺寸无效".to_string());
-            return;
+            return SessionOutcome::Done;
         }
     };
 
-    let vf = format!("scale={}:{}:flags=fast_bilinear,setsar=1", req.out_w, req.out_h);
+    let vf = build_video_filter(req.out_w, req.out_h, "fast_bilinear", hdr, caps, use_tonemap);
     let mut cmd = new_hidden_command(&tools.ffmpeg);
     cmd.args(["-nostdin", "-nostats", "-loglevel", "error", "-threads", "0"]);
+    if use_hwaccel {
+        cmd.args(["-hwaccel", "d3d11va"]);
+    }
     // Two-stage seek: fast keyframe jump before `-i` + frame-accurate fine seek after `-i`
     // avoids long-GOP / VFR drift without decoding from 0 on deep seeks.
     let start_secs = req.start_pos.as_secs_f64();
@@ -1432,7 +1811,7 @@ fn run_decode_session(
                 req.generation,
                 format!("无法启动 ffmpeg ({}): {e}", tools.ffmpeg.display()),
             );
-            return;
+            return SessionOutcome::Done;
         }
     };
 
@@ -1440,7 +1819,7 @@ fn run_decode_session(
         let _ = child.kill();
         let _ = child.wait();
         report_session_error(shared, req.generation, "无法读取 ffmpeg 输出管道".to_string());
-        return;
+        return SessionOutcome::Done;
     };
     let stderr_handle = child.stderr.take().map(spawn_stderr_drain);
 
@@ -1464,7 +1843,7 @@ fn run_decode_session(
         if let Some(h) = stderr_handle {
             let _ = h.join();
         }
-        return;
+        return SessionOutcome::Done;
     }
 
     let mut frame_index: usize = 0;
@@ -1581,7 +1960,7 @@ fn run_decode_session(
     let is_current = !shared.shutdown.load(Ordering::SeqCst)
         && shared.generation.load(Ordering::SeqCst) == req.generation;
     if !is_current {
-        return;
+        return SessionOutcome::Done;
     }
 
     if let Some(err) = read_err {
@@ -1590,6 +1969,9 @@ fn run_decode_session(
         } else {
             format!("{err}: {}", stderr_text.trim())
         };
+        if frame_index == 0 {
+            return SessionOutcome::ZeroFrameFailure(detail);
+        }
         report_session_error(shared, req.generation, detail);
     } else if eof_clean {
         if let Some(status) = exit_status {
@@ -1600,8 +1982,11 @@ fn run_decode_session(
                 } else {
                     format!("ffmpeg 解码失败 ({status}): {detail}")
                 };
+                if frame_index == 0 {
+                    return SessionOutcome::ZeroFrameFailure(msg);
+                }
                 report_session_error(shared, req.generation, msg);
-                return;
+                return SessionOutcome::Done;
             }
         }
         let mut inner = shared.inner.lock();
@@ -1609,6 +1994,7 @@ fn run_decode_session(
             inner.eof_gen = Some((req.generation, frame_index));
         }
     }
+    SessionOutcome::Done
 }
 
 fn wait_child_with_cancel_or_timeout(
@@ -1845,6 +2231,78 @@ mod tests {
     }
 
     #[test]
+    fn parse_ffprobe_json_detects_hdr_pq_hlg_and_dovi() {
+        let pq_json = r#"{
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 3840,
+                "height": 2160,
+                "pix_fmt": "yuv420p10le",
+                "color_space": "bt2020nc",
+                "color_primaries": "bt2020",
+                "color_transfer": "smpte2084",
+                "r_frame_rate": "60/1"
+            }],
+            "format": { "format_name": "mp4", "duration": "10.0" }
+        }"#;
+        let pq = parse_ffprobe_json(pq_json, 1000).unwrap();
+        assert_eq!(pq.hdr_transfer, HdrTransfer::Pq);
+        assert!(pq.is_hdr());
+        assert_eq!(pq.hdr_transfer.badge(), Some("HDR10"));
+        assert_eq!(pq.pix_fmt.as_deref(), Some("yuv420p10le"));
+
+        let hlg_json = pq_json.replace("smpte2084", "arib-std-b67");
+        let hlg = parse_ffprobe_json(&hlg_json, 1000).unwrap();
+        assert_eq!(hlg.hdr_transfer, HdrTransfer::Hlg);
+        assert_eq!(hlg.hdr_transfer.badge(), Some("HLG"));
+
+        let dovi_json = r#"{
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 3840,
+                "height": 2160,
+                "color_transfer": "smpte2084",
+                "side_data_list": [{ "side_data_type": "DOVI configuration record" }]
+            }],
+            "format": { "format_name": "mov", "duration": "5.0" }
+        }"#;
+        let dovi = parse_ffprobe_json(dovi_json, 1000).unwrap();
+        assert_eq!(dovi.hdr_transfer, HdrTransfer::DolbyVision);
+        assert_eq!(dovi.hdr_transfer.badge(), Some("DoVi"));
+    }
+
+    #[test]
+    fn build_video_filter_selects_tonemap_or_fast_scale() {
+        let full_caps = FfmpegCapabilities {
+            version_line: "ffmpeg test".into(),
+            has_d3d11va: true,
+            has_zscale_tonemap: true,
+            has_colorspace: true,
+        };
+        let sdr_vf = build_video_filter(1920, 1080, "fast_bilinear", HdrTransfer::Sdr, &full_caps, true);
+        assert_eq!(sdr_vf, "scale=1920:1080:flags=fast_bilinear,setsar=1");
+
+        let pq_vf = build_video_filter(1920, 1080, "fast_bilinear", HdrTransfer::Pq, &full_caps, true);
+        assert!(pq_vf.contains("color_trc=smpte2084"));
+        assert!(pq_vf.contains("tonemap=tonemap=hable"));
+
+        let hlg_vf = build_video_filter(1280, 720, "bilinear", HdrTransfer::Hlg, &full_caps, true);
+        assert!(hlg_vf.contains("color_trc=arib-std-b67"));
+
+        let cs_caps = FfmpegCapabilities {
+            has_colorspace: true,
+            ..Default::default()
+        };
+        let cs_vf = build_video_filter(1280, 720, "fast_bilinear", HdrTransfer::Pq, &cs_caps, true);
+        assert!(cs_vf.contains("colorspace=all=bt709"));
+
+        let disabled_vf = build_video_filter(1280, 720, "fast_bilinear", HdrTransfer::Pq, &full_caps, false);
+        assert_eq!(disabled_vf, "scale=1280:720:flags=fast_bilinear,setsar=1");
+    }
+
+    #[test]
     fn tool_name_matching_and_quote_stripping_are_strict() {
         assert_eq!(
             normalize_tool_path_str(r#"  "C:\tools\ffmpeg.exe"  "#),
@@ -1965,9 +2423,9 @@ mod tests {
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
+                "mpeg4",
+                "-q:v",
+                "5",
             ])
             .arg(&video_path)
             .status()
@@ -2083,9 +2541,9 @@ mod tests {
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
+                "mpeg4",
+                "-q:v",
+                "5",
             ])
             .arg(&long_path)
             .status()
@@ -2120,6 +2578,83 @@ mod tests {
             "ffmpeg child PID {pid} is still alive after VideoPlayer::drop"
         );
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn integration_hdr_pq_probe_thumbnail_and_tonemap_playback() {
+        let Some(tools) = find_video_tools(None) else {
+            eprintln!("skipping HDR integration test: ffmpeg not found");
+            return;
+        };
+
+        let tmp_dir = unique_test_dir("lumeview-hdr-test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let hdr_path = tmp_dir.join("hdr_pq.mp4");
+
+        // Synthesize a 0.4s 320x180 10-bit PQ (HDR10) BT.2020 clip.
+        let status = new_hidden_command(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-nostdin",
+                "-nostats",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=0.4:size=320x180:rate=24",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high10",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&hdr_path)
+            .status();
+        let Ok(st) = status else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        if !st.success() {
+            // Some minimal ffmpeg builds lack 10-bit libx264; skip cleanly rather than fail.
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        }
+
+        let meta = probe_video(&hdr_path, &tools).unwrap();
+        assert_eq!(meta.hdr_transfer, HdrTransfer::Pq);
+        assert!(meta.is_hdr());
+
+        let thumb = decode_video_thumbnail(&hdr_path, 160, &tools).unwrap();
+        assert_eq!(thumb.size(0).width.0, 160);
+
+        let mut player =
+            VideoPlayer::open_with_options(hdr_path, tools, 320, false, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut got_frame = false;
+        while Instant::now() < deadline {
+            let upd = player.poll_frame();
+            assert!(upd.error.is_none(), "HDR playback error: {:?}", upd.error);
+            if upd.new_frame.is_some() {
+                assert_eq!(upd.frame_size, (320, 180));
+                got_frame = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(got_frame, "timed out waiting for tone-mapped HDR frame");
+        drop(player);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 

@@ -11,6 +11,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoEnginePreference {
+    /// Prefer dynamic `libmpv-2.dll` (D3D11VA + audio + native HDR) when available,
+    /// falling back seamlessly to the enhanced FFmpeg backend.
+    #[default]
+    Auto,
+    /// Always use the built-in FFmpeg rawvideo pipe backend.
+    FfmpegOnly,
+}
+
+impl VideoEnginePreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（优先 libmpv）",
+            Self::FfmpegOnly => "仅使用 FFmpeg",
+        }
+    }
+}
+
+/// Returns the per-user managed optional components root (`%LOCALAPPDATA%\LumeView\components`).
+pub fn managed_components_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    Some(base.join("LumeView").join("components"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -39,11 +67,16 @@ pub struct AppConfig {
     pub prefetch_ahead: usize,
     pub prefetch_behind: usize,
     pub video_loop: bool,
-    /// Defaults to `true` because the lightweight video backend currently runs
-    /// muted without audio-track playback dependencies.
+    /// Defaults to `true` because the lightweight FFmpeg backend is video-only;
+    /// when `libmpv` is active this controls real audio muting.
     pub video_muted: bool,
+    pub video_volume: u8,
+    pub video_engine: VideoEnginePreference,
+    pub video_hwdec: bool,
+    pub video_hdr_passthrough: bool,
     pub compare_gap: f32,
     pub ffmpeg_path: Option<String>,
+    pub mpv_path: Option<String>,
     pub file_assoc_include_raw: bool,
     pub file_assoc_include_video: bool,
     pub quick_archive_dirs: Vec<String>,
@@ -79,8 +112,13 @@ impl Default for AppConfig {
             prefetch_behind: 1,
             video_loop: true,
             video_muted: true,
+            video_volume: 80,
+            video_engine: VideoEnginePreference::Auto,
+            video_hwdec: true,
+            video_hdr_passthrough: true,
             compare_gap: 8.0,
             ffmpeg_path: None,
+            mpv_path: None,
             file_assoc_include_raw: true,
             file_assoc_include_video: false,
             quick_archive_dirs: Vec::new(),
@@ -111,6 +149,7 @@ impl AppConfig {
         self.max_cache_mb = self.max_cache_mb.clamp(64, 8192);
         self.prefetch_ahead = self.prefetch_ahead.clamp(0, 16);
         self.prefetch_behind = self.prefetch_behind.clamp(0, 8);
+        self.video_volume = self.video_volume.min(100);
         self.compare_gap = sanitize_f32(self.compare_gap, 0.0, 64.0, d.compare_gap);
         self.folder_tree_width =
             sanitize_f32(self.folder_tree_width, 160.0, 520.0, d.folder_tree_width);

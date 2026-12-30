@@ -3,7 +3,7 @@ use crate::compare::{
     CompareLayout, CompareLayoutMode, CompareSelection, CompareSyncedTileRect, CompareViewMode,
     CompareViewport, MAX_COMPARE_ZOOM, MIN_COMPARE_ZOOM, recommended_video_max_dim,
 };
-use crate::config::{AppConfig, load_favorites, save_favorites};
+use crate::config::{AppConfig, VideoEnginePreference, load_favorites, save_favorites};
 use crate::culling::{
     rename_media_with_companion, transfer_files_to_dir, write_xmp_rating,
 };
@@ -18,7 +18,14 @@ use crate::folder::{
 };
 use crate::file_assoc;
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
+use crate::mpv::{MpvOpenOptions, MpvPlayer, extract_window_hwnd, find_libmpv};
 use crate::theme::Palette;
+use crate::updater::{
+    AppReleaseInfo, ComponentKind, ComponentReleaseInfo, LocalComponentStatus, StagedAppUpdate,
+    TransferProgress, check_app_release, check_ffmpeg_release, check_mpv_release,
+    download_and_stage_app_update, install_component, launch_update_script, open_external_target,
+    probe_local_components, remove_managed_component,
+};
 use crate::video::{
     VideoMeta, VideoPlayer, VideoTools, find_video_tools, missing_video_tools_message,
 };
@@ -29,13 +36,165 @@ use gpui::{
     PathPromptOptions, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
     UniformListScrollHandle, Window,
 };
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 const VIDEO_SPEED_STEPS: &[f64] = &[0.5, 1.0, 1.5, 2.0];
 const MAX_COMPARE_ITEMS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    FileAssoc,
+    VideoComponents,
+    AboutUpdate,
+}
+
+/// Unified single-viewport video player backed by either native `libmpv-2.dll` (D3D11VA + audio +
+/// HDR passthrough) or the built-in enhanced `FFmpeg` pipe fallback.
+pub enum ActiveVideoPlayer {
+    Mpv(MpvPlayer),
+    Ffmpeg(VideoPlayer),
+}
+
+impl ActiveVideoPlayer {
+    pub fn is_mpv(&self) -> bool {
+        matches!(self, Self::Mpv(_))
+    }
+
+    pub fn supports_audio(&self) -> bool {
+        matches!(self, Self::Mpv(_))
+    }
+
+    pub fn meta(&self) -> &VideoMeta {
+        match self {
+            Self::Mpv(p) => p.meta(),
+            Self::Ffmpeg(p) => p.meta(),
+        }
+    }
+
+    pub fn position(&self) -> Duration {
+        match self {
+            Self::Mpv(p) => p.position(),
+            Self::Ffmpeg(p) => p.position(),
+        }
+    }
+
+    pub fn duration(&self) -> Duration {
+        match self {
+            Self::Mpv(p) => p.duration(),
+            Self::Ffmpeg(p) => p.duration(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Mpv(p) => p.path(),
+            Self::Ffmpeg(p) => p.path(),
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        match self {
+            Self::Mpv(p) => p.is_playing(),
+            Self::Ffmpeg(p) => p.is_playing(),
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        match self {
+            Self::Mpv(p) => p.is_ended(),
+            Self::Ffmpeg(p) => p.is_ended(),
+        }
+    }
+
+    pub fn play(&mut self) {
+        match self {
+            Self::Mpv(p) => p.play(),
+            Self::Ffmpeg(p) => p.play(),
+        }
+    }
+
+    pub fn pause(&mut self) {
+        match self {
+            Self::Mpv(p) => p.pause(),
+            Self::Ffmpeg(p) => p.pause(),
+        }
+    }
+
+    pub fn toggle_play(&mut self) -> bool {
+        match self {
+            Self::Mpv(p) => p.toggle_play(),
+            Self::Ffmpeg(p) => p.toggle_play(),
+        }
+    }
+
+    pub fn seek(&mut self, pos: Duration) {
+        match self {
+            Self::Mpv(p) => p.seek(pos),
+            Self::Ffmpeg(p) => p.seek(pos),
+        }
+    }
+
+    pub fn step_frame(&mut self, delta: i32) {
+        match self {
+            Self::Mpv(p) => p.step_frame(delta),
+            Self::Ffmpeg(p) => p.step_frame(delta),
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        match self {
+            Self::Mpv(p) => p.set_speed(speed),
+            Self::Ffmpeg(p) => p.set_speed(speed),
+        }
+    }
+
+    pub fn set_looping(&mut self, looping: bool) {
+        match self {
+            Self::Mpv(p) => p.set_looping(looping),
+            Self::Ffmpeg(p) => p.set_looping(looping),
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        if let Self::Mpv(p) = self {
+            p.set_muted(muted);
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        match self {
+            Self::Mpv(p) => p.is_muted(),
+            Self::Ffmpeg(_) => true,
+        }
+    }
+
+    pub fn set_volume(&mut self, vol: u8) {
+        if let Self::Mpv(p) = self {
+            p.set_volume(vol);
+        }
+    }
+
+    pub fn backend_label(&self) -> String {
+        match self {
+            Self::Mpv(p) => p.backend_label(),
+            Self::Ffmpeg(p) => p.backend_label().to_string(),
+        }
+    }
+
+    pub fn take_current_image(&mut self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Mpv(_) => None,
+            Self::Ffmpeg(p) => p.take_current_image(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SampledColor {
@@ -99,11 +258,13 @@ pub struct LumeView {
 
     pub show_help: bool,
     pub show_settings: bool,
+    pub settings_tab: SettingsTab,
     pub show_quick_archive: bool,
     pub rename_active: bool,
     pub rename_stem: String,
     pub rename_ext: String,
     pub show_toolbar_overflow: bool,
+    pub show_filter_overflow: bool,
     pub context_menu_pos: Option<(f32, f32)>,
     pub file_assoc_registered: bool,
     pub show_clean_mode: bool,
@@ -111,6 +272,9 @@ pub struct LumeView {
     pub is_dragging_files: bool,
 
     pub gallery_scroll_offset: f32,
+    pub gallery_selection: HashSet<PathBuf>,
+    gallery_drag_pending: Option<(usize, (f32, f32))>,
+    ole_drag_in_progress: bool,
     pub folder_tree: FolderTreeState,
     pub folder_tree_scroll_handle: UniformListScrollHandle,
     pub folder_tree_resizing: bool,
@@ -126,13 +290,32 @@ pub struct LumeView {
 
     // Single-viewport video playback state.
     pub video_tools: Option<VideoTools>,
-    pub active_video: Option<VideoPlayer>,
+    pub mpv_dll_path: Option<PathBuf>,
+    pub active_video: Option<ActiveVideoPlayer>,
     pub video_frame: Option<(Arc<RenderImage>, u32, u32)>,
     pub video_error: Option<String>,
     pub video_speed: f64,
     pub video_poll_running: bool,
     video_awaiting_frame: bool,
     video_open_seq: u64,
+
+    // On-demand Settings component detection & GitHub update state (zero startup network I/O).
+    pub component_status: LocalComponentStatus,
+    pub component_probing: bool,
+    pub app_update_checking: bool,
+    pub app_release: Option<AppReleaseInfo>,
+    pub app_update_error: Option<String>,
+    pub staged_app_update: Option<StagedAppUpdate>,
+    pub mpv_checking: bool,
+    pub mpv_release: Option<ComponentReleaseInfo>,
+    pub mpv_check_error: Option<String>,
+    pub ffmpeg_checking: bool,
+    pub ffmpeg_release: Option<ComponentReleaseInfo>,
+    pub ffmpeg_check_error: Option<String>,
+    pub active_transfer_label: Option<String>,
+    pub transfer_progress: Arc<Mutex<TransferProgress>>,
+    pub transfer_cancel: Arc<AtomicBool>,
+    transfer_poll_running: bool,
 
     // Batch multi-select & compare mode state.
     pub compare_active: bool,
@@ -178,6 +361,7 @@ impl LumeView {
             config.ffmpeg_path.as_deref(),
         );
         let video_tools = cache.video_tools();
+        let mpv_dll_path = find_libmpv(config.mpv_path.as_deref());
         let compare_looping = config.video_loop;
         let folder_tree_resize_start_width = config.folder_tree_width;
         let mut folder_tree = FolderTreeState::new();
@@ -243,11 +427,13 @@ impl LumeView {
 
             show_help: false,
             show_settings: false,
+            settings_tab: SettingsTab::General,
             show_quick_archive: false,
             rename_active: false,
             rename_stem: String::new(),
             rename_ext: String::new(),
             show_toolbar_overflow: false,
+            show_filter_overflow: false,
             context_menu_pos: None,
             file_assoc_registered,
             show_clean_mode: false,
@@ -255,6 +441,9 @@ impl LumeView {
             is_dragging_files: false,
 
             gallery_scroll_offset: 0.0,
+            gallery_selection: HashSet::new(),
+            gallery_drag_pending: None,
+            ole_drag_in_progress: false,
             folder_tree,
             folder_tree_scroll_handle: UniformListScrollHandle::new(),
             folder_tree_resizing: false,
@@ -269,6 +458,7 @@ impl LumeView {
             last_rect: (0.0, 0.0, 0.0, 0.0, 1.0),
 
             video_tools,
+            mpv_dll_path,
             active_video: None,
             video_frame: None,
             video_error: None,
@@ -276,6 +466,23 @@ impl LumeView {
             video_poll_running: false,
             video_awaiting_frame: false,
             video_open_seq: 0,
+
+            component_status: LocalComponentStatus::default(),
+            component_probing: false,
+            app_update_checking: false,
+            app_release: None,
+            app_update_error: None,
+            staged_app_update: None,
+            mpv_checking: false,
+            mpv_release: None,
+            mpv_check_error: None,
+            ffmpeg_checking: false,
+            ffmpeg_release: None,
+            ffmpeg_check_error: None,
+            active_transfer_label: None,
+            transfer_progress: Arc::new(Mutex::new(TransferProgress::default())),
+            transfer_cancel: Arc::new(AtomicBool::new(false)),
+            transfer_poll_running: false,
 
             compare_active: false,
             compare_selection: CompareSelection::new(),
@@ -392,12 +599,22 @@ impl LumeView {
     }
 
     pub fn active_video_meta(&self) -> Option<&VideoMeta> {
-        self.active_video.as_ref().map(VideoPlayer::meta)
+        self.active_video.as_ref().map(ActiveVideoPlayer::meta)
+    }
+
+    pub fn is_active_mpv(&self) -> bool {
+        self.active_video
+            .as_ref()
+            .is_some_and(ActiveVideoPlayer::is_mpv)
     }
 
     pub fn displayed_image(&self) -> Option<(Arc<RenderImage>, u32, u32)> {
-        if self.active_video.is_some() {
-            return self.video_frame.clone();
+        if let Some(player) = &self.active_video {
+            return if player.is_mpv() {
+                None
+            } else {
+                self.video_frame.clone()
+            };
         }
         if let Some(ov) = &self.transformed_override {
             return Some(ov.clone());
@@ -405,6 +622,74 @@ impl LumeView {
         self.active_image
             .as_ref()
             .map(|d| (d.render_image.clone(), d.width, d.height))
+    }
+
+    /// Logical media dimensions for zoom/pan interactions, covering images, FFmpeg, and `libmpv`.
+    pub fn displayed_dims(&self) -> Option<(u32, u32)> {
+        if let Some(ActiveVideoPlayer::Mpv(mpv)) = &self.active_video {
+            let m = mpv.meta();
+            if m.display_width > 0 && m.display_height > 0 {
+                return Some((m.display_width, m.display_height));
+            }
+            return Some((1920, 1080));
+        }
+        self.displayed_image().map(|(_, w, h)| (w, h))
+    }
+
+    /// Synchronizes the embedded `libmpv` Win32 child HWND bounds, zoom/pan, and overlay hiding.
+    pub fn sync_active_mpv_bounds(&mut self, compact_mode: bool, show_video_controls: bool) {
+        let overlay_blocking = self.compare_active
+            || self.show_settings
+            || self.show_help
+            || self.show_quick_archive
+            || self.rename_active
+            || self.show_toolbar_overflow
+            || self.show_filter_overflow
+            || self.context_menu_pos.is_some()
+            || self.is_dragging_files
+            || (compact_mode && (self.config.show_folder_tree || self.config.show_inspector));
+
+        let Some(ActiveVideoPlayer::Mpv(mpv)) = self.active_video.as_mut() else {
+            return;
+        };
+
+        let bottom_reserve = if show_video_controls { 68.0 } else { 0.0 };
+        let scale = self.device_scale.max(0.5);
+        let vw = self.viewport_size.0.max(0.0);
+        let vh = (self.viewport_size.1 - bottom_reserve).max(0.0);
+        let x = (f32::from(self.viewport_origin.x) * scale).round() as i32;
+        let y = (f32::from(self.viewport_origin.y) * scale).round() as i32;
+        let w = (vw * scale).round() as i32;
+        let h = (vh * scale).round() as i32;
+
+        let (zoom_ratio, pan_norm) = if matches!(
+            self.viewport.mode,
+            ZoomMode::AutoFit | ZoomMode::FitWindow
+        ) || vw <= 1.0
+            || vh <= 1.0
+        {
+            (1.0, (0.0, 0.0))
+        } else {
+            let m = mpv.meta();
+            let mw = m.display_width.max(1);
+            let mh = m.display_height.max(1);
+            let padding = if self.show_clean_mode { 0.0 } else { 20.0 };
+            let mut fit_vp = Viewport::default();
+            fit_vp.mode = ZoomMode::FitWindow;
+            let (_, _, _, _, fit_scale) = fit_vp.compute_rect(vw, vh, mw, mh, scale, 0.0);
+            let (_, _, _, _, cur_scale) =
+                self.viewport.compute_rect(vw, vh, mw, mh, scale, padding);
+            let ratio = if fit_scale > 1e-4 {
+                (cur_scale / fit_scale).clamp(0.1, 16.0)
+            } else {
+                1.0
+            };
+            let px = (self.viewport.pan_x / (vw * ratio.max(1.0))).clamp(-2.5, 2.5);
+            let py = (self.viewport.pan_y / (vh * ratio.max(1.0))).clamp(-2.5, 2.5);
+            (ratio, (px, py))
+        };
+
+        mpv.sync_viewport((x, y, w, h), !overlay_blocking, zoom_ratio, pan_norm);
     }
 
     pub fn update_window_title(&self, window: &mut Window) {
@@ -420,13 +705,17 @@ impl LumeView {
             let total = self.entries.len();
             let title = if let Some(player) = &self.active_video {
                 let meta = player.meta();
-                format!(
-                    "{} ({idx}/{total}) · {}×{} · {} — LumeView",
-                    entry.name,
-                    meta.display_width,
-                    meta.display_height,
-                    format_duration_short(meta.duration)
-                )
+                if meta.display_width > 0 && meta.display_height > 0 {
+                    format!(
+                        "{} ({idx}/{total}) · {}×{} · {} — LumeView",
+                        entry.name,
+                        meta.display_width,
+                        meta.display_height,
+                        format_duration_short(meta.duration)
+                    )
+                } else {
+                    format!("{} ({idx}/{total}) — LumeView", entry.name)
+                }
             } else if let Some(img) = &self.active_image {
                 format!(
                     "{} ({idx}/{total}) · {}×{} — LumeView",
@@ -581,6 +870,12 @@ impl LumeView {
             self.favorites_only = false;
             self.refresh_fav_count();
             self.entries = self.compute_filtered_entries();
+        if !self.gallery_selection.is_empty() {
+            let visible_set: HashSet<&Path> =
+                self.entries.iter().map(|e| e.path.as_path()).collect();
+            self.gallery_selection
+                .retain(|p| visible_set.contains(p.as_path()));
+        }
         }
 
         if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
@@ -897,6 +1192,12 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         self.entries = self.compute_filtered_entries();
+        if !self.gallery_selection.is_empty() {
+            let visible_set: HashSet<&Path> =
+                self.entries.iter().map(|e| e.path.as_path()).collect();
+            self.gallery_selection
+                .retain(|p| visible_set.contains(p.as_path()));
+        }
 
         if self.entries.is_empty() {
             if !self.compare_active {
@@ -1038,9 +1339,504 @@ impl LumeView {
         if self.show_settings {
             self.show_help = false;
             self.show_toolbar_overflow = false;
+            self.show_filter_overflow = false;
             self.file_assoc_registered = file_assoc::is_registered();
+            self.refresh_local_component_status(cx);
         }
         cx.notify();
+    }
+
+    pub fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        self.show_settings = true;
+        self.show_help = false;
+        self.show_toolbar_overflow = false;
+        self.show_filter_overflow = false;
+        self.file_assoc_registered = file_assoc::is_registered();
+        self.refresh_local_component_status(cx);
+        cx.notify();
+    }
+
+    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        if tab == SettingsTab::VideoComponents && !self.component_probing {
+            self.refresh_local_component_status(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_local_component_status(&mut self, cx: &mut Context<Self>) {
+        if self.component_probing {
+            return;
+        }
+        self.component_probing = true;
+        let ff_ov = self.config.ffmpeg_path.clone();
+        let mpv_ov = self.config.mpv_path.clone();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { probe_local_components(ff_ov.as_deref(), mpv_ov.as_deref()) })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                t.component_probing = false;
+                t.mpv_dll_path = status.mpv_path.clone();
+                t.video_tools = status.ffmpeg_tools.clone();
+                t.cache.set_video_tools(status.ffmpeg_tools.clone());
+                t.component_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_video_engine(
+        &mut self,
+        engine: VideoEnginePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.video_engine == engine {
+            return;
+        }
+        self.config.video_engine = engine;
+        self.config.save();
+        self.show_toast(format!("视频引擎: {}", engine.label()), cx);
+        self.reload_active_video_if_any(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_video_hwdec(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.video_hwdec = !self.config.video_hwdec;
+        self.config.save();
+        self.show_toast(
+            if self.config.video_hwdec {
+                "硬件解码 (D3D11VA): 开"
+            } else {
+                "硬件解码 (D3D11VA): 关"
+            },
+            cx,
+        );
+        self.reload_active_video_if_any(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_video_hdr_passthrough(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.video_hdr_passthrough = !self.config.video_hdr_passthrough;
+        self.config.save();
+        self.show_toast(
+            if self.config.video_hdr_passthrough {
+                "libmpv HDR 原生直通: 开"
+            } else {
+                "libmpv HDR 原生直通: 关（统一映射 SDR）"
+            },
+            cx,
+        );
+        self.reload_active_video_if_any(window, cx);
+        cx.notify();
+    }
+
+    fn reload_active_video_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.current_index {
+            if self.entries.get(idx).is_some_and(ImageEntry::is_video) && !self.compare_active {
+                self.select_index(idx, window, cx);
+            }
+        }
+    }
+
+    pub fn pick_mpv_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 libmpv-2.dll 或所在目录".into()),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(chosen) = paths.into_iter().next() {
+                    let chosen_str = chosen.to_string_lossy().into_owned();
+                    let _ = weak_win.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.config.mpv_path = Some(chosen_str);
+                            this.config.save();
+                            this.reload_mpv_tool(window, cx);
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_mpv_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.mpv_path = None;
+        self.config.save();
+        self.reload_mpv_tool(window, cx);
+    }
+
+    fn reload_mpv_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let found = find_libmpv(self.config.mpv_path.as_deref());
+        self.mpv_dll_path = found.clone();
+        self.refresh_local_component_status(cx);
+        if let Some(p) = found {
+            self.show_toast(format!("已检测到 libmpv: {}", p.display()), cx);
+            self.reload_active_video_if_any(window, cx);
+        } else {
+            self.show_toast("未在指定路径或托管目录中找到 libmpv-2.dll", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn check_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.app_update_checking {
+            return;
+        }
+        self.app_update_checking = true;
+        self.app_update_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_app_release().map_err(|e| format!("{e:#}")) })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                t.app_update_checking = false;
+                match res {
+                    Ok(info) => {
+                        let msg = if info.is_newer {
+                            format!("发现新版本 {}！", info.tag_name)
+                        } else {
+                            format!("当前已是最新版本 ({})", info.tag_name)
+                        };
+                        t.app_release = Some(info);
+                        t.app_update_error = None;
+                        t.show_toast(msg, cx);
+                    }
+                    Err(e) => {
+                        t.app_update_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_component_update(&mut self, kind: ComponentKind, cx: &mut Context<Self>) {
+        match kind {
+            ComponentKind::Mpv => {
+                if self.mpv_checking {
+                    return;
+                }
+                self.mpv_checking = true;
+                self.mpv_check_error = None;
+            }
+            ComponentKind::Ffmpeg => {
+                if self.ffmpeg_checking {
+                    return;
+                }
+                self.ffmpeg_checking = true;
+                self.ffmpeg_check_error = None;
+            }
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match kind {
+                        ComponentKind::Mpv => check_mpv_release().map_err(|e| format!("{e:#}")),
+                        ComponentKind::Ffmpeg => {
+                            check_ffmpeg_release().map_err(|e| format!("{e:#}"))
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                match kind {
+                    ComponentKind::Mpv => {
+                        t.mpv_checking = false;
+                        match res {
+                            Ok(info) => {
+                                let up_to_date = t
+                                    .component_status
+                                    .mpv_managed
+                                    .as_ref()
+                                    .is_some_and(|m| m.tag == info.tag_name && m.asset_name == info.asset_name);
+                                let msg = if up_to_date {
+                                    format!("libmpv 已是最新版本 ({})", info.tag_name)
+                                } else {
+                                    format!("检测到 libmpv 构建版本 {}", info.tag_name)
+                                };
+                                t.mpv_release = Some(info);
+                                t.mpv_check_error = None;
+                                t.show_toast(msg, cx);
+                            }
+                            Err(e) => t.mpv_check_error = Some(e),
+                        }
+                    }
+                    ComponentKind::Ffmpeg => {
+                        t.ffmpeg_checking = false;
+                        match res {
+                            Ok(info) => {
+                                let up_to_date = t
+                                    .component_status
+                                    .ffmpeg_managed
+                                    .as_ref()
+                                    .is_some_and(|m| m.tag == info.tag_name && m.asset_name == info.asset_name);
+                                let msg = if up_to_date {
+                                    format!("FFmpeg 已是最新版本 ({})", info.tag_name)
+                                } else {
+                                    format!("检测到 FFmpeg 构建版本 {}", info.tag_name)
+                                };
+                                t.ffmpeg_release = Some(info);
+                                t.ffmpeg_check_error = None;
+                                t.show_toast(msg, cx);
+                            }
+                            Err(e) => t.ffmpeg_check_error = Some(e),
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_component_install(
+        &mut self,
+        kind: ComponentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_transfer_label.is_some() {
+            self.show_toast("已有下载任务进行中，请稍候或先取消", cx);
+            return;
+        }
+        // Release active video handles first so Windows never locks libmpv-2.dll / ffmpeg.exe.
+        self.clear_active_video(window, cx);
+        self.release_all_compare_resources(window, cx);
+
+        let cached_rel = match kind {
+            ComponentKind::Mpv => self.mpv_release.clone(),
+            ComponentKind::Ffmpeg => self.ffmpeg_release.clone(),
+        };
+        self.active_transfer_label = Some(format!("正在安装 {}", kind.display_name()));
+        {
+            let mut g = self.transfer_progress.lock();
+            g.stage = format!("正在获取 {} 最新版本信息…", kind.display_name());
+            g.downloaded = 0;
+            g.total = 0;
+        }
+        self.transfer_cancel.store(false, AtomicOrdering::Relaxed);
+        self.ensure_transfer_poll_loop(window, cx);
+
+        let progress = Arc::clone(&self.transfer_progress);
+        let cancel = Arc::clone(&self.transfer_cancel);
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let release = match cached_rel {
+                        Some(r) => r,
+                        None => match kind {
+                            ComponentKind::Mpv => check_mpv_release()?,
+                            ComponentKind::Ffmpeg => check_ffmpeg_release()?,
+                        },
+                    };
+                    let installed = install_component(&release, &progress, &cancel)?;
+                    Ok::<(ComponentReleaseInfo, PathBuf), anyhow::Error>((release, installed))
+                })
+                .await
+                .map_err(|e| format!("{e:#}"));
+
+            let _ = weak_win.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |t, cx| {
+                    t.active_transfer_label = None;
+                    match res {
+                        Ok((rel, _path)) => {
+                            match kind {
+                                ComponentKind::Mpv => {
+                                    t.mpv_release = Some(rel);
+                                    t.mpv_check_error = None;
+                                    t.mpv_dll_path = find_libmpv(t.config.mpv_path.as_deref());
+                                }
+                                ComponentKind::Ffmpeg => {
+                                    t.ffmpeg_release = Some(rel);
+                                    t.ffmpeg_check_error = None;
+                                    let tools = find_video_tools(t.config.ffmpeg_path.as_deref());
+                                    t.video_tools = tools.clone();
+                                    t.cache.set_video_tools(tools);
+                                }
+                            }
+                            t.refresh_local_component_status(cx);
+                            t.show_toast(format!("{} 安装完成，已生效！", kind.display_name()), cx);
+                            t.reload_active_video_if_any(window, cx);
+                        }
+                        Err(e) => {
+                            match kind {
+                                ComponentKind::Mpv => t.mpv_check_error = Some(e.clone()),
+                                ComponentKind::Ffmpeg => t.ffmpeg_check_error = Some(e.clone()),
+                            }
+                            t.show_toast(format!("{} 安装未完成: {e}", kind.display_name()), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn remove_managed_component_ui(
+        &mut self,
+        kind: ComponentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_active_video(window, cx);
+        self.release_all_compare_resources(window, cx);
+        match remove_managed_component(kind) {
+            Ok(()) => {
+                self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
+                let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
+                self.video_tools = tools.clone();
+                self.cache.set_video_tools(tools);
+                self.refresh_local_component_status(cx);
+                self.show_toast(format!("已清理托管的 {}", kind.display_name()), cx);
+            }
+            Err(e) => {
+                self.show_toast(format!("{e:#}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn start_app_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_transfer_label.is_some() {
+            self.show_toast("已有下载任务进行中，请稍候或先取消", cx);
+            return;
+        }
+        let Some(rel) = self.app_release.clone() else {
+            self.check_app_update(cx);
+            return;
+        };
+        self.active_transfer_label = Some(format!("正在下载 LumeView {}", rel.tag_name));
+        self.staged_app_update = None;
+        self.app_update_error = None;
+        {
+            let mut g = self.transfer_progress.lock();
+            g.stage = format!("准备下载 {}…", rel.tag_name);
+            g.downloaded = 0;
+            g.total = rel.asset_size;
+        }
+        self.transfer_cancel.store(false, AtomicOrdering::Relaxed);
+        self.ensure_transfer_poll_loop(window, cx);
+
+        let progress = Arc::clone(&self.transfer_progress);
+        let cancel = Arc::clone(&self.transfer_cancel);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    download_and_stage_app_update(&rel, &progress, &cancel)
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                t.active_transfer_label = None;
+                match res {
+                    Ok(staged) => {
+                        let msg = match &staged {
+                            StagedAppUpdate::ReadyToRestart { .. } => {
+                                "新版本已校验就绪，点击「立即替换并重启」生效"
+                            }
+                            StagedAppUpdate::ManualFolder { .. } => {
+                                "当前程序目录只读，新版本已解压至临时目录"
+                            }
+                        };
+                        t.staged_app_update = Some(staged);
+                        t.show_toast(msg, cx);
+                    }
+                    Err(e) => {
+                        t.app_update_error = Some(e.clone());
+                        t.show_toast(format!("更新下载失败: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn apply_staged_app_update(&mut self, cx: &mut Context<Self>) {
+        let Some(staged) = self.staged_app_update.clone() else {
+            return;
+        };
+        match staged {
+            StagedAppUpdate::ReadyToRestart { script_path } => {
+                match launch_update_script(&script_path) {
+                    Ok(()) => {
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("启动替换脚本失败: {e:#}"), cx);
+                    }
+                }
+            }
+            StagedAppUpdate::ManualFolder { folder_path } => {
+                let _ = open_external_target(&folder_path.to_string_lossy());
+            }
+        }
+    }
+
+    pub fn cancel_active_transfer(&mut self, cx: &mut Context<Self>) {
+        self.transfer_cancel.store(true, AtomicOrdering::Relaxed);
+        self.show_toast("正在取消下载…", cx);
+        cx.notify();
+    }
+
+    pub fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = open_external_target(url) {
+            self.show_toast(format!("{e:#}"), cx);
+        }
+    }
+
+    fn ensure_transfer_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transfer_poll_running {
+            return;
+        }
+        self.transfer_poll_running = true;
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let mut keep = false;
+                let res = weak_win.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |t, cx| {
+                        keep = t.active_transfer_label.is_some();
+                        if !keep {
+                            t.transfer_poll_running = false;
+                        }
+                        cx.notify();
+                    });
+                });
+                if res.is_err() || !keep {
+                    let _ = this.update(cx, |t, _| {
+                        t.transfer_poll_running = false;
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn toggle_toolbar_overflow(&mut self, cx: &mut Context<Self>) {
@@ -1048,6 +1844,18 @@ impl LumeView {
         if self.show_toolbar_overflow {
             self.show_help = false;
             self.show_settings = false;
+            self.show_filter_overflow = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_filter_overflow(&mut self, cx: &mut Context<Self>) {
+        self.show_filter_overflow = !self.show_filter_overflow;
+        if self.show_filter_overflow {
+            self.show_help = false;
+            self.show_settings = false;
+            self.show_toolbar_overflow = false;
+            self.context_menu_pos = None;
         }
         cx.notify();
     }
@@ -1659,6 +2467,7 @@ impl LumeView {
         let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
         self.video_tools = tools.clone();
         self.cache.set_video_tools(tools.clone());
+        self.refresh_local_component_status(cx);
         if let Some(t) = tools {
             self.show_toast(format!("已检测到 FFmpeg: {}", t.ffmpeg.display()), cx);
             if let Some(idx) = self.current_index {
@@ -1745,10 +2554,20 @@ impl LumeView {
                 self.compare_wipe_dragging = false;
                 changed = true;
             }
+            self.gallery_drag_pending = None;
             if changed {
                 cx.notify();
             }
             return;
+        }
+        if let Some((drag_idx, (sx, sy))) = self.gallery_drag_pending {
+            let dx = f32::from(event.position.x) - sx;
+            let dy = f32::from(event.position.y) - sy;
+            if dx.hypot(dy) >= 6.0 {
+                self.gallery_drag_pending = None;
+                self.begin_gallery_ole_drag(drag_idx, window, cx);
+                return;
+            }
         }
         if self.folder_tree_resizing {
             self.handle_tree_resize_move(event, window, cx);
@@ -1790,6 +2609,7 @@ impl LumeView {
             self.compare_wipe_dragging = false;
             changed = true;
         }
+        self.gallery_drag_pending = None;
         if changed {
             cx.notify();
         }
@@ -1907,48 +2727,107 @@ impl LumeView {
             self.clear_active_video(window, cx);
             self.video_open_seq = self.video_open_seq.wrapping_add(1);
             let open_seq = self.video_open_seq;
-            if let Some(tools) = self.video_tools.clone() {
-                self.loading_active = true;
-                let max_dim = recommended_video_max_dim(1);
-                let looping = self.config.video_loop;
-                let weak_win = window.window_handle();
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { VideoPlayer::open(target_path, tools, max_dim, looping) })
-                        .await;
-                    let _ = weak_win.update(cx, |_, window, cx| {
-                        let _ = this.update(cx, |t, cx| {
-                            if t.video_open_seq != open_seq {
-                                drop(res);
-                                return;
+
+            // 1. Prefer dynamic `libmpv-2.dll` (zero-copy D3D11VA + audio + native HDR) when enabled.
+            let mut mpv_fallback_reason: Option<String> = None;
+            let try_mpv = self.config.video_engine == VideoEnginePreference::Auto
+                && !self.compare_active;
+            if try_mpv {
+                if let Some(dll_path) = self.mpv_dll_path.clone() {
+                    if let Some(parent_hwnd) = extract_window_hwnd(window) {
+                        let opts = MpvOpenOptions {
+                            looping: self.config.video_loop,
+                            muted: self.config.video_muted,
+                            volume: self.config.video_volume,
+                            speed: self.video_speed,
+                            hwdec: self.config.video_hwdec,
+                            hdr_passthrough: self.config.video_hdr_passthrough,
+                        };
+                        match MpvPlayer::open(target_path.clone(), &dll_path, parent_hwnd, opts) {
+                            Ok(mpv) => {
+                                self.loading_active = false;
+                                self.active_video = Some(ActiveVideoPlayer::Mpv(mpv));
+                                let compact = self.last_window_width < 780.0;
+                                let show_bar = !self.show_clean_mode;
+                                self.sync_active_mpv_bounds(compact, show_bar);
+                                self.ensure_video_poll_loop(window, cx);
                             }
-                            t.loading_active = false;
-                            match res {
-                                Ok(mut player) => {
-                                    player.set_speed(t.video_speed);
-                                    if t.compare_active {
-                                        player.pause();
-                                    } else {
-                                        t.video_awaiting_frame = true;
+                            Err(err) => {
+                                mpv_fallback_reason = Some(format!("{err:#}"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback to enhanced FFmpeg (D3D11VA + HDR→SDR tone-mapping) when libmpv unavailable.
+            if self.active_video.is_none() {
+                if let Some(tools) = self.video_tools.clone() {
+                    if let Some(reason) = mpv_fallback_reason {
+                        self.show_toast(format!("libmpv 启动失败，已回退 FFmpeg: {reason}"), cx);
+                    }
+                    self.loading_active = true;
+                    let vp_longest = (self.viewport_size.0.max(self.viewport_size.1)
+                        * self.device_scale)
+                        .round() as u32;
+                    let max_dim = if vp_longest >= 480 {
+                        vp_longest.clamp(960, 2560)
+                    } else {
+                        recommended_video_max_dim(1)
+                    };
+                    let looping = self.config.video_loop;
+                    let hwdec = self.config.video_hwdec;
+                    let weak_win = window.window_handle();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                VideoPlayer::open_with_options(
+                                    target_path,
+                                    tools,
+                                    max_dim,
+                                    looping,
+                                    hwdec,
+                                )
+                            })
+                            .await;
+                        let _ = weak_win.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |t, cx| {
+                                if t.video_open_seq != open_seq {
+                                    drop(res);
+                                    return;
+                                }
+                                t.loading_active = false;
+                                match res {
+                                    Ok(mut player) => {
+                                        player.set_speed(t.video_speed);
+                                        if t.compare_active {
+                                            player.pause();
+                                        } else {
+                                            t.video_awaiting_frame = true;
+                                        }
+                                        t.active_video = Some(ActiveVideoPlayer::Ffmpeg(player));
+                                        t.update_window_title(window);
+                                        if !t.compare_active {
+                                            t.ensure_video_poll_loop(window, cx);
+                                        }
                                     }
-                                    t.active_video = Some(player);
-                                    if !t.compare_active {
-                                        t.ensure_video_poll_loop(window, cx);
+                                    Err(err) => {
+                                        t.video_error = Some(format!("{err:#}"));
                                     }
                                 }
-                                Err(err) => {
-                                    t.video_error = Some(format!("{err:#}"));
-                                }
-                            }
-                            cx.notify();
+                                cx.notify();
+                            });
                         });
-                    });
-                })
-                .detach();
-            } else {
-                self.loading_active = false;
-                self.video_error = Some(missing_video_tools_message().to_string());
+                    })
+                    .detach();
+                } else {
+                    self.loading_active = false;
+                    self.video_error = Some(
+                        mpv_fallback_reason
+                            .unwrap_or_else(|| missing_video_tools_message().to_string()),
+                    );
+                }
             }
         } else {
             self.video_open_seq = self.video_open_seq.wrapping_add(1);
@@ -2154,45 +3033,69 @@ impl LumeView {
             self.video_awaiting_frame = false;
             return false;
         };
-        let poll = player.poll_frame();
-        let mut changed = false;
 
-        if let Some(new_img) = poll.new_frame {
-            let (w, h) = poll.frame_size;
-            if let Some((old, _, _)) = self.video_frame.replace((Arc::clone(&new_img), w, h)) {
-                if !Arc::ptr_eq(&old, &new_img)
-                    && !poll.dropped_images.iter().any(|d| Arc::ptr_eq(d, &old))
-                {
-                    cx.drop_image(old, Some(window));
+        match player {
+            ActiveVideoPlayer::Mpv(mpv) => {
+                let prev_dims = (mpv.meta().display_width, mpv.meta().display_height);
+                let upd = mpv.poll();
+                let new_dims = (mpv.meta().display_width, mpv.meta().display_height);
+                if new_dims != prev_dims && new_dims.0 > 0 {
+                    self.update_window_title(window);
                 }
-            }
-            for dropped in poll.dropped_images {
-                if !Arc::ptr_eq(&dropped, &new_img) {
-                    cx.drop_image(dropped, Some(window));
+                if upd.eof {
+                    self.video_awaiting_frame = false;
                 }
-            }
-            self.video_awaiting_frame = false;
-            self.video_error = None;
-            changed = true;
-        } else {
-            let cur_img = self.video_frame.as_ref().map(|(img, _, _)| img);
-            for dropped in poll.dropped_images {
-                if cur_img.is_none_or(|c| !Arc::ptr_eq(c, &dropped)) {
-                    cx.drop_image(dropped, Some(window));
+                if let Some(err) = upd.error {
+                    self.video_awaiting_frame = false;
+                    self.video_error = Some(err);
+                    return true;
                 }
+                upd.changed
             }
-        }
+            ActiveVideoPlayer::Ffmpeg(ff) => {
+                let poll = ff.poll_frame();
+                let mut changed = false;
 
-        if poll.eof {
-            self.video_awaiting_frame = false;
-            changed = true;
+                if let Some(new_img) = poll.new_frame {
+                    let (w, h) = poll.frame_size;
+                    if let Some((old, _, _)) =
+                        self.video_frame.replace((Arc::clone(&new_img), w, h))
+                    {
+                        if !Arc::ptr_eq(&old, &new_img)
+                            && !poll.dropped_images.iter().any(|d| Arc::ptr_eq(d, &old))
+                        {
+                            cx.drop_image(old, Some(window));
+                        }
+                    }
+                    for dropped in poll.dropped_images {
+                        if !Arc::ptr_eq(&dropped, &new_img) {
+                            cx.drop_image(dropped, Some(window));
+                        }
+                    }
+                    self.video_awaiting_frame = false;
+                    self.video_error = None;
+                    changed = true;
+                } else {
+                    let cur_img = self.video_frame.as_ref().map(|(img, _, _)| img);
+                    for dropped in poll.dropped_images {
+                        if cur_img.is_none_or(|c| !Arc::ptr_eq(c, &dropped)) {
+                            cx.drop_image(dropped, Some(window));
+                        }
+                    }
+                }
+
+                if poll.eof {
+                    self.video_awaiting_frame = false;
+                    changed = true;
+                }
+                if let Some(err) = poll.error {
+                    self.video_awaiting_frame = false;
+                    self.video_error = Some(err);
+                    changed = true;
+                }
+                changed
+            }
         }
-        if let Some(err) = poll.error {
-            self.video_awaiting_frame = false;
-            self.video_error = Some(err);
-            changed = true;
-        }
-        changed
     }
 
     fn ensure_video_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2291,7 +3194,7 @@ impl LumeView {
         if !ratio.is_finite() {
             return;
         }
-        let Some(dur) = self.active_video.as_ref().map(VideoPlayer::duration) else {
+        let Some(dur) = self.active_video.as_ref().map(ActiveVideoPlayer::duration) else {
             return;
         };
         if dur.is_zero() {
@@ -2358,12 +3261,247 @@ impl LumeView {
     }
 
     pub fn video_toggle_muted_hint(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = self.active_video.as_mut() {
+            if player.supports_audio() {
+                let next_muted = !player.is_muted();
+                player.set_muted(next_muted);
+                self.config.video_muted = next_muted;
+                self.config.save();
+                self.show_toast(
+                    if next_muted {
+                        "已静音"
+                    } else {
+                        "已开启声音"
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
         self.config.video_muted = true;
-        self.show_toast("当前轻量视频后端为纯画面静音播放（不输出音频）", cx);
+        self.show_toast("FFmpeg 兜底模式为静音播放；安装 libmpv 组件即可启用原声与 HDR", cx);
         cx.notify();
     }
 
-    // ---- Batch multi-select & compare mode ----
+    pub fn video_step_volume(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = (self.config.video_volume as i32 + delta).clamp(0, 100) as u8;
+        self.config.video_volume = next;
+        if next > 0 && self.config.video_muted {
+            self.config.video_muted = false;
+        }
+        self.config.save();
+        if let Some(player) = self.active_video.as_mut() {
+            if player.supports_audio() {
+                player.set_volume(next);
+                player.set_muted(self.config.video_muted);
+            }
+        }
+        self.show_toast(format!("音量: {next}%"), cx);
+        cx.notify();
+    }
+
+    // ---- Batch multi-select, native drag-out & compare mode ----
+
+    pub fn gallery_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.compare_active || self.entries.is_empty() {
+            return;
+        }
+        self.gallery_selection.clear();
+        for e in &self.entries {
+            self.gallery_selection.insert(e.path.clone());
+        }
+        self.show_toast(
+            format!(
+                "已全选 {} 项（拖动任意缩略图到桌面或文件夹：同盘移动 / 跨盘复制）",
+                self.gallery_selection.len()
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn clear_gallery_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.gallery_selection.is_empty() {
+            self.gallery_selection.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn handle_gallery_thumb_mouse_down(
+        &mut self,
+        index: usize,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left
+            || self.compare_active
+            || self.ole_drag_in_progress
+            || event.modifiers.control
+            || event.modifiers.shift
+            || index >= self.entries.len()
+        {
+            return;
+        }
+        self.gallery_drag_pending = Some((
+            index,
+            (f32::from(event.position.x), f32::from(event.position.y)),
+        ));
+    }
+
+    fn begin_gallery_ole_drag(
+        &mut self,
+        drag_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ole_drag_in_progress || self.compare_active || drag_idx >= self.entries.len() {
+            return;
+        }
+        let clicked_path = &self.entries[drag_idx].path;
+        let drag_entries: Vec<&ImageEntry> = if self.gallery_selection.contains(clicked_path) {
+            self.entries
+                .iter()
+                .filter(|e| self.gallery_selection.contains(&e.path))
+                .collect()
+        } else {
+            vec![&self.entries[drag_idx]]
+        };
+
+        let mut drag_paths: Vec<PathBuf> = Vec::with_capacity(drag_entries.len() * 2);
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(drag_entries.len() * 2);
+        let pair_raw = self.config.pair_raw_jpg;
+        for e in drag_entries {
+            if seen.insert(e.path.clone()) {
+                drag_paths.push(e.path.clone());
+            }
+            if pair_raw {
+                if let Some(raw) = &e.companion_raw {
+                    if raw.exists() && seen.insert(raw.clone()) {
+                        drag_paths.push(raw.clone());
+                    }
+                }
+            }
+        }
+        if drag_paths.is_empty() {
+            return;
+        }
+
+        // Release active video handle before OLE drag so same-volume Move won't fail with sharing violation.
+        let paused_video_path = self
+            .active_video
+            .as_ref()
+            .map(|p| p.path().to_path_buf())
+            .filter(|vp| seen.contains(vp));
+        if paused_video_path.is_some() {
+            self.clear_active_video(window, cx);
+        }
+
+        self.ole_drag_in_progress = true;
+        let weak_win = window.window_handle();
+        let drag_dir = self.current_dir.clone();
+        // Run synchronous OLE DoDragDrop inside a foreground async task so no GPUI Entity
+        // borrow is held while Windows pumps its modal drag message loop on the STA UI thread.
+        cx.spawn(async move |this, cx| {
+            let drag_res = crate::drag_out::drag_files_out(&drag_paths);
+            let mut need_delayed_recheck = false;
+
+            let _ = weak_win.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |t, cx| {
+                    t.ole_drag_in_progress = false;
+                    match drag_res {
+                        Ok(crate::drag_out::DragOutOutcome::Dropped { effect }) => {
+                            let moved = t.reconcile_moved_paths(&drag_paths, window, cx);
+                            if moved > 0 {
+                                t.show_toast(format!("已移动 {moved} 个文件"), cx);
+                            } else if effect == 1 {
+                                t.show_toast(format!("已复制 {} 个文件", drag_paths.len()), cx);
+                            } else {
+                                // Windows Explorer may complete an optimized shell move asynchronously.
+                                need_delayed_recheck = true;
+                            }
+                        }
+                        Ok(crate::drag_out::DragOutOutcome::Cancelled) => {}
+                        Err(e) => {
+                            t.show_toast(format!("拖出文件失败: {e:#}"), cx);
+                        }
+                    }
+                    // Restore video playback if we paused it for drag and it wasn't moved away.
+                    if let Some(vp) = &paused_video_path {
+                        if vp.exists() && t.active_video.is_none() {
+                            if let Some(idx) = t.entries.iter().position(|e| e.path == *vp) {
+                                t.select_index(idx, window, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+
+            if need_delayed_recheck {
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = weak_win.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |t, cx| {
+                        let moved = t.reconcile_moved_paths(&drag_paths, window, cx);
+                        if moved > 0 {
+                            t.show_toast(format!("已移动 {moved} 个文件"), cx);
+                        } else if let Some(dir) = drag_dir.filter(|d| t.current_dir.as_ref() == Some(d))
+                        {
+                            let cur = t.current_entry().map(|e| e.path.clone());
+                            t.load_directory_async(dir, cur, false, window, cx);
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reconcile_moved_paths(
+        &mut self,
+        drag_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let missing: HashSet<PathBuf> = drag_paths
+            .iter()
+            .filter(|p| !p.exists())
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return 0;
+        }
+
+        let old_idx = self.current_index.unwrap_or(0);
+        let cur_path = self.current_entry().map(|e| e.path.clone());
+        let cur_moved = cur_path.as_ref().is_some_and(|p| missing.contains(p));
+
+        for p in &missing {
+            let dropped = self.cache.remove_path(p);
+            for img in dropped {
+                cx.drop_image(img, Some(window));
+            }
+            self.gallery_selection.remove(p);
+            self.compare_selection.remove(p);
+        }
+
+        self.all_entries.retain(|e| !missing.contains(&e.path));
+        attach_raw_companions(&mut self.all_entries);
+        self.ext_summary = summarize_extensions(&self.all_entries);
+        self.refresh_fav_count();
+
+        let preserve = if cur_moved { None } else { cur_path };
+        self.apply_entries_filter(preserve, window, cx);
+        if cur_moved && !self.entries.is_empty() {
+            let next_idx = old_idx.min(self.entries.len() - 1);
+            self.select_index(next_idx, window, cx);
+        }
+        self.folder_tree.refresh();
+        missing.len()
+    }
 
     pub fn gallery_click_entry(
         &mut self,
@@ -2376,6 +3514,76 @@ impl LumeView {
             return;
         }
         let target = self.entries[index].path.clone();
+
+        // In normal (non-compare) mode: unlimited Explorer-style Ctrl / Shift selection for drag-out!
+        if !self.compare_active {
+            if modifiers.control && !modifiers.shift {
+                if self.gallery_selection.is_empty() {
+                    if let Some(cur) = self.current_entry().map(|e| e.path.clone()) {
+                        if cur != target {
+                            self.gallery_selection.insert(cur);
+                        }
+                    }
+                }
+                if !self.gallery_selection.remove(&target) {
+                    self.gallery_selection.insert(target.clone());
+                }
+                self.selection_anchor = Some(target);
+                if self.gallery_selection.is_empty() {
+                    self.show_toast("已取消多选", cx);
+                } else {
+                    self.show_toast(
+                        format!(
+                            "已选 {} 项（拖动缩略图到桌面/文件夹：同盘移动 / 跨盘复制）",
+                            self.gallery_selection.len()
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            } else if modifiers.shift {
+                let anchor = self
+                    .selection_anchor
+                    .clone()
+                    .or_else(|| self.current_entry().map(|e| e.path.clone()))
+                    .unwrap_or_else(|| target.clone());
+                let a_idx = self
+                    .entries
+                    .iter()
+                    .position(|e| e.path == anchor)
+                    .unwrap_or(index);
+                let (start, end) = if a_idx <= index {
+                    (a_idx, index)
+                } else {
+                    (index, a_idx)
+                };
+                if !modifiers.control {
+                    self.gallery_selection.clear();
+                }
+                for entry in &self.entries[start..=end] {
+                    self.gallery_selection.insert(entry.path.clone());
+                }
+                if self.selection_anchor.is_none() {
+                    self.selection_anchor = Some(target);
+                }
+                self.show_toast(
+                    format!(
+                        "已选 {} 项（拖动缩略图到桌面/文件夹：同盘移动 / 跨盘复制）",
+                        self.gallery_selection.len()
+                    ),
+                    cx,
+                );
+                cx.notify();
+                return;
+            } else {
+                self.gallery_selection.clear();
+                self.selection_anchor = Some(target);
+                self.select_index(index, window, cx);
+                return;
+            }
+        }
+
         if modifiers.control {
             if self.compare_selection.contains(&target) {
                 self.compare_selection.remove(&target);
@@ -2529,6 +3737,17 @@ impl LumeView {
         if self.compare_active {
             self.exit_compare_mode(window, cx);
             return;
+        }
+        if self.compare_selection.is_empty() && !self.gallery_selection.is_empty() {
+            for e in &self.entries {
+                if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
+                    break;
+                }
+                if self.gallery_selection.contains(&e.path) {
+                    self.compare_selection.add(e.path.clone());
+                }
+            }
+            self.gallery_selection.clear();
         }
         if self.compare_selection.is_empty() && !self.entries.is_empty() {
             let idx = self.current_index.unwrap_or(0).min(self.entries.len() - 1);
@@ -2704,14 +3923,20 @@ impl LumeView {
                     if let Some(tools) = self.video_tools.clone() {
                         let open_path = path.clone();
                         let looping = self.compare_looping;
+                        let hwdec = self.config.video_hwdec;
                         let weak_win = window.window_handle();
                         self.compare_opening_videos.insert(path.clone());
                         cx.spawn(async move |this, cx| {
                             let res = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    let opened =
-                                        VideoPlayer::open(open_path.clone(), tools, max_dim, looping);
+                                    let opened = VideoPlayer::open_with_options(
+                                        open_path.clone(),
+                                        tools,
+                                        max_dim,
+                                        looping,
+                                        hwdec,
+                                    );
                                     (open_path, opened)
                                 })
                                 .await;
@@ -3552,7 +4777,7 @@ impl LumeView {
     }
 
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
-        let Some((_, w, h)) = self.displayed_image() else {
+        let Some((w, h)) = self.displayed_dims() else {
             return;
         };
         let (vw, vh) = self.viewport_size;
@@ -3575,7 +4800,7 @@ impl LumeView {
             return;
         }
 
-        let Some((_, w, h)) = self.displayed_image() else {
+        let Some((w, h)) = self.displayed_dims() else {
             return;
         };
         let (vw, vh) = self.viewport_size;
@@ -3973,6 +5198,9 @@ impl LumeView {
             "escape" if plain => {
                 if self.context_menu_pos.take().is_some() {
                     cx.notify();
+                } else if self.show_filter_overflow {
+                    self.show_filter_overflow = false;
+                    cx.notify();
                 } else if self.show_toolbar_overflow {
                     self.show_toolbar_overflow = false;
                     cx.notify();
@@ -3986,6 +5214,8 @@ impl LumeView {
                     self.toggle_color_picker(cx);
                 } else if self.compare_active {
                     self.exit_compare_mode(window, cx);
+                } else if !self.gallery_selection.is_empty() {
+                    self.clear_gallery_selection(cx);
                 } else if self.expected_fullscreen || window.is_fullscreen() {
                     self.expected_fullscreen = false;
                     self.show_clean_mode = false;
@@ -4034,6 +5264,10 @@ impl LumeView {
             }
             "o" if ctrl && !shift && !alt => {
                 self.open_file_dialog(window, cx);
+                return;
+            }
+            "a" if ctrl && !shift && !alt && !self.compare_active => {
+                self.gallery_select_all(cx);
                 return;
             }
             "s" if ctrl && !shift && !alt => {
@@ -4310,7 +5544,7 @@ impl LumeView {
                 cx.notify();
                 return;
             }
-            if let Some((_, w, h)) = self.displayed_image() {
+            if let Some((w, h)) = self.displayed_dims() {
                 if matches!(self.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
                     self.dragging = false;
                     cx.notify();
@@ -4385,7 +5619,7 @@ impl LumeView {
             return;
         }
 
-        let Some((_, w, h)) = self.displayed_image() else {
+        let Some((w, h)) = self.displayed_dims() else {
             return;
         };
         let (vw, vh) = self.viewport_size;
@@ -4445,6 +5679,9 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         self.is_dragging_files = false;
+        if self.ole_drag_in_progress {
+            return;
+        }
         let dropped: Vec<PathBuf> = paths.paths().to_vec();
         self.open_paths(dropped, window, cx);
     }

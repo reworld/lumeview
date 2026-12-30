@@ -14,7 +14,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 /// Supported video extensions (lowercase, without leading dot).
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "mts", "m2ts",
-    "3gp", "ogv",
+    "3gp", "ogv", "mxf", "f4v", "asf", "vob", "rmvb",
 ];
 
 /// Supported camera RAW extensions (lowercase, without leading dot).

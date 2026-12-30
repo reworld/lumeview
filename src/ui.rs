@@ -1,9 +1,14 @@
-use crate::app::LumeView;
+use crate::app::{LumeView, SettingsTab};
 use crate::compare::format_compare_time;
+use crate::config::VideoEnginePreference;
 use crate::folder::{MediaFilter, SortBy, format_file_size};
 use crate::folder_tree::FolderSortBy;
 use crate::icons;
 use crate::theme::{CheckerMode, Palette, ThemeMode};
+use crate::updater::{
+    APP_RELEASES_URL, APP_REPO_URL, APP_VERSION, ComponentKind, FFMPEG_RELEASES_URL,
+    MPV_RELEASES_URL, StagedAppUpdate,
+};
 use crate::viewport::ZoomMode;
 use gpui::{
     BorderStyle, Bounds, Context, Corners, CursorStyle, Div, Edges, ElementId, ExternalPaths,
@@ -397,8 +402,19 @@ pub fn render_root(
     };
     let show_overflow_menu =
         show_chrome && this.config.show_toolbar && this.show_toolbar_overflow && !tb_overflow.is_empty();
+    let show_filter_bar = show_chrome && !this.all_entries.is_empty();
+    let filter_layout = if show_filter_bar {
+        compute_filter_bar_overflow(this, win_w)
+    } else {
+        FilterBarLayout::default()
+    };
+    let show_filter_menu =
+        show_filter_bar && this.show_filter_overflow && filter_layout.has_overflow();
+    let gallery_visible = show_chrome && this.config.show_gallery && !this.entries.is_empty();
+    let filter_popup_bottom = 24.0 + if gallery_visible { 82.0 } else { 0.0 } + 30.0 + 4.0;
     let show_single_video_bar =
         !this.compare_active && is_video && this.active_video.is_some();
+    this.sync_active_mpv_bounds(compact_mode, show_single_video_bar);
     let show_single_anim_bar =
         !this.compare_active && is_anim_img && this.active_image.is_some();
     let show_compact_touch_bar = compact_mode
@@ -618,10 +634,10 @@ pub fn render_root(
                     },
                 ),
         )
-        .when(show_chrome && !this.all_entries.is_empty(), |el| {
-            el.child(render_filter_sort_bar(this, p, cx))
+        .when(show_filter_bar, |el| {
+            el.child(render_filter_sort_bar(this, &filter_layout, p, cx))
         })
-        .when(show_chrome && this.config.show_gallery && !this.entries.is_empty(), |el| {
+        .when(gallery_visible, |el| {
             el.child(render_gallery_strip(this, win_w, compact_mode, p, liquid_glass, cx))
         })
         .when(show_chrome, |el| {
@@ -631,6 +647,17 @@ pub fn render_root(
             el.child(render_toolbar_overflow_menu(
                 tb_overflow,
                 tb_left_offset,
+                win_h,
+                p,
+                cx,
+            ))
+        })
+        .when(show_filter_menu, |el| {
+            el.child(render_filter_overflow_menu(
+                this,
+                &filter_layout,
+                filter_popup_bottom,
+                win_w,
                 win_h,
                 p,
                 cx,
@@ -1622,6 +1649,7 @@ fn render_viewport_canvas(
     let frame_idx = this.current_frame;
     let grayscale = this.grayscale;
     let is_video = this.is_active_video();
+    let is_mpv = this.is_active_mpv();
     let has_alpha = !is_video
         && this
             .active_image
@@ -1631,10 +1659,16 @@ fn render_viewport_canvas(
     let viewport = this.viewport;
     let device_scale = this.device_scale;
     let padding = this.canvas_padding();
-    let loading = this.loading_active || (is_video && this.active_video.is_some() && displayed.is_none() && this.video_error.is_none());
+    let loading = this.loading_active
+        || (is_video
+            && !is_mpv
+            && this.active_video.is_some()
+            && displayed.is_none()
+            && this.video_error.is_none());
     let img_err = this.load_error.clone();
     let vid_err = this.video_error.clone();
     let show_edge_nav = !compact_mode
+        && !is_mpv
         && this.entries.len() > 1
         && !this.dragging
         && !this.color_picker_active;
@@ -1696,6 +1730,10 @@ fn render_viewport_canvas(
                         }
                         if let Some(rect) = new_rect {
                             this.last_rect = rect;
+                        }
+                        if this.is_active_mpv() {
+                            let show_bar = !this.compare_active && this.active_video.is_some();
+                            this.sync_active_mpv_bounds(compact_mode, show_bar);
                         }
                     });
                     bounds
@@ -1766,7 +1804,10 @@ fn render_viewport_canvas(
             )
         })
         .when_some(vid_err, |el, msg| {
-            let missing_ffmpeg = msg.to_ascii_lowercase().contains("ffmpeg");
+            let missing_engine = {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("ffmpeg") || lower.contains("libmpv") || msg.contains("未找到视频引擎")
+            };
             el.child(
                 div()
                     .absolute()
@@ -1780,7 +1821,7 @@ fn render_viewport_canvas(
                             .relative()
                             .max_w(px(500.0))
                             .p(px(22.0))
-                            .border_color(if missing_ffmpeg {
+                            .border_color(if missing_engine {
                                 p.warning
                             } else {
                                 p.danger_hover
@@ -1814,13 +1855,13 @@ fn render_viewport_canvas(
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if missing_ffmpeg {
+                                            .text_color(if missing_engine {
                                                 p.warning
                                             } else {
                                                 p.danger_hover
                                             })
-                                            .child(if missing_ffmpeg {
-                                                "未检测到 FFmpeg / FFprobe"
+                                            .child(if missing_engine {
+                                                "未检测到视频播放组件"
                                             } else {
                                                 "视频加载失败"
                                             }),
@@ -1831,8 +1872,32 @@ fn render_viewport_canvas(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .gap(px(8.0))
                                     .pt(px(4.0))
+                                    .when(missing_engine, |el| {
+                                        el.child(
+                                            div()
+                                                .id("vid-err-install")
+                                                .h(px(28.0))
+                                                .px(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(p.accent)
+                                                .text_color(p.accent_text)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|t, _, _, cx| {
+                                                    t.open_settings_tab(
+                                                        SettingsTab::VideoComponents,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("前往设置安装组件"),
+                                        )
+                                    })
                                     .child(glass_pill_btn(
                                         "vid-err-open",
                                         "打开其他文件",
@@ -2108,18 +2173,24 @@ fn render_video_controls(
     let speed_text = format_speed_label(this.video_speed);
     let looping = this.config.video_loop;
     let has_audio = meta.has_audio;
-    let muted = this.config.video_muted;
+    let supports_audio = player.supports_audio();
+    let muted = player.is_muted();
+    let volume = this.config.video_volume;
+    let hdr_badge = meta.hdr_transfer.badge();
+    let engine_tag = if player.is_mpv() { "mpv" } else { "FF" };
     let audio_label = if !has_audio {
-        "无音轨"
+        "无音轨".to_string()
+    } else if !supports_audio {
+        "静音 (FF)".to_string()
     } else if muted {
-        "有音轨 · 静音"
+        "静音".to_string()
     } else {
-        "有音轨"
+        format!("音量 {volume}%")
     };
 
     div()
         .absolute()
-        .bottom(px(16.0))
+        .bottom(px(12.0))
         .left(px(16.0))
         .right(px(16.0))
         .flex()
@@ -2128,7 +2199,7 @@ fn render_video_controls(
             glass_bar_surface(div(), p, liquid_glass, 999.0, false, true)
                 .id("video-control-pill")
                 .relative()
-                .max_w(px(780.0))
+                .max_w(px(840.0))
                 .w_full()
                 .h(px(46.0))
                 .px(px(12.0))
@@ -2192,6 +2263,37 @@ fn render_video_controls(
                         .text_color(p.text_muted)
                         .child(time_text),
                 )
+                .when_some(hdr_badge, |el, badge| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xd97706))
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .flex()
+                            .items_center()
+                            .child(badge),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(5.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .flex()
+                        .items_center()
+                        .child(engine_tag),
+                )
                 .child(
                     div()
                         .id("vc-speed")
@@ -2220,16 +2322,60 @@ fn render_video_controls(
                     liquid_glass,
                     cx.listener(|t, _, w, cx| t.video_toggle_loop(w, cx)),
                 ))
+                .when(supports_audio && has_audio, |el| {
+                    el.child(
+                        div()
+                            .id("vc-vol-down")
+                            .flex_none()
+                            .w(px(22.0))
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                            .on_click(cx.listener(|t, _, _, cx| t.video_step_volume(-10, cx)))
+                            .child("−"),
+                    )
+                })
                 .child(glass_pill_btn_accent(
                     "vc-audio",
                     audio_label,
-                    has_audio && !muted,
+                    supports_audio && has_audio && !muted,
                     true,
                     p,
-                    if has_audio { p.warning } else { p.text_dim },
+                    if supports_audio && has_audio && !muted {
+                        p.accent
+                    } else if has_audio {
+                        p.warning
+                    } else {
+                        p.text_dim
+                    },
                     liquid_glass,
                     cx.listener(|t, _, _, cx| t.video_toggle_muted_hint(cx)),
-                )),
+                ))
+                .when(supports_audio && has_audio, |el| {
+                    el.child(
+                        div()
+                            .id("vc-vol-up")
+                            .flex_none()
+                            .w(px(22.0))
+                            .h(px(24.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                            .on_click(cx.listener(|t, _, _, cx| t.video_step_volume(10, cx)))
+                            .child("+"),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -2935,30 +3081,296 @@ fn filter_chip(
         .child(label.into())
 }
 
-fn render_filter_sort_bar(
-    this: &LumeView,
-    p: Palette,
-    cx: &mut Context<LumeView>,
-) -> impl IntoElement {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterSection {
+    Scope,
+    Ext,
+}
+
+#[derive(Clone)]
+enum FilterBarAction {
+    MediaScope(MediaFilter),
+    ToggleShowRaw,
+    ToggleFavOnly,
+    ExportFavs,
+    WriteFavXmp,
+    ToggleArchive,
+    ExtFilter(Option<String>),
+}
+
+impl FilterBarAction {
+    fn run(self, t: &mut LumeView, w: &mut Window, cx: &mut Context<LumeView>) -> bool {
+        match self {
+            Self::MediaScope(f) => {
+                t.set_media_filter(f, w, cx);
+                false
+            }
+            Self::ToggleShowRaw => {
+                t.toggle_show_raw(w, cx);
+                false
+            }
+            Self::ToggleFavOnly => {
+                t.toggle_favorites_only(w, cx);
+                false
+            }
+            Self::ExportFavs => {
+                t.export_favorites_to_folder(w, cx);
+                true
+            }
+            Self::WriteFavXmp => {
+                t.write_favorites_xmp(cx);
+                true
+            }
+            Self::ToggleArchive => {
+                t.toggle_quick_archive(cx);
+                true
+            }
+            Self::ExtFilter(ext) => {
+                t.set_ext_filter(ext, w, cx);
+                false
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FilterBarItem {
+    id: ElementId,
+    label: String,
+    active: bool,
+    sep_before: bool,
+    est_w: f32,
+    section: FilterSection,
+    action: FilterBarAction,
+}
+
+#[derive(Default)]
+struct FilterBarLayout {
+    inline: Vec<FilterBarItem>,
+    overflow: Vec<FilterBarItem>,
+    compact_sort: bool,
+    popup_left: f32,
+}
+
+impl FilterBarLayout {
+    fn has_overflow(&self) -> bool {
+        !self.overflow.is_empty() || self.compact_sort
+    }
+
+    fn overflow_has_active(&self) -> bool {
+        self.overflow.iter().any(|it| it.active)
+    }
+
+    fn overflow_count(&self) -> usize {
+        self.overflow.len() + if self.compact_sort { 1 } else { 0 }
+    }
+}
+
+fn approx_chip_width(label: &str) -> f32 {
+    let mut w = 16.0_f32;
+    for ch in label.chars() {
+        w += if ch.is_ascii() { 6.8 } else { 12.2 };
+    }
+    w
+}
+
+fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> FilterBarLayout {
     let cur_filter = this.config.media_filter;
     let show_raw = this.effective_show_raw();
     let has_raw = this.dir_has_raw;
     let fav_only = this.favorites_only;
     let fav_count = this.current_dir_fav_count;
-    let cur_ext = this.ext_filter.clone();
-    let cur_sort = this.config.sort_by;
-    let sort_desc = this.config.sort_desc;
+    let cur_ext = &this.ext_filter;
     let ext_items = &this.ext_summary;
 
-    let scope_btn = |id: &'static str, f: MediaFilter| {
-        let active = cur_ext.is_none() && cur_filter == f;
-        filter_chip(
+    let mut items: Vec<FilterBarItem> = Vec::with_capacity(12 + ext_items.len());
+    let mut push_item = |id: ElementId,
+                         label: String,
+                         active: bool,
+                         sep_before: bool,
+                         section: FilterSection,
+                         action: FilterBarAction| {
+        let est_w = approx_chip_width(&label) + 4.0;
+        items.push(FilterBarItem {
             id,
-            f.label(),
+            label,
             active,
-            p,
-            cx.listener(move |t, _, w, cx| t.set_media_filter(f, w, cx)),
-        )
+            sep_before,
+            est_w,
+            section,
+            action,
+        });
+    };
+
+    push_item(
+        "flt-all".into(),
+        MediaFilter::All.label().to_string(),
+        cur_ext.is_none() && cur_filter == MediaFilter::All,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::MediaScope(MediaFilter::All),
+    );
+    push_item(
+        "flt-img".into(),
+        MediaFilter::ImagesOnly.label().to_string(),
+        cur_ext.is_none() && cur_filter == MediaFilter::ImagesOnly,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::MediaScope(MediaFilter::ImagesOnly),
+    );
+    push_item(
+        "flt-raw".into(),
+        MediaFilter::RawOnly.label().to_string(),
+        cur_ext.is_none() && cur_filter == MediaFilter::RawOnly,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::MediaScope(MediaFilter::RawOnly),
+    );
+    push_item(
+        "flt-vid".into(),
+        MediaFilter::VideosOnly.label().to_string(),
+        cur_ext.is_none() && cur_filter == MediaFilter::VideosOnly,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::MediaScope(MediaFilter::VideosOnly),
+    );
+    if has_raw || show_raw {
+        push_item(
+            "flt-show-raw".into(),
+            "含RAW".to_string(),
+            show_raw,
+            false,
+            FilterSection::Scope,
+            FilterBarAction::ToggleShowRaw,
+        );
+    }
+    push_item(
+        "flt-fav".into(),
+        if fav_count > 0 {
+            format!("★ 仅收藏 {fav_count}")
+        } else {
+            "★ 仅收藏".to_string()
+        },
+        fav_only,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::ToggleFavOnly,
+    );
+    push_item(
+        "flt-archive".into(),
+        "归档".to_string(),
+        this.show_quick_archive,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::ToggleArchive,
+    );
+    if fav_count > 0 {
+        push_item(
+            "flt-fav-export".into(),
+            "导出收藏".to_string(),
+            false,
+            false,
+            FilterSection::Scope,
+            FilterBarAction::ExportFavs,
+        );
+        push_item(
+            "flt-fav-xmp".into(),
+            "写XMP".to_string(),
+            false,
+            false,
+            FilterSection::Scope,
+            FilterBarAction::WriteFavXmp,
+        );
+    }
+    if ext_items.len() > 1 {
+        push_item(
+            "ext-all".into(),
+            "全部格式".to_string(),
+            cur_ext.is_none(),
+            true,
+            FilterSection::Ext,
+            FilterBarAction::ExtFilter(None),
+        );
+        for (idx, (ext, cnt)) in ext_items.iter().enumerate() {
+            push_item(
+                ElementId::named_usize("ext-chip", idx),
+                format!("{} {cnt}", ext.to_ascii_uppercase()),
+                cur_ext.as_deref() == Some(ext.as_str()),
+                false,
+                FilterSection::Ext,
+                FilterBarAction::ExtFilter(Some(ext.clone())),
+            );
+        }
+    }
+
+    let compact_sort = window_w < 860.0;
+    let sort_w = if compact_sort { 84.0 } else { 236.0 };
+    let sel_w = if !this.compare_active && !this.gallery_selection.is_empty() {
+        90.0
+    } else {
+        0.0
+    };
+    let avail = (window_w - 24.0 - sort_w - sel_w).max(80.0);
+
+    let total_w: f32 = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| it.est_w + if i > 0 && it.sep_before { 13.0 } else { 0.0 })
+        .sum();
+
+    if !compact_sort && total_w <= avail {
+        return FilterBarLayout {
+            inline: items,
+            overflow: Vec::new(),
+            compact_sort: false,
+            popup_left: 10.0,
+        };
+    }
+
+    let overflow_btn_w = 52.0;
+    let budget = (avail - overflow_btn_w).max(0.0);
+    let mut used = 0.0;
+    let mut inline = Vec::new();
+    let mut overflow = Vec::new();
+    let mut spilling = false;
+
+    for it in items {
+        let sep_w = if !inline.is_empty() && it.sep_before {
+            13.0
+        } else {
+            0.0
+        };
+        let need = sep_w + it.est_w;
+        if !spilling && used + need <= budget {
+            used += need;
+            inline.push(it);
+        } else {
+            spilling = true;
+            overflow.push(it);
+        }
+    }
+
+    let popup_left = (10.0 + used).clamp(8.0, (window_w - 332.0).max(8.0));
+    FilterBarLayout {
+        inline,
+        overflow,
+        compact_sort,
+        popup_left,
+    }
+}
+
+fn render_filter_sort_bar(
+    this: &LumeView,
+    layout: &FilterBarLayout,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let cur_sort = this.config.sort_by;
+    let sort_desc = this.config.sort_desc;
+    let sel_count = if !this.compare_active {
+        this.gallery_selection.len()
+    } else {
+        0
     };
 
     let sort_btn = |id: &'static str, s: SortBy, base_label: &'static str| {
@@ -2977,6 +3389,162 @@ fn render_filter_sort_bar(
         )
     };
 
+    let mut left_row = div()
+        .id("filter-bar-inline")
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .overflow_hidden();
+
+    for (idx, it) in layout.inline.iter().enumerate() {
+        if idx > 0 && it.sep_before {
+            left_row = left_row.child(sep(p));
+        }
+        let action = it.action.clone();
+        left_row = left_row.child(filter_chip(
+            it.id.clone(),
+            it.label.clone(),
+            it.active,
+            p,
+            cx.listener(move |t, _, w, cx| {
+                let _ = action.clone().run(t, w, cx);
+            }),
+        ));
+    }
+
+    if layout.has_overflow() {
+        let open = this.show_filter_overflow;
+        let has_active = layout.overflow_has_active();
+        let cnt = layout.overflow_count();
+        left_row = left_row.child(
+            div()
+                .id("flt-overflow-btn")
+                .flex_none()
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(4.0))
+                .bg(if open || has_active {
+                    p.surface_active
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if open || has_active {
+                    p.accent
+                } else {
+                    p.border
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if open || has_active {
+                    p.accent
+                } else {
+                    p.text_muted
+                })
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                .on_click(cx.listener(|t, _, _, cx| {
+                    cx.stop_propagation();
+                    t.toggle_filter_overflow(cx);
+                }))
+                .child(if open {
+                    "▲ 收起".to_string()
+                } else {
+                    format!("▾ +{cnt}")
+                }),
+        );
+    }
+
+    let right_sort = if layout.compact_sort {
+        let label = format!(
+            "{} {}",
+            cur_sort.label(),
+            if sort_desc { "↓" } else { "↑" }
+        );
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .when(sel_count > 0, |el| {
+                el.child(
+                    div()
+                        .id("flt-sel-clear")
+                        .flex_none()
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(p.accent_bg)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|t, _, _, cx| t.clear_gallery_selection(cx)))
+                        .child(format!("已选 {sel_count} ×")),
+                )
+            })
+            .child(filter_chip(
+                "srt-compact",
+                label,
+                true,
+                p,
+                cx.listener(move |t, _, w, cx| t.set_sort(cur_sort, w, cx)),
+            ))
+    } else {
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(sel_count > 0, |el| {
+                el.child(
+                    div()
+                        .id("flt-sel-clear")
+                        .flex_none()
+                        .mr(px(6.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(p.accent_bg)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|t, _, _, cx| t.clear_gallery_selection(cx)))
+                        .child(format!("已选 {sel_count} 项 ×")),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .pr(px(2.0))
+                    .text_xs()
+                    .text_color(p.text_dim)
+                    .child("排序:"),
+            )
+            .child(sort_btn("srt-name", SortBy::Name, "名称"))
+            .child(sort_btn("srt-time", SortBy::Modified, "时间"))
+            .child(sort_btn("srt-size", SortBy::Size, "大小"))
+            .child(sort_btn("srt-type", SortBy::Extension, "类型"))
+    };
+
     div()
         .id("filter-sort-bar")
         .h(px(30.0))
@@ -2992,107 +3560,190 @@ fn render_filter_sort_bar(
         .border_t_1()
         .border_color(p.border)
         .overflow_hidden()
-        .child(
-            div()
-                .id("filter-bar-scroll")
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .overflow_x_scroll()
-                .child(scope_btn("flt-all", MediaFilter::All))
-                .child(scope_btn("flt-img", MediaFilter::ImagesOnly))
-                .child(scope_btn("flt-raw", MediaFilter::RawOnly))
-                .child(scope_btn("flt-vid", MediaFilter::VideosOnly))
-                .when(has_raw || show_raw, |el| {
-                    el.child(filter_chip(
-                        "flt-show-raw",
-                        "含RAW",
-                        show_raw,
-                        p,
-                        cx.listener(|t, _, w, cx| t.toggle_show_raw(w, cx)),
-                    ))
-                })
-                .child(filter_chip(
-                    "flt-fav",
-                    if fav_count > 0 {
-                        format!("★ 仅收藏 {fav_count}")
-                    } else {
-                        "★ 仅收藏".to_string()
-                    },
-                    fav_only,
-                    p,
-                    cx.listener(|t, _, w, cx| t.toggle_favorites_only(w, cx)),
-                ))
-                .when(fav_count > 0, |el| {
-                    el.child(filter_chip(
-                        "flt-fav-export",
-                        "导出收藏",
-                        false,
-                        p,
-                        cx.listener(|t, _, w, cx| t.export_favorites_to_folder(w, cx)),
-                    ))
-                    .child(filter_chip(
-                        "flt-fav-xmp",
-                        "写XMP",
-                        false,
-                        p,
-                        cx.listener(|t, _, _, cx| t.write_favorites_xmp(cx)),
-                    ))
-                })
-                .child(filter_chip(
-                    "flt-archive",
-                    "归档",
-                    this.show_quick_archive,
-                    p,
-                    cx.listener(|t, _, _, cx| t.toggle_quick_archive(cx)),
-                ))
-                .when(ext_items.len() > 1, |el| {
-                    el.child(sep(p))
-                        .child(filter_chip(
-                            "ext-all",
-                            "全部格式",
-                            cur_ext.is_none(),
-                            p,
-                            cx.listener(|t, _, w, cx| t.set_ext_filter(None, w, cx)),
-                        ))
-                        .children(ext_items.iter().enumerate().map(|(idx, (ext, cnt))| {
-                            let active = cur_ext.as_deref() == Some(ext.as_str());
-                            let label = format!("{} {cnt}", ext.to_ascii_uppercase());
-                            let ext_for_click = ext.clone();
-                            filter_chip(
-                                ElementId::named_usize("ext-chip", idx),
-                                label,
-                                active,
-                                p,
-                                cx.listener(move |t, _, w, cx| {
-                                    t.set_ext_filter(Some(ext_for_click.clone()), w, cx);
-                                }),
-                            )
-                        }))
-                }),
+        .child(left_row)
+        .child(right_sort)
+}
+
+fn render_filter_overflow_menu(
+    this: &LumeView,
+    layout: &FilterBarLayout,
+    bottom_offset: f32,
+    win_w: f32,
+    win_h: f32,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let scope_items: Vec<FilterBarItem> = layout
+        .overflow
+        .iter()
+        .filter(|it| it.section == FilterSection::Scope)
+        .cloned()
+        .collect();
+    let ext_items: Vec<FilterBarItem> = layout
+        .overflow
+        .iter()
+        .filter(|it| it.section == FilterSection::Ext)
+        .cloned()
+        .collect();
+    let cur_sort = this.config.sort_by;
+    let sort_desc = this.config.sort_desc;
+    let card_w = (win_w - 16.0).clamp(220.0, 324.0);
+    let left_px = layout.popup_left.clamp(8.0, (win_w - card_w - 8.0).max(8.0));
+
+    let make_chip = |prefix: &'static str, idx: usize, it: FilterBarItem| {
+        let action = it.action.clone();
+        let active = it.active;
+        let label = if active {
+            format!("✓ {}", it.label)
+        } else {
+            it.label
+        };
+        filter_chip(
+            ElementId::named_usize(prefix, idx),
+            label,
+            active,
+            p,
+            cx.listener(move |t, _, w, cx| {
+                cx.stop_propagation();
+                let should_close = action.clone().run(t, w, cx);
+                if should_close {
+                    t.show_filter_overflow = false;
+                }
+                cx.notify();
+            }),
         )
+    };
+
+    let sort_chip = |id: &'static str, s: SortBy, base: &'static str| {
+        let active = cur_sort == s;
+        let label = if active {
+            format!("{base} {}", if sort_desc { "↓" } else { "↑" })
+        } else {
+            base.to_string()
+        };
+        filter_chip(
+            id,
+            label,
+            active,
+            p,
+            cx.listener(move |t, _, w, cx| {
+                cx.stop_propagation();
+                t.set_sort(s, w, cx);
+            }),
+        )
+    };
+
+    div()
+        .id("flt-overflow-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.show_filter_overflow = false;
+            cx.notify();
+        }))
         .child(
             div()
-                .flex_none()
+                .id("flt-overflow-card")
+                .absolute()
+                .bottom(px(bottom_offset))
+                .left(px(left_px))
+                .w(px(card_w))
+                .max_h(px((win_h - bottom_offset - 48.0).max(120.0)))
+                .overflow_y_scroll()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .pr(px(2.0))
-                        .text_xs()
-                        .text_color(p.text_dim)
-                        .child("排序:"),
-                )
-                .child(sort_btn("srt-name", SortBy::Name, "名称"))
-                .child(sort_btn("srt-time", SortBy::Modified, "时间"))
-                .child(sort_btn("srt-size", SortBy::Size, "大小"))
-                .child(sort_btn("srt-type", SortBy::Extension, "类型")),
+                .flex_col()
+                .gap(px(10.0))
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .when(!scope_items.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_dim)
+                                    .child("筛选与操作"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(
+                                        scope_items
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, it)| make_chip("flt-ov-sc", i, it)),
+                                    ),
+                            ),
+                    )
+                })
+                .when(!ext_items.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_dim)
+                                    .child("按格式筛选"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(
+                                        ext_items
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, it)| make_chip("flt-ov-ex", i, it)),
+                                    ),
+                            ),
+                    )
+                })
+                .when(layout.compact_sort, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_dim)
+                                    .child("排序方式"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .child(sort_chip("flt-ov-sn", SortBy::Name, "名称"))
+                                    .child(sort_chip("flt-ov-st", SortBy::Modified, "时间"))
+                                    .child(sort_chip("flt-ov-ss", SortBy::Size, "大小"))
+                                    .child(sort_chip("flt-ov-se", SortBy::Extension, "类型")),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -3101,16 +3752,35 @@ fn render_settings_overlay(
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let registered = this.file_assoc_registered;
-    let inc_raw = this.config.file_assoc_include_raw;
-    let inc_vid = this.config.file_assoc_include_video;
-    let ffmpeg_ok = this.video_tools.is_some();
-    let cur_interval = this.config.slideshow_interval_secs;
-    let cur_cache = this.config.max_cache_mb;
-    let wrap_around = this.config.wrap_around;
-    let show_tree = this.config.show_folder_tree;
-    let video_loop = this.config.video_loop;
-    let pair_raw_jpg = this.config.pair_raw_jpg;
+    let tab = this.settings_tab;
+    let tab_btn = |id: &'static str, target: SettingsTab, label: &'static str| {
+        let active = tab == target;
+        div()
+            .id(id)
+            .px(px(11.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(if active { p.surface_active } else { rgba(0x00000000) })
+            .border_1()
+            .border_color(if active { p.accent } else { rgba(0x00000000) })
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active { p.accent } else { p.text_muted })
+            .cursor_pointer()
+            .hover(move |s| {
+                if active {
+                    s.bg(p.surface_active)
+                } else {
+                    s.bg(p.surface_hover).text_color(p.text)
+                }
+            })
+            .on_click(cx.listener(move |t, _, _, cx| t.set_settings_tab(target, cx)))
+            .child(label)
+    };
 
     div()
         .id("settings-backdrop")
@@ -3130,17 +3800,17 @@ fn render_settings_overlay(
         .child(
             div()
                 .id("settings-modal-card")
-                .max_w(px(560.0))
+                .max_w(px(650.0))
                 .w_full()
                 .max_h_full()
-                .p(px(20.0))
+                .p(px(18.0))
                 .rounded(px(10.0))
                 .bg(p.panel_bg)
                 .border_1()
                 .border_color(p.border)
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(12.0))
                 .overflow_hidden()
                 .occlude()
                 .on_click(|_, _, cx| cx.stop_propagation())
@@ -3178,6 +3848,19 @@ fn render_settings_overlay(
                                 .child("关闭 (Esc)"),
                         ),
                 )
+                // Clean 4-tab bar
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(tab_btn("stab-gen", SettingsTab::General, "浏览与性能"))
+                        .child(tab_btn("stab-assoc", SettingsTab::FileAssoc, "文件关联"))
+                        .child(tab_btn("stab-vid", SettingsTab::VideoComponents, "视频与组件"))
+                        .child(tab_btn("stab-upd", SettingsTab::AboutUpdate, "关于与更新")),
+                )
                 .child(
                     div()
                         .id("settings-scroll")
@@ -3186,286 +3869,1081 @@ fn render_settings_overlay(
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .gap(px(14.0))
-                        // Default Image Viewer Association Section
+                        .gap(px(12.0))
+                        .child(match tab {
+                            SettingsTab::General => {
+                                render_settings_tab_general(this, p, cx).into_any_element()
+                            }
+                            SettingsTab::FileAssoc => {
+                                render_settings_tab_file_assoc(this, p, cx).into_any_element()
+                            }
+                            SettingsTab::VideoComponents => {
+                                render_settings_tab_video_components(this, p, cx).into_any_element()
+                            }
+                            SettingsTab::AboutUpdate => {
+                                render_settings_tab_about_update(this, p, cx).into_any_element()
+                            }
+                        }),
+                ),
+        )
+}
+
+fn settings_card(p: Palette) -> Div {
+    div()
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .flex_col()
+        .gap(px(9.0))
+}
+
+fn settings_action_btn(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    primary: bool,
+    enabled: bool,
+    p: Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let bg = if !enabled {
+        p.chrome_bg
+    } else if primary {
+        p.accent
+    } else {
+        p.chrome_bg
+    };
+    let fg = if !enabled {
+        p.text_dim
+    } else if primary {
+        p.accent_text
+    } else {
+        p.text
+    };
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(if primary && enabled { p.accent } else { p.border })
+        .text_xs()
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(fg)
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| {
+                    if primary {
+                        s.bg(p.accent).opacity(0.9)
+                    } else {
+                        s.bg(p.surface_hover)
+                    }
+                })
+                .on_click(on_click)
+        })
+        .child(label.into())
+}
+
+fn render_transfer_banner(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> Option<impl IntoElement> {
+    let label = this.active_transfer_label.clone()?;
+    let prog = this.transfer_progress.lock().clone();
+    let ratio = prog.ratio();
+    let bytes_text = if prog.total > 0 {
+        format!(
+            "{} / {} ({:.0}%)",
+            format_file_size(prog.downloaded),
+            format_file_size(prog.total),
+            ratio * 100.0
+        )
+    } else if prog.downloaded > 0 {
+        format!("已下载 {}", format_file_size(prog.downloaded))
+    } else {
+        String::new()
+    };
+
+    Some(
+        div()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(p.accent_bg)
+            .border_1()
+            .border_color(p.accent)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(format!("{label} · {}", prog.stage)),
+                    )
+                    .child(
+                        div()
+                            .id("set-cancel-xfer")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(p.chrome_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.danger_hover)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .on_click(cx.listener(|t, _, _, cx| t.cancel_active_transfer(cx)))
+                            .child("取消"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.0))
+                    .rounded(px(3.0))
+                    .bg(p.chrome_bg)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ratio.max(0.03)))
+                            .bg(p.accent),
+                    ),
+            )
+            .when(!bytes_text.is_empty(), |el| {
+                el.child(div().text_xs().text_color(p.text_muted).child(bytes_text))
+            }),
+    )
+}
+
+fn render_settings_tab_general(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let cur_interval = this.config.slideshow_interval_secs;
+    let cur_cache = this.config.max_cache_mb;
+    let wrap_around = this.config.wrap_around;
+    let show_tree = this.config.show_folder_tree;
+    let video_loop = this.config.video_loop;
+    let pair_raw_jpg = this.config.pair_raw_jpg;
+
+    settings_card(p)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.accent)
+                .child("浏览与性能"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(filter_chip(
+                    "set-tree",
+                    if show_tree {
+                        "✓ 显示侧边目录树"
+                    } else {
+                        "○ 显示侧边目录树"
+                    },
+                    show_tree,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_default_folder_tree(cx)),
+                ))
+                .child(filter_chip(
+                    "set-wrap",
+                    if wrap_around {
+                        "✓ 首尾循环翻页"
+                    } else {
+                        "○ 首尾循环翻页"
+                    },
+                    wrap_around,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_wrap_around(cx)),
+                ))
+                .child(filter_chip(
+                    "set-vloop",
+                    if video_loop {
+                        "✓ 视频循环播放"
+                    } else {
+                        "○ 视频循环播放"
+                    },
+                    video_loop,
+                    p,
+                    cx.listener(|t, _, w, cx| t.video_toggle_loop(w, cx)),
+                ))
+                .child(filter_chip(
+                    "set-pair-raw",
+                    if pair_raw_jpg {
+                        "✓ 联动同名 RAW（删/导/归档/改名）"
+                    } else {
+                        "○ 联动同名 RAW"
+                    },
+                    pair_raw_jpg,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_pair_raw_jpg(cx)),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("幻灯片间隔:"),
+                )
+                .children([1.0_f32, 2.0, 3.0, 5.0, 10.0].into_iter().map(|s| {
+                    let active = (cur_interval - s).abs() < 0.1;
+                    filter_chip(
+                        ElementId::named_usize("set-slide", s as usize),
+                        format!("{s:.0}s"),
+                        active,
+                        p,
+                        cx.listener(move |t, _, _, cx| t.set_slideshow_interval(s, cx)),
+                    )
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("内存缓存上限:"),
+                )
+                .children([256usize, 512, 1024, 2048].into_iter().map(|mb| {
+                    filter_chip(
+                        ElementId::named_usize("set-cache", mb),
+                        format!("{mb} MB"),
+                        cur_cache == mb,
+                        p,
+                        cx.listener(move |t, _, _, cx| t.set_max_cache_mb(mb, cx)),
+                    )
+                })),
+        )
+}
+
+fn render_settings_tab_file_assoc(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let registered = this.file_assoc_registered;
+    let inc_raw = this.config.file_assoc_include_raw;
+    let inc_vid = this.config.file_assoc_include_video;
+
+    settings_card(p)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent)
+                        .child("系统默认图片打开方式 (Windows)"),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(if registered { p.accent_bg } else { p.chrome_bg })
+                        .text_xs()
+                        .text_color(if registered { p.success } else { p.text_dim })
+                        .child(if registered { "已注册" } else { "未注册" }),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child("仅写入当前用户注册表 (HKCU)，无需管理员权限。Windows 10/11 需在系统“默认应用”页面中确认将 LumeView 设为默认。"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(filter_chip(
+                    "set-assoc-raw",
+                    if inc_raw {
+                        "✓ 包含 RAW 格式"
+                    } else {
+                        "○ 包含 RAW 格式"
+                    },
+                    inc_raw,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_file_assoc_raw(cx)),
+                ))
+                .child(filter_chip(
+                    "set-assoc-vid",
+                    if inc_vid {
+                        "✓ 包含视频格式"
+                    } else {
+                        "○ 包含视频格式"
+                    },
+                    inc_vid,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_file_assoc_video(cx)),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(settings_action_btn(
+                    "set-reg-open",
+                    "注册并打开默认应用设置",
+                    true,
+                    true,
+                    p,
+                    cx.listener(|t, _, _, cx| t.register_default_app(true, cx)),
+                ))
+                .child(settings_action_btn(
+                    "set-open-only",
+                    "仅打开系统设置",
+                    false,
+                    true,
+                    p,
+                    cx.listener(|t, _, _, cx| t.open_default_apps_settings(cx)),
+                ))
+                .when(registered, |el| {
+                    el.child(
+                        div()
+                            .id("set-unreg")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(p.chrome_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_color(p.danger_hover)
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .on_click(cx.listener(|t, _, _, cx| t.unregister_default_app(cx)))
+                            .child("取消注册"),
+                    )
+                }),
+        )
+}
+
+fn render_settings_tab_video_components(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let cs = &this.component_status;
+    let busy = this.active_transfer_label.is_some();
+    let engine = this.config.video_engine;
+    let hwdec = this.config.video_hwdec;
+    let hdr_pass = this.config.video_hdr_passthrough;
+
+    let mpv_ok = cs.mpv_path.is_some() || this.mpv_dll_path.is_some();
+    let mpv_path_display = cs
+        .mpv_path
+        .as_ref()
+        .or(this.mpv_dll_path.as_ref())
+        .map(|d| d.display().to_string());
+    let mpv_detail = if let Some(path_s) = mpv_path_display {
+        let src = cs.mpv_source.map(|s| s.label()).unwrap_or("已检测");
+        let api = cs
+            .mpv_api_version
+            .map(|(ma, mi)| format!(" · API v{ma}.{mi}"))
+            .unwrap_or_default();
+        let tag = cs
+            .mpv_managed
+            .as_ref()
+            .map(|m| format!(" · 托管版本 {}", m.tag))
+            .unwrap_or_default();
+        format!("{src}{api}{tag}\n{path_s}")
+    } else {
+        "未安装。安装后单视频将自动启用 GPU 零拷贝硬解、原声音频同步与原生 HDR 直通/高质量色调映射（约 33 MB，按需加载，看图零占用）。".to_string()
+    };
+
+    let ff_ok = cs.ffmpeg_tools.is_some() || this.video_tools.is_some();
+    let ff_detail = if let Some(tools) = cs.ffmpeg_tools.as_ref().or(this.video_tools.as_ref()) {
+        let src = cs.ffmpeg_source.map(|s| s.label()).unwrap_or("已检测");
+        let ver = cs
+            .ffmpeg_caps
+            .as_ref()
+            .map(|c| c.version_line.as_str())
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" · {v}"))
+            .unwrap_or_default();
+        let tag = cs
+            .ffmpeg_managed
+            .as_ref()
+            .map(|m| format!(" · 托管日期 {}", m.tag))
+            .unwrap_or_default();
+        format!("{src}{tag}{ver}\n{}", tools.ffmpeg.display())
+    } else {
+        "未安装。FFmpeg 用于生成视频缩略图、多视频同屏对比以及 libmpv 不可用时的兜底播放（官方 LGPL 共享版约 85 MB）。".to_string()
+    };
+
+    let mpv_up_to_date = cs
+        .mpv_managed
+        .as_ref()
+        .zip(this.mpv_release.as_ref())
+        .is_some_and(|(m, r)| m.tag == r.tag_name && m.asset_name == r.asset_name);
+    let ff_up_to_date = cs
+        .ffmpeg_managed
+        .as_ref()
+        .zip(this.ffmpeg_release.as_ref())
+        .is_some_and(|(m, r)| m.tag == r.tag_name && m.asset_name == r.asset_name);
+
+    let mpv_install_label = match (&this.mpv_release, mpv_ok, mpv_up_to_date) {
+        (Some(_), true, true) => "重新安装".to_string(),
+        (Some(r), true, false) => {
+            format!("更新到 {} ({})", r.tag_name, format_file_size(r.asset_size))
+        }
+        (Some(r), false, _) => {
+            format!("一键安装 {} ({})", r.tag_name, format_file_size(r.asset_size))
+        }
+        (None, true, _) => "下载/更新托管版".to_string(),
+        (None, false, _) => "一键下载安装".to_string(),
+    };
+    let ff_install_label = match (&this.ffmpeg_release, ff_ok, ff_up_to_date) {
+        (Some(_), true, true) => "重新安装".to_string(),
+        (Some(r), true, false) => {
+            format!("更新到 {} ({})", r.tag_name, format_file_size(r.asset_size))
+        }
+        (Some(r), false, _) => {
+            format!("一键安装 {} ({})", r.tag_name, format_file_size(r.asset_size))
+        }
+        (None, true, _) => "下载/更新托管版".to_string(),
+        (None, false, _) => "一键下载安装".to_string(),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(render_transfer_banner(this, p, cx), |el, bar| el.child(bar))
+        // Playback engine strategy card
+        .child(
+            settings_card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child("视频引擎与 HDR 策略"),
+                        )
+                        .child(settings_action_btn(
+                            "set-comp-reprobe",
+                            if this.component_probing {
+                                "检测中…"
+                            } else {
+                                "重新检测本机"
+                            },
+                            false,
+                            !this.component_probing,
+                            p,
+                            cx.listener(|t, _, _, cx| t.refresh_local_component_status(cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(filter_chip(
+                            "set-eng-auto",
+                            "自动（优先 libmpv）",
+                            engine == VideoEnginePreference::Auto,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_engine(VideoEnginePreference::Auto, w, cx)
+                            }),
+                        ))
+                        .child(filter_chip(
+                            "set-eng-ff",
+                            "仅使用 FFmpeg",
+                            engine == VideoEnginePreference::FfmpegOnly,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_engine(VideoEnginePreference::FfmpegOnly, w, cx)
+                            }),
+                        ))
+                        .child(filter_chip(
+                            "set-vid-hwdec",
+                            if hwdec {
+                                "✓ D3D11VA 硬解"
+                            } else {
+                                "○ D3D11VA 硬解"
+                            },
+                            hwdec,
+                            p,
+                            cx.listener(|t, _, w, cx| t.toggle_video_hwdec(w, cx)),
+                        ))
+                        .child(filter_chip(
+                            "set-vid-hdr",
+                            if hdr_pass {
+                                "✓ libmpv HDR 原生直通"
+                            } else {
+                                "○ libmpv HDR 原生直通"
+                            },
+                            hdr_pass,
+                            p,
+                            cx.listener(|t, _, w, cx| t.toggle_video_hdr_passthrough(w, cx)),
+                        )),
+                ),
+        )
+        // libmpv component card
+        .child(
+            settings_card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("libmpv-2.dll（推荐 · D3D11 硬解 / 音频 / HDR）"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(if mpv_ok { p.accent_bg } else { p.chrome_bg })
+                                .text_xs()
+                                .text_color(if mpv_ok { p.success } else { p.warning })
+                                .child(if mpv_ok { "已就绪" } else { "未安装" }),
+                        ),
+                )
+                .child(div().text_xs().text_color(p.text_muted).child(mpv_detail))
+                .when_some(this.mpv_release.as_ref(), |el, rel| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(if mpv_up_to_date { p.success } else { p.accent })
+                            .child(if mpv_up_to_date {
+                                format!(
+                                    "✓ 当前已是最新官方 LGPL 构建（{} · {}）",
+                                    rel.tag_name, rel.published_at
+                                )
+                            } else {
+                                format!(
+                                    "发现新版官方 LGPL 构建：{}（{} · {} · 含 SHA-256 校验）",
+                                    rel.tag_name,
+                                    rel.published_at,
+                                    format_file_size(rel.asset_size)
+                                )
+                            }),
+                    )
+                })
+                .when_some(this.mpv_check_error.as_ref(), |el, err| {
+                    el.child(div().text_xs().text_color(p.danger_hover).child(err.clone()))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(settings_action_btn(
+                            "set-mpv-install",
+                            mpv_install_label,
+                            !mpv_ok || (this.mpv_release.is_some() && !mpv_up_to_date),
+                            !busy,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.start_component_install(ComponentKind::Mpv, w, cx)
+                            }),
+                        ))
+                        .child(settings_action_btn(
+                            "set-mpv-check",
+                            if this.mpv_checking {
+                                "检查中…"
+                            } else {
+                                "检查更新"
+                            },
+                            false,
+                            !this.mpv_checking && !busy,
+                            p,
+                            cx.listener(|t, _, _, cx| {
+                                t.check_component_update(ComponentKind::Mpv, cx)
+                            }),
+                        ))
+                        .child(settings_action_btn(
+                            "set-mpv-pick",
+                            "指定路径…",
+                            false,
+                            !busy,
+                            p,
+                            cx.listener(|t, _, w, cx| t.pick_mpv_path(w, cx)),
+                        ))
+                        .when(this.config.mpv_path.is_some(), |el| {
+                            el.child(settings_action_btn(
+                                "set-mpv-reset",
+                                "恢复自动",
+                                false,
+                                !busy,
+                                p,
+                                cx.listener(|t, _, w, cx| t.clear_mpv_path(w, cx)),
+                            ))
+                        })
+                        .when(cs.mpv_managed.is_some(), |el| {
+                            el.child(settings_action_btn(
+                                "set-mpv-rm",
+                                "移除托管",
+                                false,
+                                !busy,
+                                p,
+                                cx.listener(|t, _, w, cx| {
+                                    t.remove_managed_component_ui(ComponentKind::Mpv, w, cx)
+                                }),
+                            ))
+                        })
+                        .child(settings_action_btn(
+                            "set-mpv-web",
+                            "发布页 ↗",
+                            false,
+                            true,
+                            p,
+                            {
+                                let url = this
+                                    .mpv_release
+                                    .as_ref()
+                                    .map(|r| r.html_url.clone())
+                                    .unwrap_or_else(|| MPV_RELEASES_URL.to_string());
+                                cx.listener(move |t, _, _, cx| t.open_external_url(&url, cx))
+                            },
+                        )),
+                ),
+        )
+        // FFmpeg component card
+        .child(
+            settings_card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("FFmpeg / FFprobe（缩略图 · 对比模式 · 兜底播放）"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(if ff_ok { p.accent_bg } else { p.chrome_bg })
+                                .text_xs()
+                                .text_color(if ff_ok { p.success } else { p.warning })
+                                .child(if ff_ok { "已就绪" } else { "未安装" }),
+                        ),
+                )
+                .child(div().text_xs().text_color(p.text_muted).child(ff_detail))
+                .when_some(cs.ffmpeg_caps.as_ref(), |el, caps| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.chrome_bg)
+                                    .text_xs()
+                                    .text_color(if caps.has_d3d11va {
+                                        p.success
+                                    } else {
+                                        p.text_dim
+                                    })
+                                    .child(if caps.has_d3d11va {
+                                        "✓ D3D11VA 硬解"
+                                    } else {
+                                        "○ 无 D3D11VA"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.chrome_bg)
+                                    .text_xs()
+                                    .text_color(if caps.has_zscale_tonemap {
+                                        p.success
+                                    } else {
+                                        p.text_dim
+                                    })
+                                    .child(if caps.has_zscale_tonemap {
+                                        "✓ zscale + Hable HDR→SDR 映射"
+                                    } else if caps.has_colorspace {
+                                        "✓ 基础色彩空间映射"
+                                    } else {
+                                        "○ 无 HDR 色调映射滤镜"
+                                    }),
+                            ),
+                    )
+                })
+                .when_some(this.ffmpeg_release.as_ref(), |el, rel| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(if ff_up_to_date { p.success } else { p.accent })
+                            .child(if ff_up_to_date {
+                                format!(
+                                    "✓ 当前已是最新官方 LGPL 构建（{} · {}）",
+                                    rel.tag_name, rel.asset_name
+                                )
+                            } else {
+                                format!(
+                                    "发现新版官方 LGPL 构建：{}（{} · 含 SHA-256 校验）",
+                                    rel.asset_name,
+                                    format_file_size(rel.asset_size)
+                                )
+                            }),
+                    )
+                })
+                .when_some(this.ffmpeg_check_error.as_ref(), |el, err| {
+                    el.child(div().text_xs().text_color(p.danger_hover).child(err.clone()))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(settings_action_btn(
+                            "set-ff-install",
+                            ff_install_label,
+                            !ff_ok || (this.ffmpeg_release.is_some() && !ff_up_to_date),
+                            !busy,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.start_component_install(ComponentKind::Ffmpeg, w, cx)
+                            }),
+                        ))
+                        .child(settings_action_btn(
+                            "set-ff-check",
+                            if this.ffmpeg_checking {
+                                "检查中…"
+                            } else {
+                                "检查更新"
+                            },
+                            false,
+                            !this.ffmpeg_checking && !busy,
+                            p,
+                            cx.listener(|t, _, _, cx| {
+                                t.check_component_update(ComponentKind::Ffmpeg, cx)
+                            }),
+                        ))
+                        .child(settings_action_btn(
+                            "set-ffmpeg-pick",
+                            "指定路径…",
+                            false,
+                            !busy,
+                            p,
+                            cx.listener(|t, _, w, cx| t.pick_ffmpeg_path(w, cx)),
+                        ))
+                        .when(this.config.ffmpeg_path.is_some(), |el| {
+                            el.child(settings_action_btn(
+                                "set-ffmpeg-reset",
+                                "恢复自动",
+                                false,
+                                !busy,
+                                p,
+                                cx.listener(|t, _, w, cx| t.clear_ffmpeg_path(w, cx)),
+                            ))
+                        })
+                        .when(cs.ffmpeg_managed.is_some(), |el| {
+                            el.child(settings_action_btn(
+                                "set-ff-rm",
+                                "移除托管",
+                                false,
+                                !busy,
+                                p,
+                                cx.listener(|t, _, w, cx| {
+                                    t.remove_managed_component_ui(ComponentKind::Ffmpeg, w, cx)
+                                }),
+                            ))
+                        })
+                        .child(settings_action_btn(
+                            "set-ff-web",
+                            "发布页 ↗",
+                            false,
+                            true,
+                            p,
+                            {
+                                let url = this
+                                    .ffmpeg_release
+                                    .as_ref()
+                                    .map(|r| r.html_url.clone())
+                                    .unwrap_or_else(|| FFMPEG_RELEASES_URL.to_string());
+                                cx.listener(move |t, _, _, cx| t.open_external_url(&url, cx))
+                            },
+                        )),
+                ),
+        )
+}
+
+fn render_settings_tab_about_update(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let busy = this.active_transfer_label.is_some();
+    let app_icon = this.app_icon.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .when_some(render_transfer_banner(this, p, cx), |el, bar| el.child(bar))
+        .child(
+            settings_card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .when_some(app_icon, |el, ico| {
+                            el.child(
+                                img(ico)
+                                    .w(px(40.0))
+                                    .h(px(40.0))
+                                    .rounded(px(8.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .child(
+                            div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.0))
+                                .gap(px(2.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.accent)
-                                                .child("系统默认图片打开方式 (Windows)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(if registered { p.accent_bg } else { p.chrome_bg })
-                                                .text_xs()
-                                                .text_color(if registered { p.success } else { p.text_dim })
-                                                .child(if registered { "已注册" } else { "未注册" }),
-                                        ),
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(format!("LumeView v{APP_VERSION}")),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.text_muted)
-                                        .child("仅写入当前用户注册表 (HKCU)，无需管理员权限。Windows 10/11 需在系统“默认应用”页面中确认将 LumeView 设为默认。"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(filter_chip(
-                                            "set-assoc-raw",
-                                            if inc_raw { "✓ 包含 RAW 格式" } else { "○ 包含 RAW 格式" },
-                                            inc_raw,
-                                            p,
-                                            cx.listener(|t, _, _, cx| t.toggle_file_assoc_raw(cx)),
-                                        ))
-                                        .child(filter_chip(
-                                            "set-assoc-vid",
-                                            if inc_vid { "✓ 包含视频格式" } else { "○ 包含视频格式" },
-                                            inc_vid,
-                                            p,
-                                            cx.listener(|t, _, _, cx| t.toggle_file_assoc_video(cx)),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(8.0))
-                                        .pt(px(2.0))
-                                        .child(
-                                            div()
-                                                .id("set-reg-open")
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(p.accent)
-                                                .text_color(p.accent_text)
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|t, _, _, cx| {
-                                                    t.register_default_app(true, cx);
-                                                }))
-                                                .child("注册并打开默认应用设置"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("set-open-only")
-                                                .px(px(10.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(p.chrome_bg)
-                                                .border_1()
-                                                .border_color(p.border)
-                                                .text_color(p.text)
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(p.surface_hover))
-                                                .on_click(cx.listener(|t, _, _, cx| {
-                                                    t.open_default_apps_settings(cx);
-                                                }))
-                                                .child("仅打开系统设置"),
-                                        )
-                                        .when(registered, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("set-unreg")
-                                                    .px(px(10.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(p.chrome_bg)
-                                                    .border_1()
-                                                    .border_color(p.border)
-                                                    .text_color(p.danger_hover)
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(p.surface_hover))
-                                                    .on_click(cx.listener(|t, _, _, cx| {
-                                                        t.unregister_default_app(cx);
-                                                    }))
-                                                    .child("取消注册"),
-                                            )
-                                        }),
-                                ),
-                        )
-                        // General & Browse Preferences
-                        .child(
-                            div()
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.accent)
-                                        .child("浏览与性能"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(filter_chip(
-                                            "set-tree",
-                                            if show_tree { "✓ 显示侧边目录树" } else { "○ 显示侧边目录树" },
-                                            show_tree,
-                                            p,
-                                            cx.listener(|t, _, _, cx| t.toggle_default_folder_tree(cx)),
-                                        ))
-                                        .child(filter_chip(
-                                            "set-wrap",
-                                            if wrap_around { "✓ 首尾循环翻页" } else { "○ 首尾循环翻页" },
-                                            wrap_around,
-                                            p,
-                                            cx.listener(|t, _, _, cx| t.toggle_wrap_around(cx)),
-                                        ))
-                                        .child(filter_chip(
-                                            "set-vloop",
-                                            if video_loop { "✓ 视频循环播放" } else { "○ 视频循环播放" },
-                                            video_loop,
-                                            p,
-                                            cx.listener(|t, _, w, cx| t.video_toggle_loop(w, cx)),
-                                        ))
-                                        .child(filter_chip(
-                                            "set-pair-raw",
-                                            if pair_raw_jpg {
-                                                "✓ 联动同名 RAW（删/导/归档/改名）"
-                                            } else {
-                                                "○ 联动同名 RAW"
-                                            },
-                                            pair_raw_jpg,
-                                            p,
-                                            cx.listener(|t, _, _, cx| t.toggle_pair_raw_jpg(cx)),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child("幻灯片间隔:"),
-                                        )
-                                        .children([1.0_f32, 2.0, 3.0, 5.0, 10.0].into_iter().map(
-                                            |s| {
-                                                let active = (cur_interval - s).abs() < 0.1;
-                                                filter_chip(
-                                                    ElementId::named_usize(
-                                                        "set-slide",
-                                                        s as usize,
-                                                    ),
-                                                    format!("{s:.0}s"),
-                                                    active,
-                                                    p,
-                                                    cx.listener(move |t, _, _, cx| {
-                                                        t.set_slideshow_interval(s, cx);
-                                                    }),
-                                                )
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child("缓存上限:"),
-                                        )
-                                        .children([256usize, 512, 1024, 2048].into_iter().map(
-                                            |mb| {
-                                                filter_chip(
-                                                    ElementId::named_usize("set-cache", mb),
-                                                    format!("{mb} MB"),
-                                                    cur_cache == mb,
-                                                    p,
-                                                    cx.listener(move |t, _, _, cx| {
-                                                        t.set_max_cache_mb(mb, cx);
-                                                    }),
-                                                )
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .pt(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if ffmpeg_ok { p.success } else { p.warning })
-                                                .child(if let Some(tools) = &this.video_tools {
-                                                    format!("FFmpeg 已就绪：{}", tools.ffmpeg.display())
-                                                } else {
-                                                    "FFmpeg 状态：未检测到（图片/RAW 浏览不受影响）".to_string()
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap(px(6.0))
-                                                .child(filter_chip(
-                                                    "set-ffmpeg-pick",
-                                                    "指定 FFmpeg 路径…",
-                                                    false,
-                                                    p,
-                                                    cx.listener(|t, _, w, cx| t.pick_ffmpeg_path(w, cx)),
-                                                ))
-                                                .when(this.config.ffmpeg_path.is_some(), |el| {
-                                                    el.child(filter_chip(
-                                                        "set-ffmpeg-reset",
-                                                        "恢复自动检测",
-                                                        false,
-                                                        p,
-                                                        cx.listener(|t, _, w, cx| t.clear_ffmpeg_path(w, cx)),
-                                                    ))
-                                                }),
-                                        ),
+                                        .child("极速轻量 GPU 渲染图片 / 相机 RAW / 视频浏览器 · Rust + GPUI (Direct3D 11) · MIT"),
                                 ),
                         ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(settings_action_btn(
+                            "set-open-repo",
+                            "GitHub 仓库 ↗",
+                            false,
+                            true,
+                            p,
+                            cx.listener(|t, _, _, cx| t.open_external_url(APP_REPO_URL, cx)),
+                        ))
+                        .child(settings_action_btn(
+                            "set-open-releases",
+                            "全部发行版 ↗",
+                            false,
+                            true,
+                            p,
+                            cx.listener(|t, _, _, cx| t.open_external_url(APP_RELEASES_URL, cx)),
+                        )),
+                ),
+        )
+        .child(
+            settings_card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child("版本更新（基于 GitHub Releases · 仅手动按需检查）"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_dim)
+                                .child(format!("当前 v{APP_VERSION}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("不会在启动时自动联网或常驻后台进程；检查更新通过 Windows 原生 WinHTTP 发起（自动跟随系统代理），下载后自动执行 SHA-256 校验。"),
+                )
+                .when_some(this.app_release.as_ref(), |el, rel| {
+                    let status_line = if rel.is_newer {
+                        format!(
+                            "发现新版本 {}（发布于 {} · {}）",
+                            rel.tag_name,
+                            rel.published_at,
+                            if rel.asset_size > 0 {
+                                format_file_size(rel.asset_size)
+                            } else {
+                                "查看发布页".to_string()
+                            }
+                        )
+                    } else {
+                        format!("当前已是最新版本（最新发行版 {} · {}）", rel.tag_name, rel.published_at)
+                    };
+                    el.child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(p.chrome_bg)
+                            .border_1()
+                            .border_color(if rel.is_newer { p.accent } else { p.border })
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if rel.is_newer { p.accent } else { p.success })
+                                    .child(status_line),
+                            )
+                            .when(!rel.notes_summary.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(rel.notes_summary.clone()),
+                                )
+                            }),
+                    )
+                })
+                .when_some(this.app_update_error.as_ref(), |el, err| {
+                    el.child(div().text_xs().text_color(p.danger_hover).child(err.clone()))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(settings_action_btn(
+                            "set-app-check",
+                            if this.app_update_checking {
+                                "检查中…"
+                            } else {
+                                "检查新版本"
+                            },
+                            this.app_release.is_none(),
+                            !this.app_update_checking && !busy,
+                            p,
+                            cx.listener(|t, _, _, cx| t.check_app_update(cx)),
+                        ))
+                        .when_some(
+                            this.app_release
+                                .as_ref()
+                                .filter(|r| r.is_newer && r.asset_url.is_some()),
+                            |el, rel| {
+                                el.child(settings_action_btn(
+                                    "set-app-dl",
+                                    format!("下载并准备更新 {}", rel.tag_name),
+                                    true,
+                                    !busy,
+                                    p,
+                                    cx.listener(|t, _, w, cx| t.start_app_update_download(w, cx)),
+                                ))
+                            },
+                        )
+                        .when_some(this.staged_app_update.as_ref(), |el, staged| {
+                            let label = match staged {
+                                StagedAppUpdate::ReadyToRestart { .. } => "立即替换并重启",
+                                StagedAppUpdate::ManualFolder { .. } => "打开更新文件夹",
+                            };
+                            el.child(settings_action_btn(
+                                "set-app-apply",
+                                label,
+                                true,
+                                true,
+                                p,
+                                cx.listener(|t, _, _, cx| t.apply_staged_app_update(cx)),
+                            ))
+                        })
+                        .when_some(this.app_release.as_ref(), |el, rel| {
+                            let url = rel.html_url.clone();
+                            el.child(settings_action_btn(
+                                "set-app-rel-web",
+                                "打开本次发布页 ↗",
+                                false,
+                                true,
+                                p,
+                                cx.listener(move |t, _, _, cx| t.open_external_url(&url, cx)),
+                            ))
+                        }),
                 ),
         )
 }
@@ -3502,6 +4980,7 @@ fn render_gallery_strip(
         let is_fav = this.is_favorite_entry(entry);
         let compare_idx = this.compare_selection.index_of(&entry.path);
         let is_compared = compare_idx.is_some();
+        let is_batch_selected = !in_compare && this.gallery_selection.contains(&entry.path);
         let show_compare_badge = in_compare || is_compared;
         let thumb: Option<Arc<RenderImage>> = this.cache.get_thumb(&entry.path);
         if thumb.is_none() && !this.dragging && !this.compare_dragging {
@@ -3516,7 +4995,7 @@ fn render_gallery_strip(
         let left_px = i as f32 * ITEM_PITCH - scroll + 8.0;
         let border_col = if is_compared {
             p.badge_compare
-        } else if is_active {
+        } else if is_batch_selected || is_active {
             p.accent
         } else {
             p.glass_border_outer
@@ -3532,7 +5011,7 @@ fn render_gallery_strip(
                 .h(px(66.0))
                 .rounded(px(8.0))
                 .overflow_hidden()
-                .bg(if is_active || is_compared {
+                .bg(if is_active || is_compared || is_batch_selected {
                     p.surface_active
                 } else {
                     p.surface
@@ -3547,6 +5026,12 @@ fn render_gallery_strip(
                         p.accent
                     })
                 })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |t, event: &gpui::MouseDownEvent, w, cx| {
+                        t.handle_gallery_thumb_mouse_down(i, event, w, cx);
+                    }),
+                )
                 .on_click(cx.listener(move |t, event: &gpui::ClickEvent, w, cx| {
                     t.gallery_click_entry(i, event.modifiers(), w, cx);
                 }))
@@ -3564,6 +5049,31 @@ fn render_gallery_strip(
                         .text_color(if is_video { p.badge_video } else { p.text_dim })
                         .child(ext_label)
                         .into_any_element()
+                })
+                .when(is_batch_selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x38bdf826)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .left(px(3.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.accent_text)
+                            .child("✓"),
+                    )
                 })
                 // Bottom-right VID / RAW / J+R badge.
                 .when(is_video || is_raw || has_paired_raw, |el| {
@@ -3634,6 +5144,7 @@ fn render_gallery_strip(
                         })
                         .cursor_pointer()
                         .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .hover(move |s| {
                             s.bg(p.badge_compare)
                                 .border_color(p.badge_compare)
@@ -3681,6 +5192,7 @@ fn render_gallery_strip(
                         })
                         .cursor_pointer()
                         .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .hover(move |s| {
                             s.bg(rgb(0xf59e0b))
                                 .border_color(rgb(0xf59e0b))
@@ -3849,17 +5361,44 @@ fn render_inspector(
                                 ),
                                 ("帧率 (FPS)".into(), format!("{:.3} fps", vm.effective_fps())),
                                 ("视频编码".into(), vm.codec.clone()),
+                                ("播放引擎".into(), pl.backend_label()),
+                                ("动态范围".into(), vm.hdr_transfer.label().into()),
+                                (
+                                    "像素 / 色彩".into(),
+                                    {
+                                        let mut parts = Vec::new();
+                                        if let Some(pf) = &vm.pix_fmt {
+                                            parts.push(pf.as_str());
+                                        }
+                                        if let Some(cp) = &vm.color_primaries {
+                                            parts.push(cp.as_str());
+                                        }
+                                        if let Some(ct) = &vm.color_transfer {
+                                            parts.push(ct.as_str());
+                                        }
+                                        if parts.is_empty() {
+                                            "—".into()
+                                        } else {
+                                            parts.join(" · ")
+                                        }
+                                    },
+                                ),
                                 ("码率".into(), bitrate_text),
                                 ("旋转角度".into(), format!("{}°", vm.rotation_degrees)),
                                 (
                                     "音轨状态".into(),
-                                    if vm.has_audio {
-                                        "含音轨（轻量静音播放）".into()
-                                    } else {
+                                    if !vm.has_audio {
                                         "无音轨".into()
+                                    } else if pl.supports_audio() {
+                                        if pl.is_muted() {
+                                            "含音轨 · 已静音 (按 M 取消)".into()
+                                        } else {
+                                            format!("含音轨 · 音量 {}%", this.config.video_volume)
+                                        }
+                                    } else {
+                                        "含音轨（FFmpeg 静音兜底）".into()
                                     },
                                 ),
-                                ("当前解码上限".into(), format!("{} px", pl.max_dim())),
                                 (
                                     "倍速 / 循环".into(),
                                     format!(
