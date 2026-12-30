@@ -267,6 +267,10 @@ pub struct LumeView {
     pub show_filter_overflow: bool,
     pub context_menu_pos: Option<(f32, f32)>,
     pub file_assoc_registered: bool,
+    pub file_assoc_busy: bool,
+    pub context_menu_registered: bool,
+    pub format_assoc_statuses: Vec<file_assoc::FormatAssocStatus>,
+    pub minimal_mode: bool,
     pub show_clean_mode: bool,
     pub expected_fullscreen: bool,
     pub is_dragging_files: bool,
@@ -368,10 +372,12 @@ impl LumeView {
         folder_tree.set_sort(config.folder_tree_sort_by, config.folder_tree_sort_desc);
         let expected_fullscreen = window.is_fullscreen();
         let file_assoc_registered = file_assoc::is_registered();
+        let context_menu_registered = file_assoc::is_context_menu_registered();
         let favorites = load_favorites();
         let app_icon = load_app_icon();
         let last_window_width = config.window_width.clamp(360.0, 3840.0);
         let last_window_height = config.window_height.clamp(380.0, 2160.0);
+        let minimal_mode = config.start_minimal;
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
 
@@ -436,6 +442,10 @@ impl LumeView {
             show_filter_overflow: false,
             context_menu_pos: None,
             file_assoc_registered,
+            file_assoc_busy: false,
+            context_menu_registered,
+            format_assoc_statuses: Vec::new(),
+            minimal_mode,
             show_clean_mode: false,
             expected_fullscreen,
             is_dragging_files: false,
@@ -643,12 +653,16 @@ impl LumeView {
             || self.show_help
             || self.show_quick_archive
             || self.rename_active
-            || self.show_toolbar_overflow
-            || self.show_filter_overflow
+            || (!self.minimal_mode && self.show_toolbar_overflow)
+            || (!self.minimal_mode && self.show_filter_overflow)
             || self.context_menu_pos.is_some()
             || self.is_dragging_files
-            || (compact_mode && (self.config.show_folder_tree || self.config.show_inspector));
+            || (!self.minimal_mode
+                && !self.show_clean_mode
+                && compact_mode
+                && (self.config.show_folder_tree || self.config.show_inspector));
 
+        let padding = self.canvas_padding();
         let Some(ActiveVideoPlayer::Mpv(mpv)) = self.active_video.as_mut() else {
             return;
         };
@@ -673,7 +687,6 @@ impl LumeView {
             let m = mpv.meta();
             let mw = m.display_width.max(1);
             let mh = m.display_height.max(1);
-            let padding = if self.show_clean_mode { 0.0 } else { 20.0 };
             let mut fit_vp = Viewport::default();
             fit_vp.mode = ZoomMode::FitWindow;
             let (_, _, _, _, fit_scale) = fit_vp.compute_rect(vw, vh, mw, mh, scale, 0.0);
@@ -759,6 +772,7 @@ impl LumeView {
             }
         }
         if media_paths.len() > 1 {
+            self.minimal_mode = false;
             if let Some(parent) = media_paths[0].parent().map(Path::to_path_buf) {
                 self.current_dir = Some(parent.clone());
                 if self.folder_tree.root.is_none() {
@@ -800,6 +814,7 @@ impl LumeView {
             self.release_all_compare_resources(window, cx);
         }
         if path.is_dir() {
+            self.minimal_mode = false;
             self.folder_tree.set_root(path.clone());
             self.load_directory_into_view(path, window, cx);
             return;
@@ -817,10 +832,12 @@ impl LumeView {
         let same_dir = self.current_dir.as_ref() == Some(&parent);
         if !same_dir || self.all_entries.is_empty() {
             self.current_dir = Some(parent.clone());
-            if self.folder_tree.root.is_none() {
-                self.folder_tree.set_root(parent.clone());
-            } else {
-                self.folder_tree.sync_to_dir(&parent);
+            if !self.minimal_mode {
+                if self.folder_tree.root.is_none() {
+                    self.folder_tree.set_root(parent.clone());
+                } else {
+                    self.folder_tree.sync_to_dir(&parent);
+                }
             }
             self.ext_filter = None;
             self.folder_empty_message = None;
@@ -1340,7 +1357,7 @@ impl LumeView {
             self.show_help = false;
             self.show_toolbar_overflow = false;
             self.show_filter_overflow = false;
-            self.file_assoc_registered = file_assoc::is_registered();
+            self.refresh_file_assoc_status(cx);
             self.refresh_local_component_status(cx);
         }
         cx.notify();
@@ -1352,7 +1369,7 @@ impl LumeView {
         self.show_help = false;
         self.show_toolbar_overflow = false;
         self.show_filter_overflow = false;
-        self.file_assoc_registered = file_assoc::is_registered();
+        self.refresh_file_assoc_status(cx);
         self.refresh_local_component_status(cx);
         cx.notify();
     }
@@ -1361,6 +1378,8 @@ impl LumeView {
         self.settings_tab = tab;
         if tab == SettingsTab::VideoComponents && !self.component_probing {
             self.refresh_local_component_status(cx);
+        } else if tab == SettingsTab::FileAssoc {
+            self.refresh_file_assoc_status(cx);
         }
         cx.notify();
     }
@@ -1790,7 +1809,18 @@ impl LumeView {
                 }
             }
             StagedAppUpdate::ManualFolder { folder_path } => {
-                let _ = open_external_target(&folder_path.to_string_lossy());
+                let target = folder_path.to_string_lossy().into_owned();
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { open_external_target(&target) });
+                cx.spawn(async move |this, cx| {
+                    if let Err(e) = task.await {
+                        let _ = this.update(cx, |t, cx| {
+                            t.show_toast(format!("{e:#}"), cx);
+                        });
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -1802,9 +1832,18 @@ impl LumeView {
     }
 
     pub fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
-        if let Err(e) = open_external_target(url) {
-            self.show_toast(format!("{e:#}"), cx);
-        }
+        let target = url.to_string();
+        let task = cx
+            .background_executor()
+            .spawn(async move { open_external_target(&target) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |t, cx| {
+                    t.show_toast(format!("{e:#}"), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn ensure_transfer_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1860,52 +1899,189 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn refresh_file_assoc_status(&mut self, cx: &mut Context<Self>) {
+        self.file_assoc_registered = file_assoc::is_registered();
+        self.context_menu_registered = file_assoc::is_context_menu_registered();
+        self.format_assoc_statuses = file_assoc::query_format_statuses(
+            self.config.file_assoc_include_raw,
+            self.config.file_assoc_include_video,
+            self.config.file_assoc_scope,
+        );
+        cx.notify();
+    }
+
+    fn schedule_file_assoc_recheck(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for wait_ms in [2500u64, 4000u64, 5000u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                let keep = this
+                    .update(cx, |t, cx| {
+                        if t.show_settings && t.settings_tab == SettingsTab::FileAssoc {
+                            t.refresh_file_assoc_status(cx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_file_assoc_raw(&mut self, cx: &mut Context<Self>) {
         self.config.file_assoc_include_raw = !self.config.file_assoc_include_raw;
         self.config.save();
-        cx.notify();
+        self.refresh_file_assoc_status(cx);
     }
 
     pub fn toggle_file_assoc_video(&mut self, cx: &mut Context<Self>) {
         self.config.file_assoc_include_video = !self.config.file_assoc_include_video;
         self.config.save();
+        self.refresh_file_assoc_status(cx);
+    }
+
+    pub fn set_file_assoc_scope(
+        &mut self,
+        scope: file_assoc::FileAssocScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.file_assoc_scope == scope {
+            return;
+        }
+        self.config.file_assoc_scope = scope;
+        self.config.save();
+        self.refresh_file_assoc_status(cx);
+    }
+
+    pub fn toggle_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.file_assoc_busy {
+            return;
+        }
+        let removing = self.context_menu_registered;
+        self.file_assoc_busy = true;
         cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            if removing {
+                file_assoc::unregister_context_menu()
+            } else {
+                file_assoc::register_context_menu()
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| {
+                t.file_assoc_busy = false;
+                match (removing, res) {
+                    (true, Ok(())) => {
+                        t.context_menu_registered = false;
+                        t.show_toast("已移除资源管理器右键菜单", cx);
+                    }
+                    (true, Err(e)) => t.show_toast(format!("移除右键菜单失败: {e}"), cx),
+                    (false, Ok(())) => {
+                        t.context_menu_registered = true;
+                        t.show_toast("已开启资源管理器右键菜单", cx);
+                    }
+                    (false, Err(e)) => t.show_toast(format!("开启右键菜单失败: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn register_default_app(&mut self, open_settings: bool, cx: &mut Context<Self>) {
+        if self.file_assoc_busy {
+            return;
+        }
+        self.file_assoc_busy = true;
         let include_raw = self.config.file_assoc_include_raw;
         let include_video = self.config.file_assoc_include_video;
-        match file_assoc::register_file_associations(include_raw, include_video) {
-            Ok(n) => {
-                self.file_assoc_registered = true;
-                if open_settings {
-                    let _ = file_assoc::open_windows_default_apps();
-                    self.show_toast(format!("已注册 {n} 种格式，请在系统设置确认默认应用"), cx);
-                } else {
-                    self.show_toast(format!("已注册 {n} 种文件格式"), cx);
-                }
-            }
-            Err(e) => self.show_toast(format!("注册失败: {e}"), cx),
-        }
+        let scope = self.config.file_assoc_scope;
         cx.notify();
+
+        // Run all COM (IShellLinkW), SHChangeNotify, and ShellExecuteW calls on a background
+        // thread so Win32 never pumps messages re-entrantly into GPUI's borrowed Window/App.
+        let task = cx.background_executor().spawn(async move {
+            let n = file_assoc::register_file_associations(include_raw, include_video, scope)?;
+            if open_settings {
+                let _ = file_assoc::open_windows_default_apps();
+            }
+            Ok::<usize, anyhow::Error>(n)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| {
+                t.file_assoc_busy = false;
+                match res {
+                    Ok(n) => {
+                        t.refresh_file_assoc_status(cx);
+                        if open_settings {
+                            t.schedule_file_assoc_recheck(cx);
+                            t.show_toast(
+                                format!("已注册 {n} 种格式并打开系统默认应用"),
+                                cx,
+                            );
+                        } else {
+                            t.show_toast(format!("已更新注册表列表（共 {n} 种格式）"), cx);
+                        }
+                    }
+                    Err(e) => t.show_toast(format!("注册失败: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn unregister_default_app(&mut self, cx: &mut Context<Self>) {
-        match file_assoc::unregister_file_associations() {
-            Ok(()) => {
-                self.file_assoc_registered = false;
-                self.show_toast("已取消 LumeView 文件关联注册", cx);
-            }
-            Err(e) => self.show_toast(format!("取消失败: {e}"), cx),
+        if self.file_assoc_busy {
+            return;
         }
+        self.file_assoc_busy = true;
         cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { file_assoc::unregister_file_associations() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| {
+                t.file_assoc_busy = false;
+                match res {
+                    Ok(()) => {
+                        t.refresh_file_assoc_status(cx);
+                        t.show_toast("已取消 LumeView 文件关联注册", cx);
+                    }
+                    Err(e) => t.show_toast(format!("取消失败: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_default_apps_settings(&mut self, cx: &mut Context<Self>) {
-        match file_assoc::open_windows_default_apps() {
-            Ok(()) => self.show_toast("已打开 Windows 默认应用设置", cx),
-            Err(e) => self.show_toast(format!("打开失败: {e}"), cx),
-        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { file_assoc::open_windows_default_apps() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |t, cx| match res {
+                Ok(()) => {
+                    t.schedule_file_assoc_recheck(cx);
+                    t.show_toast("已打开 Windows 默认应用设置", cx);
+                }
+                Err(e) => t.show_toast(format!("打开失败: {e}"), cx),
+            });
+        })
+        .detach();
     }
 
     pub fn set_slideshow_interval(&mut self, secs: f32, cx: &mut Context<Self>) {
@@ -1919,6 +2095,78 @@ impl LumeView {
         self.config.wrap_around = !self.config.wrap_around;
         self.config.save();
         cx.notify();
+    }
+
+    pub fn set_start_minimal(&mut self, minimal: bool, cx: &mut Context<Self>) {
+        if self.config.start_minimal == minimal {
+            return;
+        }
+        self.config.start_minimal = minimal;
+        self.config.save();
+        self.show_toast(
+            if minimal {
+                "打开图片将默认以极简模式启动"
+            } else {
+                "打开图片将默认以增强模式启动"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn promote_to_enhanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.minimal_mode {
+            return;
+        }
+        self.minimal_mode = false;
+        if let Some(dir) = self.current_dir.clone() {
+            if self.folder_tree.root.is_none() {
+                self.folder_tree.set_root(dir);
+            } else {
+                self.folder_tree.sync_to_dir(&dir);
+            }
+        }
+        if self.config.show_gallery {
+            if let Some(idx) = self.current_index {
+                self.request_visible_thumbs(idx);
+                self.center_gallery_on(idx);
+                self.ensure_poll_loop(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_minimal_mode(
+        &mut self,
+        minimal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.minimal_mode == minimal {
+            return;
+        }
+        if minimal {
+            if self.compare_active {
+                self.exit_compare_mode(window, cx);
+            }
+            self.minimal_mode = true;
+            self.show_clean_mode = false;
+            self.show_toolbar_overflow = false;
+            self.show_filter_overflow = false;
+            self.show_quick_archive = false;
+            self.color_picker_active = false;
+            self.sampled_color = None;
+            self.gallery_selection.clear();
+            self.show_toast("已切换至极简模式（按 E 展开增强模式）", cx);
+            cx.notify();
+        } else {
+            self.promote_to_enhanced(window, cx);
+            self.show_toast("已切换至增强模式（按 E 返回极简模式）", cx);
+        }
+    }
+
+    pub fn toggle_minimal_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_minimal_mode(!self.minimal_mode, window, cx);
     }
 
     pub fn toggle_default_folder_tree(&mut self, cx: &mut Context<Self>) {
@@ -2897,7 +3145,7 @@ impl LumeView {
     }
 
     pub fn request_visible_thumbs(&mut self, center_index: usize) {
-        if !self.config.show_gallery || self.entries.is_empty() {
+        if self.minimal_mode || !self.config.show_gallery || self.entries.is_empty() {
             return;
         }
         let len = self.entries.len();
@@ -3761,6 +4009,7 @@ impl LumeView {
             self.show_toast("请先打开至少 1 个图片或视频", cx);
             return;
         }
+        self.promote_to_enhanced(window, cx);
         self.compare_active = true;
         self.compare_looping = self.config.video_loop;
         self.compare_reset_view_internal();
@@ -3778,6 +4027,7 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.promote_to_enhanced(window, cx);
         self.compare_selection.clear();
         let mut total_valid = 0usize;
         for p in paths {
@@ -4788,7 +5038,13 @@ impl LumeView {
     }
 
     pub fn canvas_padding(&self) -> f32 {
-        if self.show_clean_mode { 0.0 } else { 20.0 }
+        if self.show_clean_mode {
+            0.0
+        } else if self.minimal_mode {
+            8.0
+        } else {
+            20.0
+        }
     }
 
     pub fn toggle_fit_actual(&mut self, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
@@ -5302,6 +5558,10 @@ impl LumeView {
                 self.open_rename_dialog(cx);
                 return;
             }
+            "e" if plain => {
+                self.toggle_minimal_mode(window, cx);
+                return;
+            }
             "h" if plain => {
                 self.show_clean_mode = !self.show_clean_mode;
                 cx.notify();
@@ -5316,15 +5576,33 @@ impl LumeView {
                 return;
             }
             "i" if plain => {
-                self.toggle_inspector(cx);
+                if self.minimal_mode {
+                    self.config.show_inspector = true;
+                    self.config.save();
+                    self.promote_to_enhanced(window, cx);
+                } else {
+                    self.toggle_inspector(cx);
+                }
                 return;
             }
             "t" if plain => {
-                self.toggle_gallery(cx);
+                if self.minimal_mode {
+                    self.config.show_gallery = true;
+                    self.config.save();
+                    self.promote_to_enhanced(window, cx);
+                } else {
+                    self.toggle_gallery(cx);
+                }
                 return;
             }
             "f" if plain => {
-                self.toggle_folder_tree(cx);
+                if self.minimal_mode {
+                    self.config.show_folder_tree = true;
+                    self.config.save();
+                    self.promote_to_enhanced(window, cx);
+                } else {
+                    self.toggle_folder_tree(cx);
+                }
                 return;
             }
             "q" if plain => {

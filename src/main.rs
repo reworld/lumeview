@@ -32,6 +32,46 @@ use gpui_platform::application;
 use std::path::PathBuf;
 
 fn main() {
+    file_assoc::set_process_app_user_model_id();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--register") {
+        let cfg = AppConfig::load();
+        let scope = if raw_args.iter().any(|a| a == "--core") {
+            file_assoc::FileAssocScope::Core
+        } else if raw_args.iter().any(|a| a == "--common") {
+            file_assoc::FileAssocScope::Common
+        } else if raw_args.iter().any(|a| a == "--full") {
+            file_assoc::FileAssocScope::Full
+        } else {
+            cfg.file_assoc_scope
+        };
+        let inc_raw = if raw_args.iter().any(|a| a == "--raw") {
+            true
+        } else if raw_args.iter().any(|a| a == "--no-raw") {
+            false
+        } else {
+            cfg.file_assoc_include_raw
+        };
+        let inc_vid = if raw_args.iter().any(|a| a == "--video") {
+            true
+        } else if raw_args.iter().any(|a| a == "--no-video") {
+            false
+        } else {
+            cfg.file_assoc_include_video
+        };
+        let _ = file_assoc::register_context_menu();
+        let res = file_assoc::register_file_associations(inc_raw, inc_vid, scope);
+        if res.is_ok() && !raw_args.iter().any(|a| a == "--no-ui") {
+            let _ = file_assoc::open_windows_default_apps();
+        }
+        std::process::exit(if res.is_ok() { 0 } else { 1 });
+    }
+    if raw_args.iter().any(|a| a == "--unregister") {
+        let _ = file_assoc::unregister_context_menu();
+        let res = file_assoc::unregister_file_associations();
+        std::process::exit(if res.is_ok() { 0 } else { 1 });
+    }
+
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let cfg = AppConfig::load();
     let win_w = cfg.window_width.clamp(360.0, 3840.0);

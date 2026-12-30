@@ -634,13 +634,23 @@ pub fn launch_update_script(script_path: &Path) -> Result<()> {
 }
 
 /// Opens a URL or folder path using the native Windows Shell (`ShellExecuteW`).
+/// Initializes STA COM if needed so it is safe to call from background worker threads
+/// (never call synchronously inside a GPUI event listener on the UI thread).
 pub fn open_external_target(target: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
-        use std::ptr::null;
+        use std::ptr::{null, null_mut};
 
+        const COINIT_APARTMENTTHREADED: u32 = 2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 4;
+
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
         #[link(name = "shell32")]
         unsafe extern "system" {
             fn ShellExecuteW(
@@ -652,6 +662,10 @@ pub fn open_external_target(target: &str) -> Result<()> {
                 n_show_cmd: i32,
             ) -> isize;
         }
+        let co_hr = unsafe {
+            CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        let need_uninit = co_hr == 0 || co_hr == 1;
         let op: Vec<u16> = OsStr::new("open")
             .encode_wide()
             .chain(std::iter::once(0))
@@ -661,6 +675,9 @@ pub fn open_external_target(target: &str) -> Result<()> {
             .chain(std::iter::once(0))
             .collect();
         let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), null(), null(), 1) };
+        if need_uninit {
+            unsafe { CoUninitialize() };
+        }
         if rc <= 32 {
             return Err(anyhow!("打开目标失败 (ShellExecuteW 返回 {rc})"));
         }

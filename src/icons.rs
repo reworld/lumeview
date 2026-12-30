@@ -40,6 +40,11 @@ pub const STEP_NEXT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 pub const PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><path d="M7 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L8.5 4.64A1 1 0 0 0 7 5.5z"/></svg>"##;
 pub const PAUSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><rect x="6" y="5" width="4.5" height="14" rx="1.2"/><rect x="13.5" y="5" width="4.5" height="14" rx="1.2"/></svg>"##;
 
+pub const SLIDERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2.2" fill="#000000"/><circle cx="15" cy="12" r="2.2" fill="#000000"/><circle cx="10" cy="18" r="2.2" fill="#000000"/></svg>"##;
+pub const LINK_FILE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9.5 14.5l1.8 1.8 3.5-3.8"/></svg>"##;
+pub const FILM: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="M7.5 4v16M16.5 4v16M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></svg>"##;
+pub const REFRESH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0 1.8 5.2"/><path d="M20 4v7h-7"/></svg>"##;
+
 const RASTER_PX: u32 = 48;
 
 static ALPHA_CACHE: LazyLock<Mutex<HashMap<usize, Option<Arc<Vec<u8>>>>>> =
@@ -178,6 +183,10 @@ mod tests {
             ("step_next", STEP_NEXT),
             ("play", PLAY),
             ("pause", PAUSE),
+            ("sliders", SLIDERS),
+            ("link_file", LINK_FILE),
+            ("film", FILM),
+            ("refresh", REFRESH),
         ];
         let fg = Rgba {
             r: 0.9,

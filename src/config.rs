@@ -53,6 +53,7 @@ pub struct AppConfig {
     pub folder_tree_sort_desc: bool,
     pub show_inspector: bool,
     pub show_toolbar: bool,
+    pub start_minimal: bool,
     pub slideshow_interval_secs: f32,
     pub sort_by: SortBy,
     pub sort_desc: bool,
@@ -79,6 +80,7 @@ pub struct AppConfig {
     pub mpv_path: Option<String>,
     pub file_assoc_include_raw: bool,
     pub file_assoc_include_video: bool,
+    pub file_assoc_scope: crate::file_assoc::FileAssocScope,
     pub quick_archive_dirs: Vec<String>,
     pub quick_archive_move: bool,
 }
@@ -97,6 +99,7 @@ impl Default for AppConfig {
             folder_tree_sort_desc: false,
             show_inspector: false,
             show_toolbar: true,
+            start_minimal: true,
             slideshow_interval_secs: 3.0,
             sort_by: SortBy::Name,
             sort_desc: false,
@@ -121,6 +124,7 @@ impl Default for AppConfig {
             mpv_path: None,
             file_assoc_include_raw: true,
             file_assoc_include_video: false,
+            file_assoc_scope: crate::file_assoc::FileAssocScope::Common,
             quick_archive_dirs: Vec::new(),
             quick_archive_move: false,
         }
@@ -328,6 +332,15 @@ mod tests {
         assert!(!decoded.video_muted);
         assert_eq!(decoded.compare_gap, 12.5);
         assert_eq!(decoded.ffmpeg_path.as_deref(), Some(r"C:\tools\ffmpeg.exe"));
+        assert!(decoded.start_minimal);
+
+        let mut enhanced_cfg = AppConfig::default();
+        enhanced_cfg.start_minimal = false;
+        let round = serde_json::from_str::<AppConfig>(
+            &serde_json::to_string(&enhanced_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(!round.start_minimal);
     }
 
     #[test]
