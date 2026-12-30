@@ -76,7 +76,6 @@ pub struct ImageMetadata {
     pub raw_preview_dims: Option<(u32, u32)>,
     pub modified_text: String,
     pub exif: Vec<(String, String)>,
-    pub ai_prompt: Vec<(String, String)>,
     pub histogram: Option<Arc<ImageHistogram>>,
 }
 
@@ -92,7 +91,6 @@ pub struct ExifSummary {
     pub orientation: u32,
     pub sensor_dims: Option<(u32, u32)>,
     pub fields: Vec<(String, String)>,
-    pub ai_prompt: Vec<(String, String)>,
 }
 
 impl Default for ExifSummary {
@@ -101,7 +99,6 @@ impl Default for ExifSummary {
             orientation: 1,
             sensor_dims: None,
             fields: Vec::new(),
-            ai_prompt: Vec::new(),
         }
     }
 }
@@ -121,8 +118,7 @@ pub fn read_exif_orientation(path: &Path) -> u32 {
         .unwrap_or(1)
 }
 
-/// Parses orientation, human-readable EXIF fields, true sensor dimensions, and JPEG/WebP AI
-/// prompts (`UserComment` / `ImageDescription`) in a single file open.
+/// Parses orientation, human-readable EXIF fields, and true sensor dimensions in a single file open.
 pub fn read_exif_summary(path: &Path) -> ExifSummary {
     let Ok(file) = File::open(path) else {
         return ExifSummary::default();
@@ -219,147 +215,10 @@ pub fn read_exif_summary(path: &Path) -> ExifSummary {
         ));
     }
 
-    // Extract Stable Diffusion / ComfyUI / Civitai prompts embedded in JPEG/WebP EXIF tags.
-    let mut ai_prompt = Vec::new();
-    if let Some(field) = exif.get_field(exif::Tag::UserComment, exif::In::PRIMARY) {
-        if let Some(text) = decode_exif_user_comment(field) {
-            if looks_like_ai_or_rich_comment(&text) {
-                ai_prompt.push(("EXIF UserComment".to_string(), truncate_meta(&text, 1600)));
-            }
-        }
-    }
-    if let Some(field) = exif.get_field(exif::Tag::ImageDescription, exif::In::PRIMARY) {
-        let val = field
-            .display_value()
-            .to_string()
-            .trim()
-            .trim_matches('"')
-            .to_string();
-        if looks_like_ai_or_rich_comment(&val) {
-            ai_prompt.push(("EXIF Description".to_string(), truncate_meta(&val, 1600)));
-        }
-    }
-
     ExifSummary {
         orientation,
         sensor_dims,
         fields,
-        ai_prompt,
-    }
-}
-
-fn decode_exif_user_comment(field: &exif::Field) -> Option<String> {
-    if let exif::Value::Undefined(bytes, _) = &field.value {
-        if bytes.len() <= 8 {
-            return None;
-        }
-        let prefix = &bytes[..8];
-        let body = &bytes[8..];
-        let text = if prefix.starts_with(b"UNICODE") {
-            let mut u16s = Vec::with_capacity(body.len() / 2);
-            let big_endian = body.starts_with(&[0x00]) || body.starts_with(&[0xFE, 0xFF]);
-            for pair in body.chunks_exact(2) {
-                let code = if big_endian {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                };
-                if code != 0 && code != 0xFEFF {
-                    u16s.push(code);
-                }
-            }
-            String::from_utf16_lossy(&u16s)
-        } else {
-            String::from_utf8_lossy(body)
-                .trim_matches('\0')
-                .to_string()
-        };
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    let fallback = field
-        .display_value()
-        .to_string()
-        .trim()
-        .trim_matches('"')
-        .to_string();
-    if fallback.is_empty() {
-        None
-    } else {
-        Some(fallback)
-    }
-}
-
-fn looks_like_ai_or_rich_comment(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    s.len() >= 12
-        && (lower.contains("steps:")
-            || lower.contains("sampler:")
-            || lower.contains("negative prompt")
-            || lower.contains("cfg scale")
-            || lower.contains("\"prompt\"")
-            || lower.contains("\"workflow\"")
-            || lower.contains("checkpoint")
-            || s.len() >= 40)
-}
-
-/// Extracts PNG text metadata chunks (e.g., Stable Diffusion / ComfyUI / NovelAI prompts).
-pub fn read_png_text_metadata(path: &Path) -> Vec<(String, String)> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext != "png" && ext != "apng" {
-        return Vec::new();
-    }
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    let decoder = png::Decoder::new(BufReader::with_capacity(64 * 1024, file));
-    let Ok(reader) = decoder.read_info() else {
-        return Vec::new();
-    };
-    let info = reader.info();
-    let mut out = Vec::new();
-
-    for chunk in &info.uncompressed_latin1_text {
-        let k = chunk.keyword.trim();
-        let v = chunk.text.trim();
-        if !k.is_empty() && !v.is_empty() {
-            out.push((k.to_string(), truncate_meta(v, 1600)));
-        }
-    }
-    for chunk in &info.compressed_latin1_text {
-        if let Ok(text) = chunk.get_text() {
-            let k = chunk.keyword.trim();
-            let v = text.trim();
-            if !k.is_empty() && !v.is_empty() {
-                out.push((k.to_string(), truncate_meta(v, 1600)));
-            }
-        }
-    }
-    for chunk in &info.utf8_text {
-        if let Ok(text) = chunk.get_text() {
-            let k = chunk.keyword.trim();
-            let v = text.trim();
-            if !k.is_empty() && !v.is_empty() {
-                out.push((k.to_string(), truncate_meta(v, 1600)));
-            }
-        }
-    }
-    out
-}
-
-fn truncate_meta(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars).collect();
-        out.push('…');
-        out
     }
 }
 
@@ -486,13 +345,5 @@ mod tests {
         );
         let local = format_system_time_local(Some(UNIX_EPOCH + std::time::Duration::from_secs(86_400)));
         assert!(local.starts_with("1970-01-0"));
-    }
-
-    #[test]
-    fn ai_comment_heuristic_filters_short_noise_and_keeps_prompts() {
-        assert!(!looks_like_ai_or_rich_comment("hello"));
-        assert!(looks_like_ai_or_rich_comment(
-            "a portrait photo, Steps: 28, Sampler: DPM++ 2M, CFG scale: 7"
-        ));
     }
 }

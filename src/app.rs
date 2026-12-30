@@ -24,7 +24,7 @@ use crate::updater::{
     AppReleaseInfo, ComponentKind, ComponentReleaseInfo, LocalComponentStatus, StagedAppUpdate,
     TransferProgress, check_app_release, check_ffmpeg_release, check_mpv_release,
     download_and_stage_app_update, install_component, launch_update_script, open_external_target,
-    probe_local_components, remove_managed_component,
+    probe_local_components, read_component_manifest, remove_managed_component,
 };
 use crate::video::{
     VideoMeta, VideoPlayer, VideoTools, find_video_tools, missing_video_tools_message,
@@ -268,9 +268,16 @@ pub struct LumeView {
     pub context_menu_pos: Option<(f32, f32)>,
     pub file_assoc_registered: bool,
     pub file_assoc_busy: bool,
+    pub file_assoc_probing: bool,
+    file_assoc_probe_seq: u64,
     pub context_menu_registered: bool,
     pub format_assoc_statuses: Vec<file_assoc::FormatAssocStatus>,
     pub minimal_mode: bool,
+    pub minimal_pill_visible: bool,
+    minimal_pill_hovered: bool,
+    minimal_pill_last_move: Instant,
+    minimal_pill_idle_timeout_ms: u64,
+    minimal_pill_timer_armed: bool,
     pub show_clean_mode: bool,
     pub expected_fullscreen: bool,
     pub is_dragging_files: bool,
@@ -306,6 +313,10 @@ pub struct LumeView {
     // On-demand Settings component detection & GitHub update state (zero startup network I/O).
     pub component_status: LocalComponentStatus,
     pub component_probing: bool,
+    component_probed_once: bool,
+    pub startup_tools_probed: bool,
+    pub startup_assoc_probed: bool,
+    settings_auto_checked_updates: bool,
     pub app_update_checking: bool,
     pub app_release: Option<AppReleaseInfo>,
     pub app_update_error: Option<String>,
@@ -360,24 +371,34 @@ impl LumeView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let cache = ImageCacheManager::new_with_video(
-            config.max_cache_mb,
-            config.ffmpeg_path.as_deref(),
-        );
+        let minimal_mode = config.start_minimal;
+        let has_initial_video = initial_paths.iter().any(|p| is_supported_video(p));
+        let derive_thumbs_init = !minimal_mode && config.show_gallery;
+        let cache = if has_initial_video {
+            let c = ImageCacheManager::new_with_video(
+                config.max_cache_mb,
+                config.ffmpeg_path.as_deref(),
+            );
+            c.set_derive_thumbs(derive_thumbs_init);
+            c
+        } else {
+            ImageCacheManager::new_lazy(config.max_cache_mb, derive_thumbs_init)
+        };
         let video_tools = cache.video_tools();
-        let mpv_dll_path = find_libmpv(config.mpv_path.as_deref());
+        let mpv_dll_path = if has_initial_video {
+            find_libmpv(config.mpv_path.as_deref())
+        } else {
+            None
+        };
         let compare_looping = config.video_loop;
         let folder_tree_resize_start_width = config.folder_tree_width;
         let mut folder_tree = FolderTreeState::new();
         folder_tree.set_sort(config.folder_tree_sort_by, config.folder_tree_sort_desc);
         let expected_fullscreen = window.is_fullscreen();
-        let file_assoc_registered = file_assoc::is_registered();
-        let context_menu_registered = file_assoc::is_context_menu_registered();
         let favorites = load_favorites();
         let app_icon = load_app_icon();
         let last_window_width = config.window_width.clamp(360.0, 3840.0);
         let last_window_height = config.window_height.clamp(380.0, 2160.0);
-        let minimal_mode = config.start_minimal;
         let mut viewport = Viewport::default();
         viewport.mode = config.zoom_mode;
 
@@ -441,11 +462,18 @@ impl LumeView {
             show_toolbar_overflow: false,
             show_filter_overflow: false,
             context_menu_pos: None,
-            file_assoc_registered,
+            file_assoc_registered: false,
             file_assoc_busy: false,
-            context_menu_registered,
+            file_assoc_probing: false,
+            file_assoc_probe_seq: 0,
+            context_menu_registered: false,
             format_assoc_statuses: Vec::new(),
             minimal_mode,
+            minimal_pill_visible: false,
+            minimal_pill_hovered: false,
+            minimal_pill_last_move: Instant::now(),
+            minimal_pill_idle_timeout_ms: 1600,
+            minimal_pill_timer_armed: false,
             show_clean_mode: false,
             expected_fullscreen,
             is_dragging_files: false,
@@ -479,6 +507,10 @@ impl LumeView {
 
             component_status: LocalComponentStatus::default(),
             component_probing: false,
+            component_probed_once: false,
+            startup_tools_probed: has_initial_video,
+            startup_assoc_probed: false,
+            settings_auto_checked_updates: false,
             app_update_checking: false,
             app_release: None,
             app_update_error: None,
@@ -535,6 +567,47 @@ impl LumeView {
         if !initial_paths.is_empty() {
             this.open_paths(initial_paths, window, cx);
         }
+
+        // Defer secondary startup discovery (PATH scan for FFmpeg/libmpv + HKCU registry flags)
+        // off the UI thread so double-clicking a photo starts decoding at t=0ms with zero stalls.
+        let ff_ov = this.config.ffmpeg_path.clone();
+        let mpv_ov = this.config.mpv_path.clone();
+        let need_tools = !has_initial_video;
+        cx.spawn(async move |this, cx| {
+            let (tools, mpv_p, reg, ctx_reg) = cx
+                .background_executor()
+                .spawn(async move {
+                    let tools = if need_tools {
+                        find_video_tools(ff_ov.as_deref())
+                    } else {
+                        None
+                    };
+                    let mpv_p = if need_tools {
+                        find_libmpv(mpv_ov.as_deref())
+                    } else {
+                        None
+                    };
+                    let reg = file_assoc::is_registered();
+                    let ctx_reg = file_assoc::is_context_menu_registered();
+                    (tools, mpv_p, reg, ctx_reg)
+                })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                if need_tools && !t.startup_tools_probed {
+                    t.video_tools = tools.clone();
+                    t.cache.set_video_tools(tools);
+                    t.mpv_dll_path = mpv_p;
+                    t.startup_tools_probed = true;
+                }
+                t.file_assoc_registered = reg;
+                t.context_menu_registered = ctx_reg;
+                t.startup_assoc_probed = true;
+                if t.show_settings {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
 
         this
     }
@@ -596,7 +669,7 @@ impl LumeView {
     pub fn flush_window_bounds(&mut self) {
         if self.window_bounds_dirty {
             self.window_bounds_dirty = false;
-            self.config.save();
+            self.config.save_sync();
         }
     }
 
@@ -815,6 +888,7 @@ impl LumeView {
         }
         if path.is_dir() {
             self.minimal_mode = false;
+            self.cache.set_derive_thumbs(self.config.show_gallery);
             self.folder_tree.set_root(path.clone());
             self.load_directory_into_view(path, window, cx);
             return;
@@ -1357,8 +1431,15 @@ impl LumeView {
             self.show_help = false;
             self.show_toolbar_overflow = false;
             self.show_filter_overflow = false;
-            self.refresh_file_assoc_status(cx);
-            self.refresh_local_component_status(cx);
+            // Zero synchronous Win32 registry/DLL work on UI thread — probe lazily per active tab.
+            match self.settings_tab {
+                SettingsTab::FileAssoc => self.refresh_file_assoc_status(cx),
+                SettingsTab::VideoComponents if !self.component_probed_once => {
+                    self.refresh_local_component_status(cx);
+                }
+                _ => {}
+            }
+            self.trigger_silent_settings_update_check(cx);
         }
         cx.notify();
     }
@@ -1369,14 +1450,94 @@ impl LumeView {
         self.show_help = false;
         self.show_toolbar_overflow = false;
         self.show_filter_overflow = false;
-        self.refresh_file_assoc_status(cx);
-        self.refresh_local_component_status(cx);
+        match tab {
+            SettingsTab::FileAssoc => self.refresh_file_assoc_status(cx),
+            SettingsTab::VideoComponents if !self.component_probed_once => {
+                self.refresh_local_component_status(cx);
+            }
+            _ => {}
+        }
+        self.trigger_silent_settings_update_check(cx);
         cx.notify();
+    }
+
+    /// Runs a one-shot silent background update check the first time Settings is opened in this
+    /// session (never on app startup, never shows error toasts when offline) so nav badges only
+    /// light up when an update is actually available.
+    fn trigger_silent_settings_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.settings_auto_checked_updates {
+            return;
+        }
+        self.settings_auto_checked_updates = true;
+        let check_app = self.app_release.is_none() && !self.app_update_checking;
+        let check_mpv = self.mpv_release.is_none() && !self.mpv_checking;
+        let check_ff = self.ffmpeg_release.is_none() && !self.ffmpeg_checking;
+        cx.spawn(async move |this, cx| {
+            let (app_res, mpv_m, mpv_r, ff_m, ff_r) = cx
+                .background_executor()
+                .spawn(async move {
+                    let app_res = if check_app {
+                        check_app_release().ok()
+                    } else {
+                        None
+                    };
+                    let mpv_m = read_component_manifest(ComponentKind::Mpv);
+                    let mpv_r = if check_mpv && mpv_m.is_some() {
+                        check_mpv_release().ok()
+                    } else {
+                        None
+                    };
+                    let ff_m = read_component_manifest(ComponentKind::Ffmpeg);
+                    let ff_r = if check_ff && ff_m.is_some() {
+                        check_ffmpeg_release().ok()
+                    } else {
+                        None
+                    };
+                    (app_res, mpv_m, mpv_r, ff_m, ff_r)
+                })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                let mut changed = false;
+                if let Some(rel) = app_res {
+                    if t.app_release.is_none() {
+                        t.app_release = Some(rel);
+                        changed = true;
+                    }
+                }
+                if t.component_status.mpv_managed.is_none() && mpv_m.is_some() {
+                    t.component_status.mpv_managed = mpv_m;
+                    changed = true;
+                }
+                if let Some(rel) = mpv_r {
+                    if t.mpv_release.is_none() {
+                        t.mpv_release = Some(rel);
+                        changed = true;
+                    }
+                }
+                if t.component_status.ffmpeg_managed.is_none() && ff_m.is_some() {
+                    t.component_status.ffmpeg_managed = ff_m;
+                    changed = true;
+                }
+                if let Some(rel) = ff_r {
+                    if t.ffmpeg_release.is_none() {
+                        t.ffmpeg_release = Some(rel);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.settings_tab = tab;
-        if tab == SettingsTab::VideoComponents && !self.component_probing {
+        if tab == SettingsTab::VideoComponents
+            && !self.component_probing
+            && !self.component_probed_once
+        {
             self.refresh_local_component_status(cx);
         } else if tab == SettingsTab::FileAssoc {
             self.refresh_file_assoc_status(cx);
@@ -1398,6 +1559,8 @@ impl LumeView {
                 .await;
             let _ = this.update(cx, |t, cx| {
                 t.component_probing = false;
+                t.component_probed_once = true;
+                t.startup_tools_probed = true;
                 t.mpv_dll_path = status.mpv_path.clone();
                 t.video_tools = status.ffmpeg_tools.clone();
                 t.cache.set_video_tools(status.ffmpeg_tools.clone());
@@ -1900,14 +2063,35 @@ impl LumeView {
     }
 
     pub fn refresh_file_assoc_status(&mut self, cx: &mut Context<Self>) {
-        self.file_assoc_registered = file_assoc::is_registered();
-        self.context_menu_registered = file_assoc::is_context_menu_registered();
-        self.format_assoc_statuses = file_assoc::query_format_statuses(
-            self.config.file_assoc_include_raw,
-            self.config.file_assoc_include_video,
-            self.config.file_assoc_scope,
-        );
-        cx.notify();
+        self.file_assoc_probe_seq = self.file_assoc_probe_seq.wrapping_add(1);
+        let seq = self.file_assoc_probe_seq;
+        self.file_assoc_probing = true;
+        let inc_raw = self.config.file_assoc_include_raw;
+        let inc_vid = self.config.file_assoc_include_video;
+        let scope = self.config.file_assoc_scope;
+        cx.spawn(async move |this, cx| {
+            let (registered, ctx_menu, statuses) = cx
+                .background_executor()
+                .spawn(async move {
+                    let registered = file_assoc::is_registered();
+                    let ctx_menu = file_assoc::is_context_menu_registered();
+                    let statuses = file_assoc::query_format_statuses(inc_raw, inc_vid, scope);
+                    (registered, ctx_menu, statuses)
+                })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                if t.file_assoc_probe_seq != seq {
+                    return;
+                }
+                t.file_assoc_probing = false;
+                t.file_assoc_registered = registered;
+                t.context_menu_registered = ctx_menu;
+                t.startup_assoc_probed = true;
+                t.format_assoc_statuses = statuses;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn schedule_file_assoc_recheck(&self, cx: &mut Context<Self>) {
@@ -2119,6 +2303,9 @@ impl LumeView {
             return;
         }
         self.minimal_mode = false;
+        self.minimal_pill_visible = false;
+        self.minimal_pill_hovered = false;
+        self.cache.set_derive_thumbs(self.config.show_gallery);
         if let Some(dir) = self.current_dir.clone() {
             if self.folder_tree.root.is_none() {
                 self.folder_tree.set_root(dir);
@@ -2150,6 +2337,9 @@ impl LumeView {
                 self.exit_compare_mode(window, cx);
             }
             self.minimal_mode = true;
+            self.minimal_pill_visible = false;
+            self.minimal_pill_hovered = false;
+            self.cache.set_derive_thumbs(false);
             self.show_clean_mode = false;
             self.show_toolbar_overflow = false;
             self.show_filter_overflow = false;
@@ -2806,6 +2996,7 @@ impl LumeView {
             if changed {
                 cx.notify();
             }
+            self.update_minimal_pill_for_cursor(event, window, cx);
             return;
         }
         if let Some((drag_idx, (sx, sy))) = self.gallery_drag_pending {
@@ -2971,6 +3162,13 @@ impl LumeView {
         let gen_id = self.cache.bump_generation();
 
         if is_video {
+            if !self.startup_tools_probed {
+                let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
+                self.video_tools = tools.clone();
+                self.cache.set_video_tools(tools);
+                self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
+                self.startup_tools_probed = true;
+            }
             self.active_image = None;
             self.clear_active_video(window, cx);
             self.video_open_seq = self.video_open_seq.wrapping_add(1);
@@ -5204,6 +5402,8 @@ impl LumeView {
 
     pub fn toggle_gallery(&mut self, cx: &mut Context<Self>) {
         self.config.show_gallery = !self.config.show_gallery;
+        self.cache
+            .set_derive_thumbs(!self.minimal_mode && self.config.show_gallery);
         self.config.save();
         if self.config.show_gallery {
             if let Some(idx) = self.current_index {
@@ -6022,9 +6222,168 @@ fn format_duration_short(dur: Duration) -> String {
     }
 }
 
+impl LumeView {
+    /// Updates minimal-mode bottom pill visibility from root cursor coordinates with hysteresis
+    /// so moving near the bottom edge reveals the pill smoothly without `.occlude()` hover flicker.
+    fn update_minimal_pill_for_cursor(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let eligible = self.minimal_mode
+            && !self.show_clean_mode
+            && !self.compare_active
+            && !self.color_picker_active
+            && !self.show_settings
+            && !self.show_help
+            && !self.rename_active
+            && !self.show_quick_archive
+            && self.context_menu_pos.is_none()
+            && !self.is_active_video()
+            && self.current_entry().is_some();
+        if !eligible {
+            if self.minimal_pill_visible {
+                self.minimal_pill_visible = false;
+                self.minimal_pill_hovered = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        let win_w = f32::from(window.bounds().size.width);
+        let win_h = f32::from(window.bounds().size.height);
+        let should_show = next_minimal_pill_visible(
+            self.minimal_pill_visible,
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            win_w,
+            win_h,
+        );
+        if should_show {
+            self.minimal_pill_last_move = Instant::now();
+            self.minimal_pill_idle_timeout_ms = 1600;
+            if !self.minimal_pill_visible {
+                self.minimal_pill_visible = true;
+                self.arm_minimal_pill_auto_hide(cx);
+                cx.notify();
+            } else if !self.minimal_pill_timer_armed && !self.minimal_pill_hovered {
+                self.arm_minimal_pill_auto_hide(cx);
+            }
+        } else if self.minimal_pill_visible && !self.minimal_pill_hovered {
+            self.minimal_pill_visible = false;
+            cx.notify();
+        }
+    }
+
+    pub fn handle_minimal_pill_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.minimal_pill_hovered = hovered;
+        self.minimal_pill_last_move = Instant::now();
+        if hovered {
+            self.minimal_pill_idle_timeout_ms = 1600;
+            if !self.minimal_pill_visible {
+                self.minimal_pill_visible = true;
+                cx.notify();
+            }
+        } else if self.minimal_pill_visible {
+            self.minimal_pill_idle_timeout_ms = 600;
+            self.arm_minimal_pill_auto_hide(cx);
+        }
+    }
+
+    pub fn handle_minimal_pill_mouse_move(&mut self) {
+        self.minimal_pill_hovered = true;
+        self.minimal_pill_last_move = Instant::now();
+    }
+
+    fn arm_minimal_pill_auto_hide(&mut self, cx: &mut Context<Self>) {
+        if self.minimal_pill_timer_armed {
+            return;
+        }
+        self.minimal_pill_timer_armed = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next_wait = this
+                    .update(cx, |this, cx| {
+                        if !this.minimal_pill_visible || !this.minimal_mode {
+                            this.minimal_pill_timer_armed = false;
+                            return None;
+                        }
+                        if this.minimal_pill_hovered {
+                            return Some(Duration::from_millis(350));
+                        }
+                        let timeout = Duration::from_millis(this.minimal_pill_idle_timeout_ms);
+                        let elapsed = this.minimal_pill_last_move.elapsed();
+                        if elapsed >= timeout {
+                            this.minimal_pill_visible = false;
+                            this.minimal_pill_timer_armed = false;
+                            cx.notify();
+                            None
+                        } else {
+                            Some(
+                                timeout
+                                    .saturating_sub(elapsed)
+                                    .max(Duration::from_millis(60)),
+                            )
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                let Some(wait) = next_wait else {
+                    break;
+                };
+                cx.background_executor().timer(wait).await;
+            }
+        })
+        .detach();
+    }
+}
+
+/// Schmitt-trigger bottom reveal check (`<= 80 px` reveals; `> 112 px` hides).
+pub(crate) fn next_minimal_pill_visible(
+    currently_visible: bool,
+    cursor_x: f32,
+    cursor_y: f32,
+    win_w: f32,
+    win_h: f32,
+) -> bool {
+    if win_w <= 0.0 || win_h <= 0.0 {
+        return false;
+    }
+    let in_x = cursor_x >= 0.0 && cursor_x <= win_w;
+    let dist_bottom = win_h - cursor_y;
+    if currently_visible {
+        in_x && dist_bottom >= 0.0 && dist_bottom <= 112.0
+    } else {
+        in_x && dist_bottom >= 0.0 && dist_bottom <= 80.0
+    }
+}
+
 impl Render for LumeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.device_scale = window.scale_factor();
         crate::ui::render_root(self, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_minimal_pill_visible;
+
+    #[test]
+    fn minimal_pill_hysteresis_reveals_at_bottom_and_avoids_edge_flicker() {
+        // Hidden initially in middle of 1280x800 window.
+        assert!(!next_minimal_pill_visible(false, 640.0, 400.0, 1280.0, 800.0));
+        // Just above 80px trigger zone stays hidden.
+        assert!(!next_minimal_pill_visible(false, 640.0, 710.0, 1280.0, 800.0));
+        // Entering bottom 80px reveals pill.
+        assert!(next_minimal_pill_visible(false, 640.0, 740.0, 1280.0, 800.0));
+        // Once visible, moving into 80..112px deadband keeps it steady (no flicker).
+        assert!(next_minimal_pill_visible(true, 640.0, 700.0, 1280.0, 800.0));
+        // Moving above 112px from bottom hides immediately.
+        assert!(!next_minimal_pill_visible(true, 640.0, 680.0, 1280.0, 800.0));
+        // Cursor outside window bounds hides cleanly.
+        assert!(!next_minimal_pill_visible(true, -5.0, 760.0, 1280.0, 800.0));
+        assert!(!next_minimal_pill_visible(true, 640.0, 810.0, 1280.0, 800.0));
     }
 }

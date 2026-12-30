@@ -1,7 +1,7 @@
 use crate::folder::is_supported_raw;
 use crate::metadata::{
     ImageMetadata, compute_bgra_histogram, format_system_time_local, read_exif_orientation,
-    read_exif_summary, read_png_text_metadata,
+    read_exif_summary,
 };
 use crate::raw::{decode_raw_full, decode_raw_thumbnail};
 use anyhow::{Context, Result, anyhow};
@@ -191,8 +191,6 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
 
     let decode_ms = start.elapsed().as_secs_f32() * 1000.0;
     let render_image = Arc::new(RenderImage::new(frames));
-    let mut ai_prompt = read_png_text_metadata(path);
-    ai_prompt.extend(exif_summary.ai_prompt);
 
     Ok(DecodedImage {
         render_image,
@@ -217,7 +215,6 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
             raw_preview_dims,
             modified_text,
             exif: exif_summary.fields,
-            ai_prompt,
             histogram,
         },
     })

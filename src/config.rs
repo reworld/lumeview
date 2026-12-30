@@ -8,8 +8,25 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, mpsc};
 
 static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+static CONFIG_SAVER: LazyLock<mpsc::Sender<(PathBuf, Vec<u8>)>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
+    let _ = std::thread::Builder::new()
+        .name("lumeview-cfg-save".into())
+        .spawn(move || {
+            while let Ok(mut pending) = rx.recv() {
+                // Coalesce bursty UI toggle saves into a single atomic write.
+                while let Ok(newer) = rx.try_recv() {
+                    pending = newer;
+                }
+                let _ = write_file_atomic(&pending.0, &pending.1);
+            }
+        });
+    tx
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VideoEnginePreference {
@@ -173,7 +190,19 @@ impl AppConfig {
         cfg
     }
 
+    /// Queues an atomic config write on a dedicated coalescing background thread so UI toggles
+    /// never block on NTFS/Defender file I/O.
     pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = CONFIG_SAVER.send((path, json.into_bytes()));
+        }
+    }
+
+    /// Writes config synchronously to disk (used on window close / Drop).
+    pub fn save_sync(&self) {
         let Some(path) = Self::config_path() else {
             return;
         };

@@ -8,7 +8,19 @@
 use crate::video::{HdrTransfer, ToolSource, VideoMeta};
 use anyhow::{Result, anyhow};
 use std::env;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
+
+static MPV_API_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64, u64), Option<(u16, u16)>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Clears cached `libmpv` API version probe results (e.g. after installing or removing a DLL).
+pub fn invalidate_libmpv_api_cache() {
+    MPV_API_CACHE.lock().clear();
+}
 use std::time::Duration;
 
 /// Discovery candidate filenames for `libmpv` on Windows.
@@ -124,14 +136,32 @@ pub struct MpvPollUpdate {
 
 /// Probes the client API `(major, minor)` version exported by a `libmpv-2.dll`,
 /// immediately unloading the DLL afterwards so the file is never held locked.
+/// Probes `libmpv-2.dll`'s C API version (`(major, minor)`) via `LoadLibraryExW` and caches
+/// the result keyed by `(path, file_size, mtime)` so Settings switches never repeatedly load
+/// and unload a 30+ MB DLL on disk.
 pub fn probe_libmpv_api_version(dll_path: &Path) -> Option<(u16, u16)> {
     #[cfg(windows)]
     {
-        let lib = win_mpv::MpvLibrary::load(dll_path).ok()?;
-        let raw = unsafe { (lib.mpv_client_api_version)() };
-        let major = ((raw >> 16) & 0xFFFF) as u16;
-        let minor = (raw & 0xFFFF) as u16;
-        Some((major, minor))
+        let meta = std::fs::metadata(dll_path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cache_key = (dll_path.to_path_buf(), meta.len(), mtime);
+        if let Some(hit) = MPV_API_CACHE.lock().get(&cache_key).copied() {
+            return hit;
+        }
+        let result = (|| {
+            let lib = win_mpv::MpvLibrary::load(dll_path).ok()?;
+            let raw = unsafe { (lib.mpv_client_api_version)() };
+            let major = ((raw >> 16) & 0xFFFF) as u16;
+            let minor = (raw & 0xFFFF) as u16;
+            Some((major, minor))
+        })();
+        MPV_API_CACHE.lock().insert(cache_key, result);
+        result
     }
     #[cfg(not(windows))]
     {

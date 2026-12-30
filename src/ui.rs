@@ -7,7 +7,7 @@ use crate::icons;
 use crate::theme::{CheckerMode, Palette, ThemeMode};
 use crate::updater::{
     APP_RELEASES_URL, APP_REPO_URL, APP_VERSION, ComponentKind, FFMPEG_RELEASES_URL,
-    MPV_RELEASES_URL, StagedAppUpdate,
+    MPV_RELEASES_URL, ReleaseNoteBlock, StagedAppUpdate,
 };
 use crate::viewport::ZoomMode;
 use gpui::{
@@ -422,10 +422,15 @@ pub fn render_root(
         && this.minimal_mode
         && !this.compare_active
         && has_media
-        && !this.dragging
         && !this.color_picker_active
+        && !this.show_settings
+        && !this.show_help
+        && !this.rename_active
+        && !this.show_quick_archive
+        && this.context_menu_pos.is_none()
         && !show_single_video_bar
-        && !show_single_anim_bar;
+        && !show_single_anim_bar
+        && (compact_mode || this.minimal_pill_visible);
     let show_compact_touch_bar = compact_mode
         && enhanced
         && !this.compare_active
@@ -538,7 +543,7 @@ pub fn render_root(
                                 .into_any_element()
                         })
                         .when(show_minimal_image_bar, |el| {
-                            el.child(render_minimal_image_bar(this, compact_mode, p, cx))
+                            el.child(render_minimal_image_bar(this, p, cx))
                         })
                         .when(show_compact_touch_bar, |el| {
                             el.child(render_compact_touch_bar(this, p, cx))
@@ -2098,11 +2103,11 @@ fn render_viewport_canvas(
 }
 
 /// Minimal-mode bottom floating pill for static images:
-/// On desktop it stays completely invisible (`opacity 0`) until hovered near the bottom edge
-/// so the image has zero obstruction; on narrow/touch RDP windows it remains gently visible.
+/// On desktop it stays unmounted (`0` canvas obstruction) until the cursor enters the bottom
+/// `80 px` band, stays locked visible while hovering the pill, and hides smoothly on exit;
+/// on narrow touch/phone RDP windows (`compact_mode`) it stays always accessible.
 fn render_minimal_image_bar(
     this: &LumeView,
-    compact_mode: bool,
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
@@ -2149,11 +2154,9 @@ fn render_minimal_image_bar(
         .items_center()
         .gap(px(3.0))
         .occlude()
+        .on_hover(cx.listener(|t, hovered, _, cx| t.handle_minimal_pill_hover(*hovered, cx)))
+        .on_mouse_move(cx.listener(|t, _, _, _| t.handle_minimal_pill_mouse_move()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when(!compact_mode, |el| {
-            el.opacity(0.0)
-                .group_hover("minimal-bottom-zone", |s| s.opacity(1.0))
-        })
         .when(can_nav, |el| {
             el.child(mini_icon_btn(
                 "min-prev",
@@ -2242,16 +2245,11 @@ fn render_minimal_image_bar(
         );
 
     div()
-        .id("minimal-bottom-zone")
-        .group("minimal-bottom-zone")
         .absolute()
-        .bottom_0()
-        .left(px(56.0))
-        .right(px(56.0))
-        .h(px(68.0))
-        .pb(px(14.0))
+        .bottom(px(12.0))
+        .left_0()
+        .right_0()
         .flex()
-        .items_end()
         .justify_center()
         .child(pill)
 }
@@ -4002,18 +4000,33 @@ fn render_settings_overlay(
     let cs = &this.component_status;
     let mpv_ok = cs.mpv_path.is_some() || this.mpv_dll_path.is_some();
     let ff_ok = cs.ffmpeg_tools.is_some() || this.video_tools.is_some();
-    let video_dot: Option<Rgba> = if mpv_ok && ff_ok {
-        Some(p.success)
-    } else if mpv_ok || ff_ok {
+    let mpv_has_update = cs
+        .mpv_managed
+        .as_ref()
+        .zip(this.mpv_release.as_ref())
+        .is_some_and(|(m, r)| m.tag != r.tag_name || m.asset_name != r.asset_name);
+    let ff_has_update = cs
+        .ffmpeg_managed
+        .as_ref()
+        .zip(this.ffmpeg_release.as_ref())
+        .is_some_and(|(m, r)| m.tag != r.tag_name || m.asset_name != r.asset_name);
+
+    // Actionable-only nav dots: silent when configured & up-to-date; amber when unconfigured;
+    // accent blue when a newer update is detected.
+    let video_dot: Option<Rgba> = if mpv_has_update || ff_has_update {
+        Some(p.accent)
+    } else if this.startup_tools_probed && (!mpv_ok || !ff_ok) {
         Some(p.warning)
     } else {
         None
     };
-    let assoc_dot: Option<Rgba> = if this.file_assoc_registered {
-        Some(p.success)
-    } else {
-        None
-    };
+    let assoc_dot: Option<Rgba> =
+        if this.startup_assoc_probed && !this.file_assoc_registered && !this.context_menu_registered
+        {
+            Some(p.warning)
+        } else {
+            None
+        };
     let update_dot: Option<Rgba> = if this.app_release.as_ref().is_some_and(|r| r.is_newer) {
         Some(p.accent)
     } else {
@@ -5121,54 +5134,67 @@ fn render_settings_tab_file_assoc(
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(this.format_assoc_statuses.iter().enumerate().map(|(i, st)| {
-                            let owned = st.is_lumeview;
-                            let app_short: String = st.current_app.chars().take(10).collect();
+                .when(
+                    this.format_assoc_statuses.is_empty() && this.file_assoc_probing,
+                    |el| {
+                        el.child(
                             div()
-                                .id(ElementId::named_usize("assoc-st", i))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(if owned { p.accent_bg } else { p.chrome_bg })
-                                .border_1()
-                                .border_color(if owned { p.success } else { p.border })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
                                 .text_xs()
-                                .when(!owned, |el| {
-                                    el.cursor_pointer()
-                                        .hover(move |s| s.bg(p.surface_hover))
-                                        .on_click(cx.listener(|t, _, _, cx| {
-                                            t.register_default_app(true, cx);
-                                        }))
-                                })
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if owned { p.success } else { p.text })
-                                        .child(if owned {
-                                            format!("✓ .{}", st.ext.to_ascii_uppercase())
-                                        } else {
-                                            format!(".{}", st.ext.to_ascii_uppercase())
-                                        }),
-                                )
-                                .when(!owned, |el| {
-                                    el.child(
-                                        div()
-                                            .text_color(p.text_dim)
-                                            .child(format!("· {app_short}")),
-                                    )
-                                })
-                        })),
+                                .text_color(p.text_dim)
+                                .child("正在后台检测系统默认关联状态…"),
+                        )
+                    },
                 )
+                .when(!this.format_assoc_statuses.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(this.format_assoc_statuses.iter().enumerate().map(|(i, st)| {
+                                let owned = st.is_lumeview;
+                                let app_short: String = st.current_app.chars().take(10).collect();
+                                div()
+                                    .id(ElementId::named_usize("assoc-st", i))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(if owned { p.accent_bg } else { p.chrome_bg })
+                                    .border_1()
+                                    .border_color(if owned { p.success } else { p.border })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_xs()
+                                    .when(!owned, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(p.surface_hover))
+                                            .on_click(cx.listener(|t, _, _, cx| {
+                                                t.register_default_app(true, cx);
+                                            }))
+                                    })
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if owned { p.success } else { p.text })
+                                            .child(if owned {
+                                                format!("✓ .{}", st.ext.to_ascii_uppercase())
+                                            } else {
+                                                format!(".{}", st.ext.to_ascii_uppercase())
+                                            }),
+                                    )
+                                    .when(!owned, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(p.text_dim)
+                                                .child(format!("· {app_short}")),
+                                        )
+                                    })
+                            })),
+                    )
+                })
                 .when(owned_statuses < total_statuses, |el| {
                     el.child(
                         div()
@@ -6090,12 +6116,120 @@ fn render_settings_tab_about_update(
                                             })
                                             .child(status_line),
                                     )
-                                    .when(!rel.notes_summary.is_empty(), |el| {
+                                    .when(!rel.notes_blocks.is_empty(), |el| {
                                         el.child(
                                             div()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child(rel.notes_summary.clone()),
+                                                .id("release-notes-scroll")
+                                                .max_h(px(210.0))
+                                                .overflow_y_scroll()
+                                                .pt(px(6.0))
+                                                .pr(px(6.0))
+                                                .border_t_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .children(rel.notes_blocks.iter().enumerate().map(
+                                                    |(idx, block)| match block {
+                                                        ReleaseNoteBlock::Heading { level, text } => {
+                                                            div()
+                                                                .pt(px(if idx > 0 { 4.0 } else { 0.0 }))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if *level <= 2 {
+                                                                    p.text
+                                                                } else {
+                                                                    p.accent
+                                                                })
+                                                                .child(text.clone())
+                                                                .into_any_element()
+                                                        }
+                                                        ReleaseNoteBlock::Bullet {
+                                                            indent,
+                                                            lead,
+                                                            text,
+                                                        } => div()
+                                                            .pl(px((*indent as f32) * 12.0))
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_start()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .text_xs()
+                                                                    .text_color(if *indent == 0 {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.text_dim
+                                                                    })
+                                                                    .child(if *indent == 0 {
+                                                                        "•"
+                                                                    } else {
+                                                                        "◦"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(1.0))
+                                                                    .when_some(
+                                                                        lead.as_ref(),
+                                                                        |el, l| {
+                                                                            el.child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .font_weight(
+                                                                                        FontWeight::SEMIBOLD,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        p.text,
+                                                                                    )
+                                                                                    .child(
+                                                                                        l.clone(),
+                                                                                    ),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(!text.is_empty(), |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    p.text_muted,
+                                                                                )
+                                                                                .child(
+                                                                                    text.clone(),
+                                                                                ),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .into_any_element(),
+                                                        ReleaseNoteBlock::Paragraph { text } => {
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.text_muted)
+                                                                .child(text.clone())
+                                                                .into_any_element()
+                                                        }
+                                                        ReleaseNoteBlock::CodeBlock { lines } => {
+                                                            div()
+                                                                .px(px(8.0))
+                                                                .py(px(5.0))
+                                                                .rounded(px(5.0))
+                                                                .bg(p.panel_bg)
+                                                                .border_1()
+                                                                .border_color(p.border)
+                                                                .text_xs()
+                                                                .text_color(p.text)
+                                                                .child(lines.join("\n"))
+                                                                .into_any_element()
+                                                        }
+                                                    },
+                                                )),
                                         )
                                     }),
                             )
@@ -6825,14 +6959,6 @@ fn render_inspector(
                     })
                     .when_some(img_meta.filter(|m| !m.exif.is_empty()), |el, m| {
                         el.child(section_block_refs("EXIF 拍摄参数", p.accent, p, &m.exif))
-                    })
-                    .when_some(img_meta.filter(|m| !m.ai_prompt.is_empty()), |el, m| {
-                        el.child(section_block_refs(
-                            "AI / 文本元数据",
-                            p.accent,
-                            p,
-                            &m.ai_prompt,
-                        ))
                     })
                 }),
         )

@@ -43,7 +43,7 @@
 ## ✨ 核心特性
 
 ### ⚡ 极简 / 专业双模式与毫秒冷启动
-- **打开图片默认极简模式**：双击图片或视频启动时自动隐藏全部工具栏、目录树、缩略图条、筛选栏与状态栏，**跳过后台缩略图批量解码与目录树扫描**，更轻更快；看静图时底部迷你控制胶囊（切图 / 缩放 / 一键切专业）平时完全隐藏、鼠标移至底部才浮现（画面零遮挡）；看视频时保留完整播控条与音量调节。
+- **打开图片默认极简模式**：双击图片或视频启动时自动隐藏全部工具栏、目录树、缩略图条、筛选栏与状态栏，**跳过后台缩略图批量解码与目录树扫描**，更轻更快；看静图时底部迷你控制胶囊（切图 / 缩放 / 一键切专业）平时隐藏实现画面零遮挡，鼠标移至窗口底部自动浮现、悬停操作不闪烁、移回画面立即收起；看视频时保留完整播控条与音量调节。
 - **一键切换专业模式（`E`）**：点右上角「专业模式」或按 `E`（打开文件夹或进入多图对比时自动切换）即可无损展开完整选片、目录树、筛选排序与同屏对比功能；亦可在「设置 → 浏览与性能」自定义启动默认模式。
 - **原生 D3D11 渲染管线**：根画布保持不透明以走满 GPUI `OpaqueQuadPipeline` 硬件快路径，缩放、拖拽、滚轮切图丝滑不卡顿；双击缩放精准锚定点击点，支持跨图锁定缩放。
 - **相机 JPEG & RAW 秒开**：128 KB 前缀直提 EXIF 内嵌缩略图、纯 Rust `File + Seek` 切片提取相机 RAW 机内高质量预览、单遍融合 `RGB8→BGRA8` 与向量化通道翻转、后台线程派生缩略图不阻塞主线程。
@@ -80,7 +80,7 @@
 
 | 类别 | 支持格式 | 解码方式 |
 | :--- | :--- | :--- |
-| **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL` | 纯 Rust 原生解码（含透明白底导出、EXIF 方向、PNG/JPEG/WebP AI 提示词读取） |
+| **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL` | 纯 Rust 原生解码（含透明白底导出、EXIF 方向与拍摄参数解析） |
 | **动图与矢量** | `GIF / APNG / 动图 WebP / SVG / SVGZ` | 逐帧播放控制 + 全局系统字体 SVG 渲染（`resvg`） |
 | **相机 RAW（19 种）** | `ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW / ERF / MRW / 3FR / IIQ / SR2 / SRF / KDC / DCR` | 纯 Rust 机内高质量预览切片直读 + EXIF / 原始传感器尺寸识别 |
 | **视频容器（20 种）** | `MP4 / M4V / MOV / MKV / WebM / AVI / WMV / FLV / MPG / MPEG / TS / MTS / M2TS / 3GP / OGV / MXF / F4V / ASF / VOB / RMVB` | 动态 `libmpv-2.dll` 优先 + 增强版 `FFmpeg` 兜底（含 HDR10 / HLG / DoVi 识别） |

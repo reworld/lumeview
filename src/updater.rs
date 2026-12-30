@@ -6,7 +6,7 @@
 //! `tar.exe` (`libarchive`) so `lumeview.exe` incurs zero heavy HTTP/TLS crate bloat.
 
 use crate::config::managed_components_dir;
-use crate::mpv::{locate_libmpv_with_source, probe_libmpv_api_version};
+use crate::mpv::{invalidate_libmpv_api_cache, locate_libmpv_with_source, probe_libmpv_api_version};
 use crate::video::{
     FfmpegCapabilities, ToolSource, VideoTools, invalidate_ffmpeg_caps_cache,
     locate_video_tools_with_source, probe_ffmpeg_capabilities,
@@ -75,13 +75,33 @@ pub struct LocalComponentStatus {
     pub ffmpeg_managed: Option<ComponentManifest>,
 }
 
+/// Structured block parsed from GitHub Release Markdown notes for native UI rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseNoteBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Bullet {
+        indent: u8,
+        lead: Option<String>,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    CodeBlock {
+        lines: Vec<String>,
+    },
+}
+
 /// Remote release metadata for LumeView itself.
 #[derive(Debug, Clone)]
 pub struct AppReleaseInfo {
     pub tag_name: String,
     pub published_at: String,
     pub html_url: String,
-    pub notes_summary: String,
+    pub notes_blocks: Vec<ReleaseNoteBlock>,
     pub is_newer: bool,
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
@@ -220,6 +240,8 @@ pub fn remove_managed_component(kind: ComponentKind) -> Result<()> {
     }
     if kind == ComponentKind::Ffmpeg {
         invalidate_ffmpeg_caps_cache();
+    } else if kind == ComponentKind::Mpv {
+        invalidate_libmpv_api_cache();
     }
     Ok(())
 }
@@ -240,7 +262,7 @@ pub fn check_app_release() -> Result<AppReleaseInfo> {
         .and_then(|a| extract_sha256_from_text(notes_raw, Some(&a.name)))
         .or_else(|| extract_sha256_from_text(notes_raw, None));
 
-    let notes_summary = summarize_release_notes(notes_raw);
+    let notes_blocks = parse_release_notes_markdown(notes_raw);
 
     Ok(AppReleaseInfo {
         tag_name: rel.tag_name,
@@ -250,7 +272,7 @@ pub fn check_app_release() -> Result<AppReleaseInfo> {
         } else {
             rel.html_url
         },
-        notes_summary,
+        notes_blocks,
         is_newer,
         asset_name: zip_asset.map(|a| a.name.clone()),
         asset_url: zip_asset.map(|a| a.browser_download_url.clone()),
@@ -794,25 +816,156 @@ fn sanitize_filename(raw: &str) -> String {
         .collect()
 }
 
-fn summarize_release_notes(body: &str) -> String {
-    let mut lines = Vec::new();
-    for line in body.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("```") {
+/// Parses full GitHub Release Markdown notes into structured blocks without truncating content.
+pub fn parse_release_notes_markdown(body: &str) -> Vec<ReleaseNoteBlock> {
+    let mut blocks = Vec::new();
+    let mut in_code = false;
+    let mut code_lines: Vec<String> = Vec::new();
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") {
+            if in_code {
+                if !code_lines.is_empty() {
+                    blocks.push(ReleaseNoteBlock::CodeBlock {
+                        lines: std::mem::take(&mut code_lines),
+                    });
+                }
+                in_code = false;
+            } else {
+                in_code = true;
+            }
             continue;
         }
-        lines.push(t);
-        if lines.len() >= 6 {
-            break;
+        if in_code {
+            code_lines.push(line.to_string());
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip horizontal rules like `---`, `***`, `___`.
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+        {
+            continue;
+        }
+
+        // Markdown headings (`#` .. `####`).
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+                let text = clean_inline_markdown(trimmed[hashes + 1..].trim());
+                if !text.is_empty() {
+                    blocks.push(ReleaseNoteBlock::Heading {
+                        level: hashes as u8,
+                        text,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        // Bullet / numbered list items (supporting nested indentation).
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let after_indent = &line[leading_spaces..];
+        let bullet_rest = if let Some(r) = after_indent
+            .strip_prefix("- ")
+            .or_else(|| after_indent.strip_prefix("* "))
+            .or_else(|| after_indent.strip_prefix("+ "))
+        {
+            Some(r)
+        } else {
+            let digits = after_indent
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits > 0 && digits <= 3 {
+                after_indent[digits..]
+                    .strip_prefix(". ")
+                    .or_else(|| after_indent[digits..].strip_prefix(") "))
+            } else {
+                None
+            }
+        };
+
+        if let Some(rest) = bullet_rest {
+            let indent = (leading_spaces / 2).min(2) as u8;
+            let (lead, text) = split_bold_lead(rest.trim());
+            if lead.is_some() || !text.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet { indent, lead, text });
+                continue;
+            }
+        }
+
+        let clean = clean_inline_markdown(trimmed);
+        if !clean.is_empty() {
+            blocks.push(ReleaseNoteBlock::Paragraph { text: clean });
         }
     }
-    let joined = lines.join("\n");
-    if joined.chars().count() > 360 {
-        let cut: String = joined.chars().take(360).collect();
-        format!("{cut}…")
-    } else {
-        joined
+
+    if in_code && !code_lines.is_empty() {
+        blocks.push(ReleaseNoteBlock::CodeBlock { lines: code_lines });
     }
+    blocks
+}
+
+fn split_bold_lead(raw: &str) -> (Option<String>, String) {
+    if let Some(after_open) = raw.strip_prefix("**") {
+        if let Some(end_idx) = after_open.find("**") {
+            let lead_raw = &after_open[..end_idx];
+            let tail_raw = after_open[end_idx + 2..].trim_start();
+            let lead_clean = clean_inline_markdown(lead_raw);
+            if !lead_clean.is_empty() {
+                let tail_trimmed = tail_raw
+                    .strip_prefix('：')
+                    .or_else(|| tail_raw.strip_prefix(':'))
+                    .or_else(|| tail_raw.strip_prefix("—"))
+                    .or_else(|| tail_raw.strip_prefix('-'))
+                    .map(str::trim_start)
+                    .unwrap_or(tail_raw);
+                let tail_clean = clean_inline_markdown(tail_trimmed);
+                return (Some(lead_clean), tail_clean);
+            }
+        }
+    }
+    (None, clean_inline_markdown(raw))
+}
+
+fn clean_inline_markdown(input: &str) -> String {
+    // 1. Replace `[label](url)` with `label`.
+    let mut link_cleaned = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(lb) = rest.find('[') {
+        link_cleaned.push_str(&rest[..lb]);
+        let after_lb = &rest[lb + 1..];
+        if let Some(rb) = after_lb.find("](") {
+            let label = &after_lb[..rb];
+            let after_mid = &after_lb[rb + 2..];
+            if let Some(rp) = after_mid.find(')') {
+                link_cleaned.push_str(label);
+                rest = &after_mid[rp + 1..];
+                continue;
+            }
+        }
+        link_cleaned.push('[');
+        rest = after_lb;
+    }
+    link_cleaned.push_str(rest);
+
+    // 2. Strip emphasis (`**`, `__`) and inline code backticks cleanly.
+    let no_bold = link_cleaned.replace("**", "").replace("__", "");
+    let mut out = String::with_capacity(no_bold.len());
+    for ch in no_bold.chars() {
+        if ch != '`' {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Compares semantic version tags such as `"v0.2.0"` and `"0.1.9"`.
@@ -1396,6 +1549,77 @@ mod tests {
         assert_eq!(
             extract_sha256_from_text(notes, None).as_deref(),
             Some("b900cd033c20b5f3f72fe179bd280d1eeb5a53a8f93415954d729689bfbf679d")
+        );
+    }
+
+    #[test]
+    fn parse_release_notes_markdown_preserves_full_structure() {
+        let md = r#"## LumeView v0.3.0
+
+轻量、极速的 [LumeView](https://example.com) 浏览器。
+
+---
+
+### ✨ 本次更新亮点
+
+- **极简 / 专业双模式**：支持按 `E` 一键切换
+  - 静图底部胶囊悬停浮现
+- 普通列表项含 **加粗** 与 `代码`
+
+```powershell
+.\lumeview.exe --register
+```
+"#;
+        let blocks = parse_release_notes_markdown(md);
+        assert_eq!(
+            blocks[0],
+            ReleaseNoteBlock::Heading {
+                level: 2,
+                text: "LumeView v0.3.0".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            ReleaseNoteBlock::Paragraph {
+                text: "轻量、极速的 LumeView 浏览器。".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            ReleaseNoteBlock::Heading {
+                level: 3,
+                text: "✨ 本次更新亮点".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[3],
+            ReleaseNoteBlock::Bullet {
+                indent: 0,
+                lead: Some("极简 / 专业双模式".to_string()),
+                text: "支持按 E 一键切换".to_string(),
+            }
+        );
+        assert_eq!(
+            blocks[4],
+            ReleaseNoteBlock::Bullet {
+                indent: 1,
+                lead: None,
+                text: "静图底部胶囊悬停浮现".to_string(),
+            }
+        );
+        assert_eq!(
+            blocks[5],
+            ReleaseNoteBlock::Bullet {
+                indent: 0,
+                lead: None,
+                text: "普通列表项含 加粗 与 代码".to_string(),
+            }
+        );
+        assert_eq!(
+            blocks[6],
+            ReleaseNoteBlock::CodeBlock {
+                lines: vec![r".\lumeview.exe --register".to_string()],
+            }
         );
     }
 

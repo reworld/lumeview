@@ -68,6 +68,18 @@ fn cache_entry_path(dir: &Path, key: u64) -> PathBuf {
     dir.join(format!("{key:016x}.qoi"))
 }
 
+/// Fast existence check for an already-cached thumbnail (single `stat` + path check, no read/decode).
+pub fn has_cached_thumb(path: &Path, max_dim: u32) -> bool {
+    let Some(dir) = cache_dir() else {
+        return false;
+    };
+    let Some((size, mtime)) = file_stamp(path) else {
+        return false;
+    };
+    let key = thumb_cache_key(path, size, mtime, max_dim);
+    cache_entry_path(&dir, key).is_file()
+}
+
 /// Attempts to load a cached pre-swizzled BGRA thumbnail from disk.
 pub fn load_cached_thumb(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
     let dir = cache_dir()?;
