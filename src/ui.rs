@@ -1,13 +1,16 @@
 use crate::app::{LumeView, SettingsTab};
 use crate::compare::format_compare_time;
-use crate::config::VideoEnginePreference;
+use crate::config::{
+    VideoEnginePreference, VideoHdrHintMode, VideoInterpMode, VideoSuperResMode,
+};
 use crate::folder::{MediaFilter, SortBy, format_file_size};
 use crate::folder_tree::FolderSortBy;
 use crate::icons;
+use crate::mpv::format_enhance_badge;
 use crate::theme::{CheckerMode, Palette, ThemeMode};
 use crate::updater::{
     APP_RELEASES_URL, APP_REPO_URL, APP_VERSION, ComponentKind, FFMPEG_RELEASES_URL,
-    MPV_RELEASES_URL, ReleaseNoteBlock, StagedAppUpdate,
+    MPV_RELEASES_URL, ReleaseNoteBlock, StagedAppUpdate, TransferPhase,
 };
 use crate::viewport::ZoomMode;
 use gpui::{
@@ -128,6 +131,16 @@ pub(crate) fn glass_pill_btn_accent(
     } else {
         rgba(0x00000000)
     };
+    let border_col = if active && enabled {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.36,
+        }
+    } else {
+        rgba(0x00000000)
+    };
     let hover_bg = if active {
         Rgba {
             r: accent.r,
@@ -148,6 +161,8 @@ pub(crate) fn glass_pill_btn_accent(
         .items_center()
         .justify_center()
         .rounded(px(6.0))
+        .border_1()
+        .border_color(border_col)
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -164,16 +179,18 @@ pub(crate) fn glass_pill_btn_accent(
         .child(label.into())
 }
 
-pub(crate) fn glass_icon_btn(
+pub(crate) fn glass_pill_btn_icon(
     id: &'static str,
     svg_data: &'static [u8],
-    icon_size: f32,
-    tooltip_label: &'static str,
+    motion: icons::IconMotion,
+    label: impl Into<gpui::SharedString>,
     active: bool,
     enabled: bool,
     p: Palette,
     accent: Rgba,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    this: &LumeView,
+    cx: &mut Context<LumeView>,
+    on_click: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
 ) -> gpui::Stateful<Div> {
     let fg = if !enabled {
         p.text_dim
@@ -192,6 +209,16 @@ pub(crate) fn glass_icon_btn(
     } else {
         rgba(0x00000000)
     };
+    let border_col = if active && enabled {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.36,
+        }
+    } else {
+        rgba(0x00000000)
+    };
     let hover_bg = if active {
         Rgba {
             r: accent.r,
@@ -202,6 +229,95 @@ pub(crate) fn glass_icon_btn(
     } else {
         p.surface_hover
     };
+    let anim_progress = this.icon_anim_progress(id);
+
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.0))
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(border_col)
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .bg(bg)
+        .when(enabled, move |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_hover(cx.listener(move |t, hovered, w, cx| {
+                    if *hovered {
+                        t.trigger_icon_anim(id, w, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |t, _, w, cx| on_click(t, w, cx)))
+        })
+        .child(icons::icon_animated(svg_data, 13.0, fg, motion, anim_progress))
+        .child(label.into())
+}
+
+pub(crate) fn glass_icon_btn(
+    id: &'static str,
+    svg_data: &'static [u8],
+    motion: icons::IconMotion,
+    icon_size: f32,
+    tooltip_label: &'static str,
+    active: bool,
+    enabled: bool,
+    p: Palette,
+    accent: Rgba,
+    this: &LumeView,
+    cx: &mut Context<LumeView>,
+    on_click: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+) -> gpui::Stateful<Div> {
+    let fg = if !enabled {
+        p.text_dim
+    } else if active {
+        accent
+    } else {
+        p.text
+    };
+    let bg = if active {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.16,
+        }
+    } else {
+        rgba(0x00000000)
+    };
+    let border_col = if active && enabled {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.36,
+        }
+    } else {
+        rgba(0x00000000)
+    };
+    let hover_bg = if active {
+        Rgba {
+            r: accent.r,
+            g: accent.g,
+            b: accent.b,
+            a: 0.25,
+        }
+    } else {
+        p.surface_hover
+    };
+    let anim_progress = this.icon_anim_progress(id);
 
     div()
         .id(id)
@@ -212,6 +328,8 @@ pub(crate) fn glass_icon_btn(
         .items_center()
         .justify_center()
         .rounded(px(6.0))
+        .border_1()
+        .border_color(border_col)
         .text_color(fg)
         .bg(bg)
         .tooltip(icons::build_tooltip(
@@ -223,9 +341,14 @@ pub(crate) fn glass_icon_btn(
         .when(enabled, move |el| {
             el.cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_click(on_click)
+                .on_hover(cx.listener(move |t, hovered, w, cx| {
+                    if *hovered {
+                        t.trigger_icon_anim(id, w, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |t, _, w, cx| on_click(t, w, cx)))
         })
-        .child(icons::icon(svg_data, icon_size, fg))
+        .child(icons::icon_animated(svg_data, icon_size, fg, motion, anim_progress))
 }
 
 /// 2-quad GPU checkerboard using GPUI's native `checkerboard` shader primitive.
@@ -411,10 +534,23 @@ pub fn render_root(
     };
     let show_filter_menu =
         show_filter_bar && this.show_filter_overflow && filter_layout.has_overflow();
+    let show_sort_popover = show_filter_bar
+        && !this.show_clean_mode
+        && this.show_sort_menu
+        && filter_layout.compact_sort;
+    if this.show_sort_menu && !show_sort_popover {
+        this.show_sort_menu = false;
+    }
     let gallery_visible = enhanced && this.config.show_gallery && !this.entries.is_empty();
     let filter_popup_bottom = 24.0 + if gallery_visible { 82.0 } else { 0.0 } + 30.0 + 4.0;
     let show_single_video_bar =
         !this.compare_active && is_video && this.active_video.is_some();
+    let show_video_enhance_popover = show_single_video_bar
+        && this.show_video_enhance_menu
+        && this
+            .active_video
+            .as_ref()
+            .is_some_and(crate::app::ActiveVideoPlayer::is_mpv);
     this.sync_active_mpv_bounds(compact_mode, show_single_video_bar);
     let show_single_anim_bar =
         !this.compare_active && is_anim_img && this.active_image.is_some();
@@ -439,7 +575,9 @@ pub fn render_root(
         && !show_single_anim_bar;
     let toast_bottom = if this.compare_active && !this.compare_selection.is_empty() {
         66.0
-    } else if show_single_video_bar || show_single_anim_bar {
+    } else if show_single_video_bar {
+        if compact_mode { 96.0 } else { 72.0 }
+    } else if show_single_anim_bar {
         72.0
     } else if show_compact_touch_bar || show_minimal_image_bar {
         62.0
@@ -533,8 +671,15 @@ pub fn render_root(
                         .child(if this.compare_active {
                             crate::ui_compare::render_compare_view(this, p, cx).into_any_element()
                         } else if has_media {
-                            render_viewport_canvas(this, compact_mode, p, liquid_glass, cx)
-                                .into_any_element()
+                            render_viewport_canvas(
+                                this,
+                                compact_mode,
+                                toast_bottom,
+                                p,
+                                liquid_glass,
+                                cx,
+                            )
+                            .into_any_element()
                         } else if let Some(msg) = this.folder_empty_message.clone() {
                             render_empty_folder_state(this, msg, p, liquid_glass, cx)
                                 .into_any_element()
@@ -549,7 +694,7 @@ pub fn render_root(
                             el.child(render_compact_touch_bar(this, p, cx))
                         })
                         .when(show_single_video_bar, |el| {
-                            el.child(render_video_controls(this, p, liquid_glass, cx))
+                            el.child(render_video_controls(this, compact_mode, p, liquid_glass, cx))
                         })
                         .when(show_single_anim_bar, |el| {
                             el.child(render_anim_controls(this, p, liquid_glass, cx))
@@ -680,11 +825,29 @@ pub fn render_root(
                 cx,
             ))
         })
+        .when(show_sort_popover, |el| {
+            el.child(render_sort_popover_menu(this, filter_popup_bottom, p, cx))
+        })
+        .when(show_video_enhance_popover, |el| {
+            let enhance_bottom = (if compact_mode { 90.0 } else { 66.0 })
+                + if enhanced { 24.0 } else { 0.0 }
+                + if gallery_visible { 82.0 } else { 0.0 }
+                + if show_filter_bar { 30.0 } else { 0.0 };
+            el.child(render_video_enhance_menu(
+                this,
+                enhance_bottom,
+                win_w,
+                win_h,
+                p,
+                liquid_glass,
+                cx,
+            ))
+        })
         .when_some(this.context_menu_pos, |el, pos| {
             el.child(render_context_menu(this, pos, win_w, win_h, p, cx))
         })
         .when(this.show_help, |el| {
-            el.child(render_help_overlay(p, liquid_glass, cx))
+            el.child(render_help_overlay(this, p, liquid_glass, cx))
         })
         .when(this.show_settings, |el| {
             el.child(render_settings_overlay(this, win_w, win_h, p, cx))
@@ -864,6 +1027,7 @@ fn render_titlebar(
                         .child(if minimal { "专业模式" } else { "极简" }),
                 )
                 .when(minimal, |el| {
+                    let prog = this.icon_anim_progress("titlebar-settings");
                     el.child(
                         div()
                             .id("titlebar-settings")
@@ -876,18 +1040,32 @@ fn render_titlebar(
                             .cursor_pointer()
                             .tooltip(icons::build_tooltip("设置", p.panel_bg, p.border, p.text))
                             .hover(move |s| s.bg(p.surface_hover))
+                            .on_hover(cx.listener(|t, hovered, w, cx| {
+                                if *hovered {
+                                    t.trigger_icon_anim("titlebar-settings", w, cx);
+                                }
+                            }))
                             .on_click(cx.listener(|t, _, _, cx| t.toggle_settings(cx)))
-                            .child(icons::icon(icons::SETTINGS, 14.0, p.text_muted)),
+                            .child(icons::icon_animated(
+                                icons::SETTINGS,
+                                14.0,
+                                p.text_muted,
+                                icons::IconMotion::SpinGear,
+                                prog,
+                            )),
                     )
                 })
                 .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border))
                 .child(win_ctrl_btn(
                     "win-min",
                     icons::WIN_MIN,
+                    icons::IconMotion::NudgeDown,
                     p,
                     false,
                     WindowControlArea::Min,
-                    cx.listener(|_, _, w, _| w.minimize_window()),
+                    this,
+                    cx,
+                    |_, w, _| w.minimize_window(),
                 ))
                 .child(win_ctrl_btn(
                     "win-max",
@@ -896,10 +1074,13 @@ fn render_titlebar(
                     } else {
                         icons::WIN_MAX
                     },
+                    icons::IconMotion::PopUp,
                     p,
                     false,
                     WindowControlArea::Max,
-                    cx.listener(|t, _, w, cx| {
+                    this,
+                    cx,
+                    |t, w, cx| {
                         if t.expected_fullscreen {
                             t.expected_fullscreen = false;
                             t.show_clean_mode = false;
@@ -910,18 +1091,21 @@ fn render_titlebar(
                         } else {
                             w.zoom_window();
                         }
-                    }),
+                    },
                 ))
                 .child(win_ctrl_btn(
                     "win-close",
                     icons::WIN_CLOSE,
+                    icons::IconMotion::CloseTwist,
                     p,
                     true,
                     WindowControlArea::Close,
-                    cx.listener(|t, _, w, _| {
+                    this,
+                    cx,
+                    |t, w, _| {
                         t.flush_window_bounds();
                         w.remove_window();
-                    }),
+                    },
                 ))
         })
 }
@@ -929,12 +1113,16 @@ fn render_titlebar(
 fn win_ctrl_btn(
     id: &'static str,
     svg_data: &'static [u8],
+    motion: icons::IconMotion,
     p: Palette,
     is_close: bool,
     area: WindowControlArea,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    this: &LumeView,
+    cx: &mut Context<LumeView>,
+    on_click: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
 ) -> impl IntoElement {
     let hover_fg = if is_close { rgb(0xffffff) } else { p.text };
+    let prog = this.icon_anim_progress(id);
     div()
         .id(id)
         .group(id)
@@ -954,14 +1142,19 @@ fn win_ctrl_btn(
                 s.bg(p.glass_control_hover)
             }
         })
-        .on_click(on_click)
+        .on_hover(cx.listener(move |t, hovered, w, cx| {
+            if *hovered {
+                t.trigger_icon_anim(id, w, cx);
+            }
+        }))
+        .on_click(cx.listener(move |t, _, w, cx| on_click(t, w, cx)))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .group_hover(id, |s| s.opacity(0.0))
-                .child(icons::icon(svg_data, 13.0, p.text_muted)),
+                .child(icons::icon_animated(svg_data, 13.0, p.text_muted, motion, prog)),
         )
         .child(
             div()
@@ -972,7 +1165,7 @@ fn win_ctrl_btn(
                 .justify_center()
                 .opacity(0.0)
                 .group_hover(id, |s| s.opacity(1.0))
-                .child(icons::icon(svg_data, 13.0, hover_fg)),
+                .child(icons::icon_animated(svg_data, 13.0, hover_fg, motion, prog)),
         )
 }
 
@@ -1243,7 +1436,7 @@ fn compute_toolbar_overflow(
     } else {
         0.0
     };
-    let left_w = 353.0 + cmp_extra;
+    let left_w = 422.0 + cmp_extra;
     let right_w = 138.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
@@ -1318,23 +1511,31 @@ fn render_toolbar(
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .child(glass_pill_btn(
+        .child(glass_pill_btn_icon(
             "tb-open",
+            icons::IMAGE_FILE,
+            icons::IconMotion::PopUp,
             "打开",
             false,
             true,
             p,
-            liquid_glass,
-            cx.listener(|t, _, w, cx| t.open_file_dialog(w, cx)),
+            p.accent,
+            this,
+            cx,
+            |t, w, cx| t.open_file_dialog(w, cx),
         ))
-        .child(glass_pill_btn(
+        .child(glass_pill_btn_icon(
             "tb-dir",
+            icons::FOLDER_OPEN,
+            icons::IconMotion::NudgeRight,
             "目录",
             false,
             true,
             p,
-            liquid_glass,
-            cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
+            p.accent,
+            this,
+            cx,
+            |t, w, cx| t.open_folder_dialog(w, cx),
         ))
         .child(glass_pill_btn(
             "tb-multi",
@@ -1349,36 +1550,45 @@ fn render_toolbar(
         .child(glass_icon_btn(
             "tb-prev",
             icons::CHEVRON_LEFT,
+            icons::IconMotion::NudgeLeft,
             15.0,
             "上一张 (← / A)",
             false,
             !this.entries.is_empty(),
             p,
             p.accent,
-            cx.listener(|t, _, w, cx| t.navigate(-1, w, cx)),
+            this,
+            cx,
+            |t, w, cx| t.navigate(-1, w, cx),
         ))
         .child(glass_icon_btn(
             "tb-next",
             icons::CHEVRON_RIGHT,
+            icons::IconMotion::NudgeRight,
             15.0,
             "下一张 (→ / D)",
             false,
             !this.entries.is_empty(),
             p,
             p.accent,
-            cx.listener(|t, _, w, cx| t.navigate(1, w, cx)),
+            this,
+            cx,
+            |t, w, cx| t.navigate(1, w, cx),
         ))
         .child(sep(p))
         .child(glass_icon_btn(
             "tb-zout",
             icons::ZOOM_OUT,
+            icons::IconMotion::PopDown,
             14.0,
             "缩小 (−)",
             false,
             has_media && !this.compare_active,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| t.zoom_by(1.0 / 1.25, None, cx)),
+            this,
+            cx,
+            |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
         ))
         .child(glass_pill_btn(
             "tb-fit",
@@ -1392,24 +1602,30 @@ fn render_toolbar(
         .child(glass_icon_btn(
             "tb-zin",
             icons::ZOOM_IN,
+            icons::IconMotion::PopUp,
             14.0,
             "放大 (+)",
             false,
             has_media && !this.compare_active,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| t.zoom_by(1.25, None, cx)),
+            this,
+            cx,
+            |t, _, cx| t.zoom_by(1.25, None, cx),
         ))
         .child(sep(p))
-        .child(glass_pill_btn_accent(
+        .child(glass_pill_btn_icon(
             "tb-compare",
+            icons::COMPARE_SPLIT,
+            icons::IconMotion::PopUp,
             cmp_label,
             this.compare_active,
             true,
             p,
             p.badge_compare,
-            liquid_glass,
-            cx.listener(|t, _, w, cx| t.toggle_compare_mode(w, cx)),
+            this,
+            cx,
+            |t, w, cx| t.toggle_compare_mode(w, cx),
         ));
 
     // Priority+ center group: items that don't fit cleanly collapse into the `»` overflow dropdown.
@@ -1493,17 +1709,32 @@ fn render_toolbar(
                     p.text,
                 ))
                 .hover(move |s| s.bg(hover_bg))
+                .on_hover(cx.listener(|t, hovered, w, cx| {
+                    if *hovered {
+                        t.trigger_icon_anim("tb-overflow-btn", w, cx);
+                    }
+                }))
                 .on_click(cx.listener(|t, _, _, cx| t.toggle_toolbar_overflow(cx)))
-                .child(icons::icon(ov_icon, 13.0, fg))
+                .child(icons::icon_animated(
+                    ov_icon,
+                    13.0,
+                    fg,
+                    if this.show_toolbar_overflow {
+                        icons::IconMotion::NudgeUp
+                    } else {
+                        icons::IconMotion::NudgeRight
+                    },
+                    this.icon_anim_progress("tb-overflow-btn"),
+                ))
                 .when(!this.show_toolbar_overflow, |el| {
                     el.child(format!("{overflow_count}"))
                 }),
         );
     }
 
-    let theme_icon = match this.config.theme {
-        ThemeMode::Light => icons::SUN,
-        ThemeMode::Dark | ThemeMode::Oled => icons::MOON,
+    let (theme_icon, theme_motion) = match this.config.theme {
+        ThemeMode::Light => (icons::SUN, icons::IconMotion::SunPulse),
+        ThemeMode::Dark | ThemeMode::Oled => (icons::MOON, icons::IconMotion::Rock),
     };
     let theme_tip = match this.config.theme {
         ThemeMode::Dark => "切换主题（当前：深色）",
@@ -1520,64 +1751,82 @@ fn render_toolbar(
         .child(glass_icon_btn(
             "tb-gal",
             icons::GALLERY,
+            icons::IconMotion::NudgeUp,
             15.0,
             "缩略图条 (T)",
             this.config.show_gallery,
             true,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| t.toggle_gallery(cx)),
+            this,
+            cx,
+            |t, _, cx| t.toggle_gallery(cx),
         ))
         .child(glass_icon_btn(
             "tb-info",
             icons::INFO,
+            icons::IconMotion::NudgeUp,
             15.0,
             "信息面板 (I)",
             this.config.show_inspector,
             !this.compare_active,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| t.toggle_inspector(cx)),
+            this,
+            cx,
+            |t, _, cx| t.toggle_inspector(cx),
         ))
         .child(glass_icon_btn(
             "tb-settings",
             icons::SETTINGS,
+            icons::IconMotion::SpinGear,
             15.0,
             "设置",
             this.show_settings,
             true,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| t.toggle_settings(cx)),
+            this,
+            cx,
+            |t, _, cx| t.toggle_settings(cx),
         ))
         .child(glass_icon_btn(
             "tb-theme",
             theme_icon,
+            theme_motion,
             15.0,
             theme_tip,
             false,
             true,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| t.cycle_theme(cx)),
+            this,
+            cx,
+            |t, _, cx| t.cycle_theme(cx),
         ))
         .child(glass_icon_btn(
             "tb-help",
             icons::HELP,
+            icons::IconMotion::Rock,
             15.0,
             "快捷键一览 (F1 / ?)",
             this.show_help,
             true,
             p,
             p.accent,
-            cx.listener(|t, _, _, cx| {
+            this,
+            cx,
+            |t, _, cx| {
                 t.show_help = !t.show_help;
                 if t.show_help {
                     t.show_settings = false;
                     t.show_toolbar_overflow = false;
+                    t.show_filter_overflow = false;
+                    t.show_sort_menu = false;
+                    t.show_video_enhance_menu = false;
                 }
                 cx.notify();
-            }),
+            },
         ));
 
     div()
@@ -1719,30 +1968,38 @@ fn render_toolbar_overflow_menu(
 fn render_viewport_canvas(
     this: &mut LumeView,
     compact_mode: bool,
+    upgrading_bottom: f32,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let displayed = this.displayed_image();
+    let displayed = this.displayed_canvas_image();
+    let has_displayed = displayed.is_some();
+    let displayed_is_preview = displayed.as_ref().is_some_and(|(_, _, _, p)| *p);
     let frame_idx = this.current_frame;
     let grayscale = this.grayscale;
     let is_video = this.is_active_video();
     let is_mpv = this.is_active_mpv();
     let has_alpha = !is_video
+        && !displayed_is_preview
         && this
             .active_image
             .as_ref()
             .is_some_and(|i| i.meta.has_alpha);
     let checker_mode = this.config.checker;
-    let viewport = this.viewport;
+    let mut viewport = this.viewport;
+    if displayed_is_preview && matches!(viewport.mode, ZoomMode::ActualSize | ZoomMode::Manual) {
+        viewport.mode = ZoomMode::FitWindow;
+    }
     let device_scale = this.device_scale;
     let padding = this.canvas_padding();
-    let loading = this.loading_active
+    let loading = (this.loading_active && this.loading_badge_visible)
         || (is_video
             && !is_mpv
             && this.active_video.is_some()
-            && displayed.is_none()
+            && !has_displayed
             && this.video_error.is_none());
+    let upgrading_full = this.is_upgrading_active_full_res();
     let img_err = this.load_error.clone();
     let vid_err = this.video_error.clone();
     let show_edge_nav = !compact_mode
@@ -1759,7 +2016,7 @@ fn render_viewport_canvas(
     } else {
         CursorStyle::OpenHand
     };
-    let displayed_dims = displayed.as_ref().map(|(_, w, h)| (*w, *h));
+    let displayed_dims = displayed.as_ref().map(|(_, w, h, _)| (*w, *h));
     let entity = cx.entity().clone();
     let loading_text = if is_video {
         "正在启动视频解码…"
@@ -1786,8 +2043,8 @@ fn render_viewport_canvas(
         .on_scroll(cx.listener(LumeView::handle_canvas_scroll))
         .child(
             canvas(
-                move |bounds, _window, cx| {
-                    entity.update(cx, |this, _| {
+                move |bounds, window, cx| {
+                    entity.update(cx, |this, cx| {
                         let new_size =
                             (f32::from(bounds.size.width), f32::from(bounds.size.height));
                         let new_rect = displayed_dims.map(|(w, h)| {
@@ -1809,6 +2066,7 @@ fn render_viewport_canvas(
                         if let Some(rect) = new_rect {
                             this.last_rect = rect;
                         }
+                        this.maybe_upgrade_active_to_full_res(window, cx);
                         if this.is_active_mpv() {
                             let show_bar = !this.compare_active && this.active_video.is_some();
                             this.sync_active_mpv_bounds(compact_mode, show_bar);
@@ -1817,7 +2075,7 @@ fn render_viewport_canvas(
                     bounds
                 },
                 move |bounds, _state, window, _cx| {
-                    let Some((render_img, img_w, img_h)) = displayed else {
+                    let Some((render_img, img_w, img_h, _is_preview)) = displayed else {
                         return;
                     };
                     let vw = f32::from(bounds.size.width);
@@ -1861,7 +2119,7 @@ fn render_viewport_canvas(
             )
             .size_full(),
         )
-        .when(loading && this.displayed_image().is_none(), |el| {
+        .when(loading && !has_displayed, |el| {
             el.child(
                 div()
                     .absolute()
@@ -1878,6 +2136,24 @@ fn render_viewport_canvas(
                             .text_color(p.text_muted)
                             .child(glass_highlight_strip(p, liquid_glass))
                             .child(loading_text),
+                    ),
+            )
+        })
+        .when(upgrading_full, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(14.0))
+                    .bottom(px(upgrading_bottom))
+                    .child(
+                        glass_panel_surface(div(), p, liquid_glass, 999.0, false, true)
+                            .relative()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(glass_highlight_strip(p, liquid_glass))
+                            .child("原图细节加载中…"),
                     ),
             )
         })
@@ -2029,6 +2305,8 @@ fn render_viewport_canvas(
         })
         // Desktop subtle edge hover arrows (‹ / ›) for effortless one-handed mouse navigation.
         .when(show_edge_nav, |el| {
+            let prev_prog = this.icon_anim_progress("canvas-edge-prev");
+            let next_prog = this.icon_anim_progress("canvas-edge-next");
             el.child(
                 div()
                     .id("canvas-edge-prev")
@@ -2044,6 +2322,11 @@ fn render_viewport_canvas(
                     .pl(px(8.0))
                     .cursor_pointer()
                     .occlude()
+                    .on_hover(cx.listener(|t, hovered, w, cx| {
+                        if *hovered {
+                            t.trigger_icon_anim("canvas-edge-prev", w, cx);
+                        }
+                    }))
                     .on_click(cx.listener(|t, _, w, cx| {
                         cx.stop_propagation();
                         t.navigate(-1, w, cx);
@@ -2052,8 +2335,8 @@ fn render_viewport_canvas(
                         div()
                             .w(px(34.0))
                             .h(px(56.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0x0f172ab8))
+                            .rounded(px(10.0))
+                            .bg(rgba(0x0f172ac8))
                             .border_1()
                             .border_color(p.border)
                             .flex()
@@ -2061,7 +2344,13 @@ fn render_viewport_canvas(
                             .justify_center()
                             .opacity(0.0)
                             .group_hover("edge-prev", |s| s.opacity(1.0))
-                            .child(icons::icon(icons::CHEVRON_LEFT, 18.0, rgb(0xffffff))),
+                            .child(icons::icon_animated(
+                                icons::CHEVRON_LEFT,
+                                18.0,
+                                rgb(0xffffff),
+                                icons::IconMotion::NudgeLeft,
+                                prev_prog,
+                            )),
                     ),
             )
             .child(
@@ -2079,6 +2368,11 @@ fn render_viewport_canvas(
                     .pr(px(8.0))
                     .cursor_pointer()
                     .occlude()
+                    .on_hover(cx.listener(|t, hovered, w, cx| {
+                        if *hovered {
+                            t.trigger_icon_anim("canvas-edge-next", w, cx);
+                        }
+                    }))
                     .on_click(cx.listener(|t, _, w, cx| {
                         cx.stop_propagation();
                         t.navigate(1, w, cx);
@@ -2087,8 +2381,8 @@ fn render_viewport_canvas(
                         div()
                             .w(px(34.0))
                             .h(px(56.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0x0f172ab8))
+                            .rounded(px(10.0))
+                            .bg(rgba(0x0f172ac8))
                             .border_1()
                             .border_color(p.border)
                             .flex()
@@ -2096,7 +2390,13 @@ fn render_viewport_canvas(
                             .justify_center()
                             .opacity(0.0)
                             .group_hover("edge-next", |s| s.opacity(1.0))
-                            .child(icons::icon(icons::CHEVRON_RIGHT, 18.0, rgb(0xffffff))),
+                            .child(icons::icon_animated(
+                                icons::CHEVRON_RIGHT,
+                                18.0,
+                                rgb(0xffffff),
+                                icons::IconMotion::NudgeRight,
+                                next_prog,
+                            )),
                     ),
             )
         })
@@ -2119,10 +2419,17 @@ fn render_minimal_image_bar(
         format!("{}%", (this.last_rect.4 * 100.0).round().max(1.0) as u32)
     };
 
-    let mini_icon_btn = |id: &'static str,
-                         ico: &'static [u8],
-                         tip: &'static str,
-                         on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>| {
+    fn mini_icon_btn(
+        id: &'static str,
+        ico: &'static [u8],
+        motion: icons::IconMotion,
+        tip: &'static str,
+        p: Palette,
+        this: &LumeView,
+        cx: &mut Context<LumeView>,
+        on_click: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+    ) -> impl IntoElement {
+        let prog = this.icon_anim_progress(id);
         div()
             .id(id)
             .w(px(28.0))
@@ -2134,16 +2441,21 @@ fn render_minimal_image_bar(
             .cursor_pointer()
             .tooltip(icons::build_tooltip(tip, p.panel_bg, p.border, p.text))
             .hover(move |s| s.bg(p.surface_hover))
-            .on_click(move |e, w, cx| {
+            .on_hover(cx.listener(move |t, hovered, w, cx| {
+                if *hovered {
+                    t.trigger_icon_anim(id, w, cx);
+                }
+            }))
+            .on_click(cx.listener(move |t, _, w, cx| {
                 cx.stop_propagation();
-                on_click(e, w, cx);
-            })
-            .child(icons::icon(ico, 14.0, p.text))
-    };
+                on_click(t, w, cx);
+            }))
+            .child(icons::icon_animated(ico, 14.0, p.text, motion, prog))
+    }
 
     let pill = div()
         .id("minimal-image-pill")
-        .px(px(7.0))
+        .px(px(8.0))
         .py(px(4.0))
         .rounded(px(999.0))
         .bg(p.panel_bg)
@@ -2161,22 +2473,34 @@ fn render_minimal_image_bar(
             el.child(mini_icon_btn(
                 "min-prev",
                 icons::CHEVRON_LEFT,
+                icons::IconMotion::NudgeLeft,
                 "上一张 (←)",
-                Box::new(cx.listener(|t, _, w, cx| t.navigate(-1, w, cx))),
+                p,
+                this,
+                cx,
+                |t, w, cx| t.navigate(-1, w, cx),
             ))
             .child(mini_icon_btn(
                 "min-next",
                 icons::CHEVRON_RIGHT,
+                icons::IconMotion::NudgeRight,
                 "下一张 (→)",
-                Box::new(cx.listener(|t, _, w, cx| t.navigate(1, w, cx))),
+                p,
+                this,
+                cx,
+                |t, w, cx| t.navigate(1, w, cx),
             ))
             .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border))
         })
         .child(mini_icon_btn(
             "min-zoom-out",
             icons::ZOOM_OUT,
+            icons::IconMotion::PopDown,
             "缩小 (-)",
-            Box::new(cx.listener(|t, _, _, cx| t.zoom_by(1.0 / 1.25, None, cx))),
+            p,
+            this,
+            cx,
+            |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
         ))
         .child(
             div()
@@ -2213,8 +2537,12 @@ fn render_minimal_image_bar(
         .child(mini_icon_btn(
             "min-zoom-in",
             icons::ZOOM_IN,
+            icons::IconMotion::PopUp,
             "放大 (+)",
-            Box::new(cx.listener(|t, _, _, cx| t.zoom_by(1.25, None, cx))),
+            p,
+            this,
+            cx,
+            |t, _, cx| t.zoom_by(1.25, None, cx),
         ))
         .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border))
         .child(
@@ -2383,6 +2711,7 @@ fn render_compact_touch_bar(
 
 fn render_video_controls(
     this: &LumeView,
+    compact_mode: bool,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
@@ -2408,6 +2737,21 @@ fn render_video_controls(
     let volume = this.config.video_volume;
     let hdr_badge = meta.hdr_transfer.badge();
     let engine_tag = if player.is_mpv() { "mpv" } else { "FF" };
+    let enhance_badge = if player.is_mpv() {
+        format_enhance_badge(
+            this.config.video_sr_mode,
+            this.config.video_rtx_hdr,
+            this.config.video_interp_mode,
+        )
+    } else {
+        None
+    };
+    let enhance_label = match &enhance_badge {
+        Some(tag) if compact_mode => tag.clone(),
+        Some(tag) => format!("增强 · {tag}"),
+        None => "增强".to_string(),
+    };
+    let enhance_open = this.show_video_enhance_menu && player.is_mpv();
     let audio_label = if !has_audio {
         "无音轨".to_string()
     } else if !supports_audio {
@@ -2421,15 +2765,196 @@ fn render_video_controls(
     div()
         .absolute()
         .bottom(px(12.0))
-        .left(px(16.0))
-        .right(px(16.0))
+        .left(px(if compact_mode { 8.0 } else { 16.0 }))
+        .right(px(if compact_mode { 8.0 } else { 16.0 }))
         .flex()
         .justify_center()
-        .child(
+        .child(if compact_mode {
+            // Compact/phone RDP two-row layout so every core control stays reachable at 360px.
+            let compact_audio = if !has_audio {
+                "无音轨".to_string()
+            } else if !supports_audio || muted {
+                "静音".to_string()
+            } else {
+                format!("{volume}%")
+            };
+            glass_bar_surface(div(), p, liquid_glass, 14.0, false, true)
+                .id("video-control-pill")
+                .relative()
+                .w_full()
+                .max_w(px(520.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(glass_highlight_strip(p, liquid_glass))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(render_scrubber_track(
+                            "vc-scrubber",
+                            ratio,
+                            p,
+                            p.badge_video,
+                            cx.listener(|t, r: &f32, w, cx| t.video_seek_ratio(*r, w, cx)),
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w(px(64.0))
+                                .text_right()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(time_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(glass_icon_btn(
+                                    "vc-prev",
+                                    icons::STEP_PREV,
+                                    icons::IconMotion::NudgeLeft,
+                                    14.0,
+                                    "上一帧 ([)",
+                                    false,
+                                    true,
+                                    p,
+                                    p.badge_video,
+                                    this,
+                                    cx,
+                                    |t, w, cx| t.video_step_frame(-1, w, cx),
+                                ))
+                                .child(glass_icon_btn(
+                                    "vc-play",
+                                    if is_playing { icons::PAUSE } else { icons::PLAY },
+                                    if is_playing {
+                                        icons::IconMotion::PopDown
+                                    } else {
+                                        icons::IconMotion::NudgeRight
+                                    },
+                                    14.0,
+                                    if is_playing {
+                                        "暂停 (Space)"
+                                    } else {
+                                        "播放 (Space)"
+                                    },
+                                    is_playing,
+                                    true,
+                                    p,
+                                    p.badge_video,
+                                    this,
+                                    cx,
+                                    |t, w, cx| t.video_toggle_play(w, cx),
+                                ))
+                                .child(glass_icon_btn(
+                                    "vc-next",
+                                    icons::STEP_NEXT,
+                                    icons::IconMotion::NudgeRight,
+                                    14.0,
+                                    "下一帧 (])",
+                                    false,
+                                    true,
+                                    p,
+                                    p.badge_video,
+                                    this,
+                                    cx,
+                                    |t, w, cx| t.video_step_frame(1, w, cx),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .id("vc-speed")
+                                        .flex_none()
+                                        .h(px(26.0))
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .on_click(
+                                            cx.listener(|t, _, _, cx| t.video_cycle_speed(cx)),
+                                        )
+                                        .child(speed_text),
+                                )
+                                .child(glass_pill_btn_accent(
+                                    "vc-loop",
+                                    "循环",
+                                    looping,
+                                    true,
+                                    p,
+                                    p.badge_video,
+                                    liquid_glass,
+                                    cx.listener(|t, _, w, cx| t.video_toggle_loop(w, cx)),
+                                ))
+                                .child(glass_pill_btn_accent(
+                                    "vc-audio",
+                                    compact_audio,
+                                    supports_audio && has_audio && !muted,
+                                    true,
+                                    p,
+                                    if supports_audio && has_audio && !muted {
+                                        p.accent
+                                    } else if has_audio {
+                                        p.warning
+                                    } else {
+                                        p.text_dim
+                                    },
+                                    liquid_glass,
+                                    cx.listener(|t, _, _, cx| t.video_toggle_muted_hint(cx)),
+                                ))
+                                .when(player.is_mpv(), |el| {
+                                    el.child(glass_pill_btn_accent(
+                                        "vc-enhance",
+                                        enhance_label,
+                                        enhance_open || enhance_badge.is_some(),
+                                        true,
+                                        p,
+                                        if enhance_badge.is_some() {
+                                            p.accent
+                                        } else {
+                                            p.badge_video
+                                        },
+                                        liquid_glass,
+                                        cx.listener(|t, _, _, cx| t.toggle_video_enhance_menu(cx)),
+                                    ))
+                                }),
+                        ),
+                )
+        } else {
             glass_bar_surface(div(), p, liquid_glass, 999.0, false, true)
                 .id("video-control-pill")
                 .relative()
-                .max_w(px(840.0))
+                .max_w(px(960.0))
                 .w_full()
                 .h(px(46.0))
                 .px(px(12.0))
@@ -2443,17 +2968,25 @@ fn render_video_controls(
                 .child(glass_icon_btn(
                     "vc-prev",
                     icons::STEP_PREV,
+                    icons::IconMotion::NudgeLeft,
                     14.0,
                     "上一帧 ([)",
                     false,
                     true,
                     p,
                     p.badge_video,
-                    cx.listener(|t, _, w, cx| t.video_step_frame(-1, w, cx)),
+                    this,
+                    cx,
+                    |t, w, cx| t.video_step_frame(-1, w, cx),
                 ))
                 .child(glass_icon_btn(
                     "vc-play",
                     if is_playing { icons::PAUSE } else { icons::PLAY },
+                    if is_playing {
+                        icons::IconMotion::PopDown
+                    } else {
+                        icons::IconMotion::NudgeRight
+                    },
                     14.0,
                     if is_playing {
                         "暂停 (Space)"
@@ -2464,18 +2997,23 @@ fn render_video_controls(
                     true,
                     p,
                     p.badge_video,
-                    cx.listener(|t, _, w, cx| t.video_toggle_play(w, cx)),
+                    this,
+                    cx,
+                    |t, w, cx| t.video_toggle_play(w, cx),
                 ))
                 .child(glass_icon_btn(
                     "vc-next",
                     icons::STEP_NEXT,
+                    icons::IconMotion::NudgeRight,
                     14.0,
                     "下一帧 (])",
                     false,
                     true,
                     p,
                     p.badge_video,
-                    cx.listener(|t, _, w, cx| t.video_step_frame(1, w, cx)),
+                    this,
+                    cx,
+                    |t, w, cx| t.video_step_frame(1, w, cx),
                 ))
                 .child(render_scrubber_track(
                     "vc-scrubber",
@@ -2605,6 +3143,243 @@ fn render_video_controls(
                             .on_click(cx.listener(|t, _, _, cx| t.video_step_volume(10, cx)))
                             .child("+"),
                     )
+                })
+                .when(player.is_mpv(), |el| {
+                    el.child(glass_pill_btn_accent(
+                        "vc-enhance",
+                        enhance_label,
+                        enhance_open || enhance_badge.is_some(),
+                        true,
+                        p,
+                        if enhance_badge.is_some() {
+                            p.accent
+                        } else {
+                            p.badge_video
+                        },
+                        liquid_glass,
+                        cx.listener(|t, _, _, cx| t.toggle_video_enhance_menu(cx)),
+                    ))
+                })
+        })
+        .into_any_element()
+}
+
+fn render_video_enhance_menu(
+    this: &LumeView,
+    bottom_offset: f32,
+    win_w: f32,
+    win_h: f32,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let vsr_on = this.config.video_sr_mode == VideoSuperResMode::RtxVsr2x;
+    let rtx_hdr_on = this.config.video_rtx_hdr;
+    let hdr_hint_mode = this.config.video_hdr_hint_mode;
+    let interp = this.config.video_interp_mode;
+    let card_w = (win_w - 32.0).clamp(280.0, 380.0);
+    let max_card_h = (win_h - bottom_offset - 44.0).max(140.0);
+
+    let notice = this
+        .active_video
+        .as_ref()
+        .and_then(|v| v.enhance_status())
+        .and_then(|s| s.notice.clone());
+
+    div()
+        .id("vid-enhance-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.show_video_enhance_menu = false;
+            cx.notify();
+        }))
+        .child(
+            glass_bar_surface(div(), p, liquid_glass, 12.0, false, true)
+                .id("vid-enhance-card")
+                .absolute()
+                .bottom(px(bottom_offset))
+                .right(px(20.0))
+                .w(px(card_w))
+                .max_h(px(max_card_h))
+                .overflow_y_scroll()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(glass_highlight_strip(p, liquid_glass))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("视频增强（N 卡 / libmpv）"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .flex()
+                                .items_center()
+                                .child("D3D11"),
+                        ),
+                )
+                .child(
+                    div()
+                        .rounded(px(8.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .child(settings_toggle_row(
+                            "ve-vsr",
+                            "RTX VSR 2× 超分",
+                            "D3D11VA 零拷贝 · 需 RTX 20+ 且在 NVIDIA App 开启",
+                            vsr_on,
+                            true,
+                            p,
+                            cx.listener(|t, _, w, cx| t.toggle_video_vsr(w, cx)),
+                        ))
+                        .child(settings_toggle_row(
+                            "ve-rtx-hdr",
+                            "RTX Video HDR",
+                            "SDR→HDR10 · 仅 Windows HDR 开启时生效",
+                            rtx_hdr_on,
+                            true,
+                            p,
+                            cx.listener(|t, _, w, cx| t.toggle_video_rtx_hdr(w, cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child("HDR 输出模式（target-colorspace-hint-mode）"),
+                        )
+                        .child(
+                            settings_segment_group(p)
+                                .child(settings_segment_item(
+                                    "ve-hdr-target",
+                                    "精准映射",
+                                    hdr_hint_mode == VideoHdrHintMode::Target,
+                                    p,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.set_video_hdr_hint_mode(
+                                            VideoHdrHintMode::Target,
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                ))
+                                .child(settings_segment_item(
+                                    "ve-hdr-source",
+                                    "原片直出",
+                                    hdr_hint_mode == VideoHdrHintMode::Source,
+                                    p,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.set_video_hdr_hint_mode(
+                                            VideoHdrHintMode::Source,
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child("补帧与平滑（开启后后续视频默认沿用）"),
+                        )
+                        .child(
+                            settings_segment_group(p)
+                                .child(settings_segment_item(
+                                    "ve-interp-off",
+                                    "关",
+                                    interp == VideoInterpMode::Off,
+                                    p,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.set_video_interp_mode(VideoInterpMode::Off, w, cx)
+                                    }),
+                                ))
+                                .child(settings_segment_item(
+                                    "ve-interp-res",
+                                    "平滑",
+                                    interp == VideoInterpMode::DisplayResample,
+                                    p,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.set_video_interp_mode(
+                                            VideoInterpMode::DisplayResample,
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                ))
+                                .child(settings_segment_item(
+                                    "ve-interp-mot",
+                                    "运动",
+                                    interp == VideoInterpMode::PlaceboMotion,
+                                    p,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.set_video_interp_mode(
+                                            VideoInterpMode::PlaceboMotion,
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .child("三项均运行于 D3D11 管线，可同时开启且自动跟随屏幕刷新率。"),
+                )
+                .when_some(notice, |el, note| {
+                    el.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.warning)
+                            .text_xs()
+                            .text_color(p.warning)
+                            .child(note),
+                    )
                 }),
         )
         .into_any_element()
@@ -2645,13 +3420,16 @@ fn render_anim_controls(
                 .child(glass_icon_btn(
                     "ac-prev",
                     icons::STEP_PREV,
+                    icons::IconMotion::NudgeLeft,
                     14.0,
                     "上一帧 ([)",
                     false,
                     true,
                     p,
                     p.accent,
-                    cx.listener(|t, _, _, cx| t.step_frame(-1, cx)),
+                    this,
+                    cx,
+                    |t, _, cx| t.step_frame(-1, cx),
                 ))
                 .child(glass_icon_btn(
                     "ac-play",
@@ -2659,6 +3437,11 @@ fn render_anim_controls(
                         icons::PAUSE
                     } else {
                         icons::PLAY
+                    },
+                    if this.anim_playing {
+                        icons::IconMotion::PopDown
+                    } else {
+                        icons::IconMotion::NudgeRight
                     },
                     14.0,
                     if this.anim_playing {
@@ -2670,18 +3453,23 @@ fn render_anim_controls(
                     true,
                     p,
                     p.accent,
-                    cx.listener(|t, _, w, cx| t.toggle_animation(w, cx)),
+                    this,
+                    cx,
+                    |t, w, cx| t.toggle_animation(w, cx),
                 ))
                 .child(glass_icon_btn(
                     "ac-next",
                     icons::STEP_NEXT,
+                    icons::IconMotion::NudgeRight,
                     14.0,
                     "下一帧 (])",
                     false,
                     true,
                     p,
                     p.accent,
-                    cx.listener(|t, _, _, cx| t.step_frame(1, cx)),
+                    this,
+                    cx,
+                    |t, _, cx| t.step_frame(1, cx),
                 ))
                 .child(
                     div()
@@ -2950,14 +3738,14 @@ fn render_folder_tree(
         .overflow_hidden()
         .child(
             div()
-                .h(px(32.0))
-                .px(px(8.0))
+                .h(px(34.0))
+                .px(px(10.0))
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .border_b_1()
                 .border_color(p.border)
                 .child(
@@ -2970,13 +3758,42 @@ fn render_folder_tree(
                         .truncate()
                         .child(root_label),
                 )
-                .child(tree_icon_btn(
-                    "ft-close",
-                    "« 收起",
-                    true,
-                    p,
-                    cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
-                )),
+                .child({
+                    let prog = this.icon_anim_progress("ft-close");
+                    div()
+                        .id("ft-close")
+                        .flex_none()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgba(0x00000000))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.surface_hover).border_color(p.border))
+                        .active(move |s| s.bg(p.surface_active))
+                        .tooltip(icons::build_tooltip(
+                            "收起侧边栏 (F)",
+                            p.panel_bg,
+                            p.border,
+                            p.text,
+                        ))
+                        .on_hover(cx.listener(|t, hovered, w, cx| {
+                            if *hovered {
+                                t.trigger_icon_anim("ft-close", w, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)))
+                        .child(icons::icon_animated(
+                            icons::PANEL_LEFT_CLOSE,
+                            14.0,
+                            p.text_muted,
+                            icons::IconMotion::PanelCollapse,
+                            prog,
+                        ))
+                }),
         )
         .child(
             div()
@@ -3694,9 +4511,10 @@ fn render_filter_sort_bar(
 
     let right_sort = if layout.compact_sort {
         let label = format!(
-            "{} {}",
+            "{} {} {}",
             cur_sort.label(),
-            if sort_desc { "↓" } else { "↑" }
+            if sort_desc { "↓" } else { "↑" },
+            if this.show_sort_menu { "▴" } else { "▾" }
         );
         div()
             .flex_none()
@@ -3730,7 +4548,10 @@ fn render_filter_sort_bar(
                 label,
                 true,
                 p,
-                cx.listener(move |t, _, w, cx| t.set_sort(cur_sort, w, cx)),
+                cx.listener(|t, _, _, cx| {
+                    cx.stop_propagation();
+                    t.toggle_sort_menu(cx);
+                }),
             ))
     } else {
         div()
@@ -3792,6 +4613,111 @@ fn render_filter_sort_bar(
         .overflow_hidden()
         .child(left_row)
         .child(right_sort)
+}
+
+fn render_sort_popover_menu(
+    this: &LumeView,
+    bottom_offset: f32,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let cur_sort = this.config.sort_by;
+    let sort_desc = this.config.sort_desc;
+    let options: [(&'static str, SortBy, &'static str); 4] = [
+        ("srt-pop-name", SortBy::Name, "名称"),
+        ("srt-pop-time", SortBy::Modified, "时间"),
+        ("srt-pop-size", SortBy::Size, "大小"),
+        ("srt-pop-type", SortBy::Extension, "类型"),
+    ];
+
+    div()
+        .id("srt-popover-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.show_sort_menu = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("srt-popover-card")
+                .absolute()
+                .bottom(px(bottom_offset))
+                .right(px(10.0))
+                .w(px(164.0))
+                .p(px(6.0))
+                .rounded(px(8.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_dim)
+                        .child("排序方式"),
+                )
+                .children(options.into_iter().map(|(id, target, name)| {
+                    let active = cur_sort == target;
+                    let dir_label = if sort_desc { "降序 ↓" } else { "升序 ↑" };
+                    div()
+                        .id(id)
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            p.accent_bg
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { p.accent } else { p.text })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if active {
+                                s.bg(p.accent_bg)
+                            } else {
+                                s.bg(p.surface_hover)
+                            }
+                        })
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            cx.stop_propagation();
+                            let was_same = t.config.sort_by == target;
+                            t.set_sort(target, w, cx);
+                            if !was_same {
+                                t.show_sort_menu = false;
+                                cx.notify();
+                            }
+                        }))
+                        .child(if active {
+                            format!("✓ {name}")
+                        } else {
+                            format!("   {name}")
+                        })
+                        .when(active, |el| {
+                            el.child(div().text_xs().text_color(p.accent).child(dir_label))
+                        })
+                })),
+        )
 }
 
 fn render_filter_overflow_menu(
@@ -4033,35 +4959,107 @@ fn render_settings_overlay(
         None
     };
 
-    let nav_items: [(&'static str, SettingsTab, &'static str, &'static [u8], Option<Rgba>); 4] = [
-        ("stab-gen", SettingsTab::General, "浏览与性能", icons::SLIDERS, None),
-        ("stab-assoc", SettingsTab::FileAssoc, "文件关联", icons::LINK_FILE, assoc_dot),
-        ("stab-vid", SettingsTab::VideoComponents, "视频与组件", icons::FILM, video_dot),
-        ("stab-upd", SettingsTab::AboutUpdate, "关于与更新", icons::INFO, update_dot),
+    let nav_items: [(
+        &'static str,
+        SettingsTab,
+        &'static str,
+        &'static [u8],
+        icons::IconMotion,
+        Option<Rgba>,
+    ); 4] = [
+        (
+            "stab-gen",
+            SettingsTab::General,
+            "浏览与性能",
+            icons::SLIDERS,
+            icons::IconMotion::SlidersGlide,
+            None,
+        ),
+        (
+            "stab-assoc",
+            SettingsTab::FileAssoc,
+            "文件关联",
+            icons::LINK_FILE,
+            icons::IconMotion::CheckBounce,
+            assoc_dot,
+        ),
+        (
+            "stab-vid",
+            SettingsTab::VideoComponents,
+            "视频与组件",
+            icons::FILM,
+            icons::IconMotion::FilmScroll,
+            video_dot,
+        ),
+        (
+            "stab-upd",
+            SettingsTab::AboutUpdate,
+            "关于与更新",
+            icons::INFO,
+            icons::IconMotion::NudgeUp,
+            update_dot,
+        ),
     ];
 
-    let (page_title, page_subtitle) = match tab {
-        SettingsTab::General => ("浏览与性能", "控制默认面板布局、翻页循环、幻灯片间隔与解码缓存"),
-        SettingsTab::FileAssoc => ("文件关联", "管理右键快捷菜单与 Windows 默认打开方式"),
-        SettingsTab::VideoComponents => ("视频与组件", "配置视频播放引擎、HDR 策略与按需可选外部组件"),
-        SettingsTab::AboutUpdate => ("关于与更新", "应用信息与 GitHub Releases 手动按需版本更新"),
+    let (page_title, page_subtitle, page_icon) = match tab {
+        SettingsTab::General => (
+            "浏览与性能",
+            "控制默认面板布局、微动效、翻页循环与解码缓存",
+            icons::SLIDERS,
+        ),
+        SettingsTab::FileAssoc => (
+            "文件关联",
+            "管理右键快捷菜单与 Windows 默认打开方式",
+            icons::LINK_FILE,
+        ),
+        SettingsTab::VideoComponents => (
+            "视频与组件",
+            "配置视频播放引擎、HDR 策略与按需可选外部组件",
+            icons::FILM,
+        ),
+        SettingsTab::AboutUpdate => (
+            "关于与更新",
+            "应用信息与 GitHub Releases 手动按需版本更新",
+            icons::INFO,
+        ),
     };
 
+    let close_prog = this.icon_anim_progress("settings-close");
     let close_btn = div()
         .id("settings-close")
         .w(px(28.0))
         .h(px(28.0))
-        .rounded(px(6.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(rgba(0x00000000))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(move |s| s.bg(p.surface_hover))
+        .hover(move |s| s.bg(p.surface_hover).border_color(p.border))
+        .active(move |s| s.bg(p.surface_active))
+        .tooltip(icons::build_tooltip(
+            "关闭设置 (Esc)",
+            p.panel_bg,
+            p.border,
+            p.text,
+        ))
+        .on_hover(cx.listener(|t, hovered, w, cx| {
+            if *hovered {
+                t.trigger_icon_anim("settings-close", w, cx);
+            }
+        }))
         .on_click(cx.listener(|t, _, _, cx| {
             t.show_settings = false;
             cx.notify();
         }))
-        .child(icons::icon(icons::WIN_CLOSE, 13.0, p.text_muted));
+        .child(icons::icon_animated(
+            icons::WIN_CLOSE,
+            13.0,
+            p.text_muted,
+            icons::IconMotion::CloseTwist,
+            close_prog,
+        ));
 
     let body_content = match tab {
         SettingsTab::General => render_settings_tab_general(this, p, cx).into_any_element(),
@@ -4083,7 +5081,7 @@ fn render_settings_overlay(
             .rounded(px(12.0))
             .bg(p.panel_bg)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.glass_border_outer)
             .flex()
             .flex_row()
             .overflow_hidden()
@@ -4092,13 +5090,13 @@ fn render_settings_overlay(
             // Left navigation rail
             .child(
                 div()
-                    .w(px(186.0))
+                    .w(px(196.0))
                     .h_full()
                     .flex_none()
                     .bg(p.chrome_bg)
                     .border_r_1()
                     .border_color(p.border)
-                    .p(px(12.0))
+                    .p(px(14.0))
                     .flex()
                     .flex_col()
                     .justify_between()
@@ -4151,16 +5149,23 @@ fn render_settings_overlay(
                                     .flex_col()
                                     .gap(px(3.0))
                                     .children(nav_items.into_iter().map(
-                                        |(id, target, label, ico, dot)| {
+                                        |(id, target, label, ico, motion, dot)| {
                                             let active = tab == target;
                                             let fg = if active { p.accent } else { p.text_muted };
+                                            let prog = this.icon_anim_progress(id);
                                             div()
                                                 .id(id)
-                                                .h(px(34.0))
+                                                .h(px(36.0))
                                                 .px(px(8.0))
-                                                .rounded(px(7.0))
+                                                .rounded(px(8.0))
                                                 .bg(if active {
                                                     p.surface_active
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    p.border
                                                 } else {
                                                     rgba(0x00000000)
                                                 })
@@ -4176,6 +5181,11 @@ fn render_settings_overlay(
                                                         s.bg(p.surface).text_color(p.text)
                                                     }
                                                 })
+                                                .on_hover(cx.listener(move |t, hovered, w, cx| {
+                                                    if *hovered {
+                                                        t.trigger_icon_anim(id, w, cx);
+                                                    }
+                                                }))
                                                 .on_click(cx.listener(move |t, _, _, cx| {
                                                     t.set_settings_tab(target, cx)
                                                 }))
@@ -4196,7 +5206,13 @@ fn render_settings_overlay(
                                                                     rgba(0x00000000)
                                                                 }),
                                                         )
-                                                        .child(icons::icon(ico, 14.0, fg))
+                                                        .child(icons::icon_animated(
+                                                            ico,
+                                                            14.0,
+                                                            fg,
+                                                            motion,
+                                                            prog,
+                                                        ))
                                                         .child(
                                                             div()
                                                                 .text_xs()
@@ -4225,7 +5241,7 @@ fn render_settings_overlay(
                     // Sidebar footer
                     .child(
                         div()
-                            .px(px(8.0))
+                            .px(px(4.0))
                             .pt(px(10.0))
                             .border_t_1()
                             .border_color(p.border)
@@ -4235,11 +5251,34 @@ fn render_settings_overlay(
                             .justify_between()
                             .child(
                                 div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.surface)
                                     .text_xs()
-                                    .text_color(p.text_dim)
+                                    .text_color(p.text_muted)
                                     .child(format!("v{APP_VERSION}")),
                             )
-                            .child(div().text_xs().text_color(p.text_dim).child("Esc 关闭")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("Esc"),
+                                    )
+                                    .child(div().text_xs().text_color(p.text_dim).child("关闭")),
+                            ),
                     ),
             )
             // Right content pane
@@ -4266,24 +5305,57 @@ fn render_settings_overlay(
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .child(page_title),
+                                            .flex_none()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(8.0))
+                                            .bg(p.accent_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icons::icon(page_icon, 15.0, p.accent)),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(p.text_dim)
-                                            .child(page_subtitle),
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child(page_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_dim)
+                                                    .child(page_subtitle),
+                                            ),
                                     ),
                             )
                             .child(close_btn),
                     )
+                    .when_some(render_transfer_banner(this, p, cx), |el, bar| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(22.0))
+                                .py(px(10.0))
+                                .bg(p.panel_bg)
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(bar),
+                        )
+                    })
                     .child(
                         div()
                             .id("settings-scroll")
@@ -4346,9 +5418,10 @@ fn render_settings_overlay(
                             .flex_wrap()
                             .gap(px(4.0))
                             .children(nav_items.into_iter().map(
-                                |(id, target, label, ico, _dot)| {
+                                |(id, target, label, ico, motion, dot)| {
                                     let active = tab == target;
                                     let fg = if active { p.accent } else { p.text_muted };
+                                    let prog = this.icon_anim_progress(id);
                                     div()
                                         .id(id)
                                         .px(px(9.0))
@@ -4377,10 +5450,15 @@ fn render_settings_overlay(
                                                 s.bg(p.surface).text_color(p.text)
                                             }
                                         })
+                                        .on_hover(cx.listener(move |t, hovered, w, cx| {
+                                            if *hovered {
+                                                t.trigger_icon_anim(id, w, cx);
+                                            }
+                                        }))
                                         .on_click(cx.listener(move |t, _, _, cx| {
                                             t.set_settings_tab(target, cx)
                                         }))
-                                        .child(icons::icon(ico, 13.0, fg))
+                                        .child(icons::icon_animated(ico, 13.0, fg, motion, prog))
                                         .child(
                                             div()
                                                 .text_xs()
@@ -4392,10 +5470,31 @@ fn render_settings_overlay(
                                                 .text_color(fg)
                                                 .child(label),
                                         )
+                                        .when_some(dot, |el, col| {
+                                            el.child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(col),
+                                            )
+                                        })
                                 },
                             )),
                     ),
             )
+            .when_some(render_transfer_banner(this, p, cx), |el, bar| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .bg(p.panel_bg)
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(bar),
+                )
+            })
             .child(
                 div()
                     .id("settings-scroll")
@@ -4499,11 +5598,13 @@ fn settings_status_badge(
 fn settings_toggle_switch(checked: bool, p: Palette) -> Div {
     div()
         .flex_none()
-        .w(px(34.0))
-        .h(px(18.0))
-        .rounded(px(9.0))
+        .w(px(36.0))
+        .h(px(20.0))
+        .rounded(px(10.0))
         .p(px(2.0))
-        .bg(if checked { p.accent } else { p.surface_hover })
+        .bg(if checked { p.accent } else { p.chrome_bg })
+        .border_1()
+        .border_color(if checked { p.accent } else { p.border })
         .flex()
         .flex_row()
         .items_center()
@@ -4513,7 +5614,7 @@ fn settings_toggle_switch(checked: bool, p: Palette) -> Div {
                 .w(px(14.0))
                 .h(px(14.0))
                 .rounded(px(7.0))
-                .bg(if checked { p.accent_text } else { p.text }),
+                .bg(if checked { p.accent_text } else { p.text_muted }),
         )
 }
 
@@ -4635,6 +5736,12 @@ fn settings_segment_item(
         } else {
             rgba(0x00000000)
         })
+        .border_1()
+        .border_color(if active {
+            p.border
+        } else {
+            rgba(0x00000000)
+        })
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -4650,6 +5757,7 @@ fn settings_segment_item(
                 s.bg(p.surface).text_color(p.text)
             }
         })
+        .active(move |s| s.bg(p.surface_active))
         .on_click(on_click)
         .child(label.into())
 }
@@ -4683,8 +5791,8 @@ fn settings_btn(
 
     div()
         .id(id)
+        .h(px(26.0))
         .px(px(11.0))
-        .py(px(5.0))
         .rounded(px(6.0))
         .bg(bg)
         .border_1()
@@ -4704,10 +5812,64 @@ fn settings_btn(
                     SettingsBtnStyle::Subtle => s.bg(p.surface).text_color(p.text),
                     SettingsBtnStyle::Danger => s.bg(p.surface),
                 })
+                .active(move |s| s.opacity(0.82))
                 .on_click(on_click)
         })
         .when_some(leading_icon, |el, ico| el.child(icons::icon(ico, 13.0, fg)))
         .child(label.into())
+}
+
+fn format_transfer_detail(prog: &crate::updater::TransferProgress) -> String {
+    match prog.phase {
+        TransferPhase::Downloading => {
+            if prog.total > 0 {
+                format!(
+                    "{} / {} ({:.0}%)",
+                    format_file_size(prog.downloaded),
+                    format_file_size(prog.total),
+                    prog.download_ratio() * 100.0
+                )
+            } else if prog.downloaded > 0 {
+                format!("已下载 {}（大小未知）", format_file_size(prog.downloaded))
+            } else {
+                "连接中…".to_string()
+            }
+        }
+        _ => format!("{:.0}%", prog.overall_ratio() * 100.0),
+    }
+}
+
+fn render_transfer_progress_track(ratio: f32, indeterminate: bool, p: Palette) -> impl IntoElement {
+    let fill = if indeterminate {
+        1.0
+    } else {
+        ratio.clamp(0.04, 1.0)
+    };
+    let bar_color = if indeterminate {
+        Rgba {
+            r: p.accent.r,
+            g: p.accent.g,
+            b: p.accent.b,
+            a: 0.35,
+        }
+    } else {
+        p.accent
+    };
+    div()
+        .w_full()
+        .h(px(6.0))
+        .rounded(px(3.0))
+        .bg(p.chrome_bg)
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(fill))
+                .rounded(px(3.0))
+                .bg(bar_color),
+        )
 }
 
 fn render_transfer_banner(
@@ -4717,19 +5879,10 @@ fn render_transfer_banner(
 ) -> Option<impl IntoElement> {
     let label = this.active_transfer_label.clone()?;
     let prog = this.transfer_progress.lock().clone();
-    let ratio = prog.ratio();
-    let bytes_text = if prog.total > 0 {
-        format!(
-            "{} / {} ({:.0}%)",
-            format_file_size(prog.downloaded),
-            format_file_size(prog.total),
-            ratio * 100.0
-        )
-    } else if prog.downloaded > 0 {
-        format!("已下载 {}", format_file_size(prog.downloaded))
-    } else {
-        String::new()
-    };
+    let ratio = prog.overall_ratio();
+    let detail_text = format_transfer_detail(&prog);
+    let cur_step = prog.phase.step_index();
+    let steps: [(u8, &str); 4] = [(0, "1. 下载"), (1, "2. 校验"), (2, "3. 解压"), (3, "4. 安装")];
 
     Some(
         div()
@@ -4750,6 +5903,8 @@ fn render_transfer_banner(
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
@@ -4765,23 +5920,104 @@ fn render_transfer_banner(
                         cx.listener(|t, _, _, cx| t.cancel_active_transfer(cx)),
                     )),
             )
+            .child(render_transfer_progress_track(
+                ratio,
+                prog.phase == TransferPhase::Downloading && prog.total == 0,
+                p,
+            ))
             .child(
                 div()
-                    .w_full()
-                    .h(px(6.0))
-                    .rounded(px(3.0))
-                    .bg(p.chrome_bg)
-                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .h_full()
-                            .w(gpui::relative(ratio.max(0.03)))
-                            .bg(p.accent),
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(steps.into_iter().map(|(idx, name)| {
+                                let done = cur_step > idx;
+                                let active = cur_step == idx;
+                                let fg = if active {
+                                    p.accent
+                                } else if done {
+                                    p.success
+                                } else {
+                                    p.text_dim
+                                };
+                                div()
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(fg)
+                                    .child(if done {
+                                        format!("✓ {name}")
+                                    } else {
+                                        name.to_string()
+                                    })
+                            })),
+                    )
+                    .child(div().text_xs().text_color(p.text_muted).child(detail_text)),
+            ),
+    )
+}
+
+fn render_component_inline_progress(
+    this: &LumeView,
+    kind: ComponentKind,
+    p: Palette,
+) -> Option<impl IntoElement> {
+    if this.active_transfer_component != Some(kind) {
+        return None;
+    }
+    let prog = this.transfer_progress.lock().clone();
+    let ratio = prog.overall_ratio();
+    let detail_text = format_transfer_detail(&prog);
+
+    Some(
+        div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(p.accent_bg)
+            .border_t_1()
+            .border_color(p.accent)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(prog.stage),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(detail_text),
                     ),
             )
-            .when(!bytes_text.is_empty(), |el| {
-                el.child(div().text_xs().text_color(p.text_muted).child(bytes_text))
-            }),
+            .child(render_transfer_progress_track(
+                ratio,
+                prog.phase == TransferPhase::Downloading && prog.total == 0,
+                p,
+            )),
     )
 }
 
@@ -4793,6 +6029,7 @@ fn render_settings_tab_general(
     let cur_interval = this.config.slideshow_interval_secs;
     let cur_cache = this.config.max_cache_mb;
     let start_minimal = this.config.start_minimal;
+    let ui_animations = this.config.ui_animations;
     let wrap_around = this.config.wrap_around;
     let show_tree = this.config.show_folder_tree;
     let video_loop = this.config.video_loop;
@@ -4828,6 +6065,15 @@ fn render_settings_tab_general(
                             p,
                             cx.listener(|t, _, _, cx| t.set_start_minimal(false, cx)),
                         )),
+                ))
+                .child(settings_toggle_row(
+                    "set-ui-anim",
+                    "界面微动效",
+                    "鼠标悬停在按钮与导航项上时播放轻快的图标微动画",
+                    ui_animations,
+                    true,
+                    p,
+                    cx.listener(|t, _, _, cx| t.toggle_ui_animations(cx)),
                 ))
                 .child(settings_toggle_row(
                     "set-tree",
@@ -4869,7 +6115,19 @@ fn render_settings_tab_general(
         ))
         .child(settings_section(
             "播放与解码缓存",
-            None,
+            Some(
+                settings_status_badge(
+                    format!(
+                        "已用 {:.0} MB · {} 张",
+                        this.cache.cache_usage_mb(),
+                        this.cache.cached_count()
+                    ),
+                    p.accent,
+                    p.text_muted,
+                    p.surface,
+                )
+                .into_any_element(),
+            ),
             div()
                 .flex()
                 .flex_col()
@@ -5306,7 +6564,6 @@ fn render_settings_tab_video_components(
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .when_some(render_transfer_banner(this, p, cx), |el, bar| el.child(bar))
         // Section 1: Video Engine & HDR Strategy
         .child(settings_section(
             "视频引擎与 HDR 策略",
@@ -5371,6 +6628,92 @@ fn render_settings_tab_video_components(
                     true,
                     p,
                     cx.listener(|t, _, w, cx| t.toggle_video_hdr_passthrough(w, cx)),
+                ))
+                .child(settings_control_row(
+                    "HDR 输出模式",
+                    "target 按显示器峰值映射防过曝；source 直出原片元数据交由显示器处理",
+                    true,
+                    p,
+                    settings_segment_group(p)
+                        .child(settings_segment_item(
+                            "set-hdr-target",
+                            "精准映射",
+                            this.config.video_hdr_hint_mode == VideoHdrHintMode::Target,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_hdr_hint_mode(VideoHdrHintMode::Target, w, cx)
+                            }),
+                        ))
+                        .child(settings_segment_item(
+                            "set-hdr-source",
+                            "原片直出",
+                            this.config.video_hdr_hint_mode == VideoHdrHintMode::Source,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_hdr_hint_mode(VideoHdrHintMode::Source, w, cx)
+                            }),
+                        )),
+                )),
+            p,
+        ))
+        // Section 1.5: Optional NVIDIA / libmpv Video Enhancements
+        .child(settings_section(
+            "高级视频增强（N 卡 · 单视频 libmpv）",
+            None,
+            div()
+                .flex()
+                .flex_col()
+                .child(settings_toggle_row(
+                    "set-vid-vsr",
+                    "RTX VSR 2× 超分",
+                    "D3D11VA 零拷贝超分（需 RTX 20+ 且在 NVIDIA App 开启）",
+                    this.config.video_sr_mode == VideoSuperResMode::RtxVsr2x,
+                    true,
+                    p,
+                    cx.listener(|t, _, w, cx| t.toggle_video_vsr(w, cx)),
+                ))
+                .child(settings_toggle_row(
+                    "set-vid-rtx-hdr",
+                    "RTX Video HDR",
+                    "SDR→HDR10 增强（需 Windows HDR 开启，可与 VSR 同开）",
+                    this.config.video_rtx_hdr,
+                    true,
+                    p,
+                    cx.listener(|t, _, w, cx| t.toggle_video_rtx_hdr(w, cx)),
+                ))
+                .child(settings_control_row(
+                    "补帧 / 平滑模式",
+                    "均运行于 D3D11 管线并随屏幕刷新率自适应；播放时也可从底部「增强」切换",
+                    true,
+                    p,
+                    settings_segment_group(p)
+                        .child(settings_segment_item(
+                            "set-interp-off",
+                            "关",
+                            this.config.video_interp_mode == VideoInterpMode::Off,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_interp_mode(VideoInterpMode::Off, w, cx)
+                            }),
+                        ))
+                        .child(settings_segment_item(
+                            "set-interp-res",
+                            "平滑",
+                            this.config.video_interp_mode == VideoInterpMode::DisplayResample,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_interp_mode(VideoInterpMode::DisplayResample, w, cx)
+                            }),
+                        ))
+                        .child(settings_segment_item(
+                            "set-interp-mot",
+                            "运动",
+                            this.config.video_interp_mode == VideoInterpMode::PlaceboMotion,
+                            p,
+                            cx.listener(|t, _, w, cx| {
+                                t.set_video_interp_mode(VideoInterpMode::PlaceboMotion, w, cx)
+                            }),
+                        )),
                 )),
             p,
         ))
@@ -5491,6 +6834,10 @@ fn render_settings_tab_video_components(
                                         div().text_xs().text_color(p.danger_hover).child(err.clone()),
                                     )
                                 }),
+                        )
+                        .when_some(
+                            render_component_inline_progress(this, ComponentKind::Mpv, p),
+                            |el, bar| el.child(bar),
                         )
                         // Structured 2-side footer
                         .child(
@@ -5767,6 +7114,10 @@ fn render_settings_tab_video_components(
                                     )
                                 }),
                         )
+                        .when_some(
+                            render_component_inline_progress(this, ComponentKind::Ffmpeg, p),
+                            |el, bar| el.child(bar),
+                        )
                         // Structured 2-side footer
                         .child(
                             div()
@@ -5907,7 +7258,6 @@ fn render_settings_tab_about_update(
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .when_some(render_transfer_banner(this, p, cx), |el, bar| el.child(bar))
         // Hero card
         .child(
             div()
@@ -7593,6 +8943,7 @@ fn render_toast(
 }
 
 fn render_help_overlay(
+    this: &LumeView,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
@@ -7687,16 +9038,19 @@ fn render_help_overlay(
                                 .child(glass_icon_btn(
                                     "help-close-btn",
                                     icons::WIN_CLOSE,
+                                    icons::IconMotion::CloseTwist,
                                     13.0,
                                     "关闭 (Esc)",
                                     false,
                                     true,
                                     p,
                                     p.accent,
-                                    cx.listener(|t, _, _, cx| {
+                                    this,
+                                    cx,
+                                    |t, _, cx| {
                                         t.show_help = false;
                                         cx.notify();
-                                    }),
+                                    },
                                 )),
                         ),
                 )

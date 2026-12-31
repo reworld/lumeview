@@ -188,39 +188,37 @@ impl ImageEntry {
     }
 }
 
+#[inline]
+fn ext_in(ext: &str, list: &[&str]) -> bool {
+    list.iter().any(|&cand| ext.eq_ignore_ascii_case(cand))
+}
+
 #[cfg(test)]
 pub fn is_supported_image(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let lower = ext.to_ascii_lowercase();
-    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext_in(ext, SUPPORTED_EXTENSIONS))
 }
 
 pub fn is_supported_raw(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let lower = ext.to_ascii_lowercase();
-    RAW_EXTENSIONS.contains(&lower.as_str())
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext_in(ext, RAW_EXTENSIONS))
 }
 
 pub fn is_supported_video(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let lower = ext.to_ascii_lowercase();
-    VIDEO_EXTENSIONS.contains(&lower.as_str())
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext_in(ext, VIDEO_EXTENSIONS))
 }
 
 pub fn media_kind(path: &Path) -> Option<MediaKind> {
     let ext = path.extension().and_then(|e| e.to_str())?;
-    let lower = ext.to_ascii_lowercase();
-    if SUPPORTED_EXTENSIONS.contains(&lower.as_str()) {
+    if ext_in(ext, SUPPORTED_EXTENSIONS) {
         Some(MediaKind::Image)
-    } else if RAW_EXTENSIONS.contains(&lower.as_str()) {
+    } else if ext_in(ext, RAW_EXTENSIONS) {
         Some(MediaKind::Raw)
-    } else if VIDEO_EXTENSIONS.contains(&lower.as_str()) {
+    } else if ext_in(ext, VIDEO_EXTENSIONS) {
         Some(MediaKind::Video)
     } else {
         None
@@ -286,11 +284,14 @@ pub fn filter_and_sort_entries(
 
 /// Summarizes available extensions and file counts inside `entries` (sorted by count desc, then name).
 pub fn summarize_extensions(entries: &[ImageEntry]) -> Vec<(String, usize)> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for e in entries {
-        *counts.entry(e.ext.clone()).or_insert(0) += 1;
+        *counts.entry(e.ext.as_str()).or_insert(0) += 1;
     }
-    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+    let mut list: Vec<(String, usize)> = counts
+        .into_iter()
+        .map(|(ext, count)| (ext.to_string(), count))
+        .collect();
     list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| natural_cmp(&a.0, &b.0)));
     list
 }

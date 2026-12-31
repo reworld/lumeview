@@ -5,6 +5,7 @@
 //! child `HWND` so GPUI retains all mouse/keyboard input, while automatically hiding the child
 //! `HWND` whenever a GPUI modal, drawer, or menu overlaps the canvas.
 
+use crate::config::{VideoHdrHintMode, VideoInterpMode, VideoSuperResMode};
 use crate::video::{HdrTransfer, ToolSource, VideoMeta};
 use anyhow::{Result, anyhow};
 use std::env;
@@ -12,7 +13,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 static MPV_API_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64, u64), Option<(u16, u16)>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -21,7 +22,6 @@ static MPV_API_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64, u64), Option<(u16, u
 pub fn invalidate_libmpv_api_cache() {
     MPV_API_CACHE.lock().clear();
 }
-use std::time::Duration;
 
 /// Discovery candidate filenames for `libmpv` on Windows.
 #[cfg(windows)]
@@ -124,6 +124,79 @@ pub struct MpvOpenOptions {
     pub speed: f64,
     pub hwdec: bool,
     pub hdr_passthrough: bool,
+    pub hdr_hint_mode: VideoHdrHintMode,
+    pub sr_mode: VideoSuperResMode,
+    pub rtx_hdr: bool,
+    pub interp_mode: VideoInterpMode,
+    pub start_pos: Option<Duration>,
+    pub start_paused: bool,
+}
+
+/// Live activation state for optional NVIDIA / `libplacebo` D3D11 enhancements.
+#[derive(Debug, Clone)]
+pub struct MpvEnhanceStatus {
+    pub vsr_requested: bool,
+    pub vsr_active: bool,
+    pub true_hdr_requested: bool,
+    pub true_hdr_active: bool,
+    pub interp_requested: VideoInterpMode,
+    pub interp_active: bool,
+    pub target_max_luma: Option<f64>,
+    pub notice: Option<String>,
+}
+
+impl Default for MpvEnhanceStatus {
+    fn default() -> Self {
+        Self {
+            vsr_requested: false,
+            vsr_active: false,
+            true_hdr_requested: false,
+            true_hdr_active: false,
+            interp_requested: VideoInterpMode::Off,
+            interp_active: false,
+            target_max_luma: None,
+            notice: None,
+        }
+    }
+}
+
+/// Builds the `d3d11vpp` filter string for the requested D3D11 enhancement combination.
+pub fn build_d3d11vpp_filter(sr_mode: VideoSuperResMode, enable_true_hdr: bool) -> Option<String> {
+    match (sr_mode, enable_true_hdr) {
+        (VideoSuperResMode::RtxVsr2x, true) => {
+            Some("d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr".to_string())
+        }
+        (VideoSuperResMode::RtxVsr2x, false) => {
+            Some("d3d11vpp=scale=2:scaling-mode=nvidia".to_string())
+        }
+        (VideoSuperResMode::Off, true) => Some("d3d11vpp=format=x2bgr10:nvidia-true-hdr".to_string()),
+        (VideoSuperResMode::Off, false) => None,
+    }
+}
+
+/// Formats a compact badge string representing the currently configured video enhancement state.
+pub fn format_enhance_badge(
+    sr_mode: VideoSuperResMode,
+    rtx_hdr: bool,
+    interp_mode: VideoInterpMode,
+) -> Option<String> {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if sr_mode == VideoSuperResMode::RtxVsr2x {
+        parts.push("VSR");
+    }
+    if rtx_hdr {
+        parts.push("HDR");
+    }
+    match interp_mode {
+        VideoInterpMode::DisplayResample => parts.push("平滑"),
+        VideoInterpMode::PlaceboMotion => parts.push("运动"),
+        VideoInterpMode::Off => {}
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("·"))
+    }
 }
 
 /// Status update produced by [`MpvPlayer::poll`].
@@ -195,6 +268,7 @@ pub use win_mpv::MpvPlayer;
 pub struct MpvPlayer {
     path: PathBuf,
     meta: VideoMeta,
+    enhance: MpvEnhanceStatus,
 }
 
 #[cfg(not(windows))]
@@ -230,6 +304,26 @@ impl MpvPlayer {
         true
     }
     pub fn set_volume(&mut self, _vol: u8) {}
+    pub fn set_hdr_hint_mode(&mut self, _mode: VideoHdrHintMode) -> bool {
+        false
+    }
+    pub fn set_d3d11_enhance(
+        &mut self,
+        _sr_mode: VideoSuperResMode,
+        _rtx_hdr: bool,
+        _interp_mode: VideoInterpMode,
+    ) -> bool {
+        false
+    }
+    pub fn enhance_status(&self) -> &MpvEnhanceStatus {
+        &self.enhance
+    }
+    pub fn take_pending_notice(&mut self) -> Option<String> {
+        None
+    }
+    pub fn needs_initial_poll(&self) -> bool {
+        false
+    }
     pub fn sync_viewport(
         &mut self,
         _rect_phys: (i32, i32, i32, i32),
@@ -292,12 +386,23 @@ mod win_mpv {
 
     const MPV_EVENT_NONE: c_int = 0;
     const MPV_EVENT_SHUTDOWN: c_int = 1;
+    const MPV_EVENT_LOG_MESSAGE: c_int = 2;
     const MPV_EVENT_END_FILE: c_int = 7;
     const MPV_EVENT_FILE_LOADED: c_int = 8;
     const MPV_EVENT_VIDEO_RECONFIG: c_int = 17;
 
     const MPV_END_FILE_REASON_EOF: c_int = 0;
     const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
+    const MPV_LOG_LEVEL_WARN: c_int = 30;
+
+    #[repr(C)]
+    struct MpvEventLogMessage {
+        prefix: *const c_char,
+        level: *const c_char,
+        text: *const c_char,
+        log_level: c_int,
+    }
 
     #[repr(C)]
     struct WndClassExW {
@@ -431,6 +536,8 @@ mod win_mpv {
         mpv_command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
         mpv_wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *const MpvEvent,
         mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+        mpv_request_log_messages:
+            Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
     }
 
     impl MpvLibrary {
@@ -508,6 +615,20 @@ mod win_mpv {
                     "mpv_error_string",
                     unsafe extern "C" fn(c_int) -> *const c_char
                 ),
+                mpv_request_log_messages: {
+                    let cname = CString::new("mpv_request_log_messages").unwrap();
+                    let ptr = unsafe { GetProcAddress(module, cname.as_ptr()) };
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe {
+                            std::mem::transmute::<
+                                *const c_void,
+                                unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
+                            >(ptr)
+                        })
+                    }
+                },
             })
         }
 
@@ -541,6 +662,16 @@ mod win_mpv {
         vo_used: &'static str,
         hwdec_current: String,
         hdr_passthrough: bool,
+        enhance: MpvEnhanceStatus,
+        pending_notice: Option<String>,
+        d3d11vpp_allowed: bool,
+        true_hdr_applied: bool,
+        file_loaded: bool,
+        meta_probed_after_load: bool,
+        verbose_logs_enabled: bool,
+        applied_vf: String,
+        last_runtime_probe: Instant,
+        pending_start_seek: Option<Duration>,
         meta: VideoMeta,
         playing: bool,
         ended: bool,
@@ -553,6 +684,16 @@ mod win_mpv {
         last_visible: bool,
         last_zoom_log2: f64,
         last_pan: (f64, f64),
+    }
+
+    struct InitOutcome {
+        ctx: *mut c_void,
+        vo_used: &'static str,
+        hwdec_requested: &'static str,
+        d3d11vpp_allowed: bool,
+        interp_active: bool,
+        applied_vf: String,
+        notice: Option<String>,
     }
 
     impl MpvPlayer {
@@ -590,11 +731,10 @@ mod win_mpv {
             }
 
             // Prefer modern libplacebo `gpu-next` on D3D11, falling back to `gpu` if unsupported.
-            let (handle, vo_used) = match Self::init_mpv_instance(&lib, child_hwnd, "gpu-next", &opts)
-            {
-                Ok(h) => (h, "gpu-next"),
+            let init = match Self::init_mpv_instance(&lib, child_hwnd, "gpu-next", &opts) {
+                Ok(out) => out,
                 Err(_first_err) => match Self::init_mpv_instance(&lib, child_hwnd, "gpu", &opts) {
-                    Ok(h) => (h, "gpu"),
+                    Ok(out) => out,
                     Err(err) => {
                         unsafe { DestroyWindow(child_hwnd) };
                         return Err(err);
@@ -609,18 +749,36 @@ mod win_mpv {
                 .unwrap_or("video")
                 .to_ascii_lowercase();
 
-            let player = Self {
+            let pending_notice = init.notice.clone();
+            let enhance = MpvEnhanceStatus {
+                vsr_requested: opts.sr_mode == VideoSuperResMode::RtxVsr2x,
+                vsr_active: false,
+                true_hdr_requested: opts.rtx_hdr,
+                true_hdr_active: false,
+                interp_requested: opts.interp_mode,
+                interp_active: init.interp_active,
+                target_max_luma: None,
+                notice: init.notice,
+            };
+
+            let mut player = Self {
                 path: path.clone(),
                 lib,
-                handle,
+                handle: init.ctx,
                 child_hwnd,
-                vo_used,
-                hwdec_current: if opts.hwdec {
-                    "auto".to_string()
-                } else {
-                    "no".to_string()
-                },
+                vo_used: init.vo_used,
+                hwdec_current: init.hwdec_requested.to_string(),
                 hdr_passthrough: opts.hdr_passthrough,
+                enhance,
+                pending_notice,
+                d3d11vpp_allowed: init.d3d11vpp_allowed,
+                true_hdr_applied: false,
+                file_loaded: false,
+                meta_probed_after_load: false,
+                verbose_logs_enabled: false,
+                applied_vf: init.applied_vf,
+                last_runtime_probe: Instant::now(),
+                pending_start_seek: opts.start_pos.filter(|&d| d > Duration::from_millis(50)),
                 meta: VideoMeta {
                     width: 0,
                     height: 0,
@@ -640,30 +798,51 @@ mod win_mpv {
                     color_primaries: None,
                     color_transfer: None,
                 },
-                playing: true,
+                playing: !opts.start_paused,
                 ended: false,
                 looping: opts.looping,
                 muted: opts.muted,
                 volume: opts.volume.min(100),
                 speed: opts.speed.clamp(0.25, 4.0),
-                position: Duration::ZERO,
+                position: opts.start_pos.unwrap_or(Duration::ZERO),
                 last_rect: (0, 0, 1, 1),
                 last_visible: false,
                 last_zoom_log2: 0.0,
                 last_pan: (0.0, 0.0),
             };
 
+            // Only subscribe to verbose log messages when `d3d11vpp` enhancements are requested
+            // so standard and interpolation-only playback stay completely quiet.
+            if player.enhance.vsr_requested || player.enhance.true_hdr_requested {
+                player.set_verbose_logs(true);
+            }
+
             let path_utf8 = path.to_string_lossy();
             player.command(&["loadfile", &path_utf8, "replace"])?;
             Ok(player)
         }
 
+        fn set_verbose_logs(&mut self, enable: bool) {
+            if self.verbose_logs_enabled == enable {
+                return;
+            }
+            if let Some(req) = self.lib.mpv_request_log_messages {
+                let target = if enable { "v" } else { "no" };
+                if let Ok(lvl) = CString::new(target) {
+                    unsafe {
+                        let _ = req(self.handle, lvl.as_ptr());
+                    }
+                    self.verbose_logs_enabled = enable;
+                }
+            }
+        }
+
         fn init_mpv_instance(
             lib: &MpvLibrary,
             child_hwnd: HWND,
-            vo: &str,
+            vo: &'static str,
             opts: &MpvOpenOptions,
-        ) -> Result<*mut c_void> {
+        ) -> Result<InitOutcome> {
             let ctx = unsafe { (lib.mpv_create)() };
             if ctx.is_null() {
                 return Err(anyhow!("mpv_create 返回空句柄"));
@@ -679,6 +858,11 @@ mod win_mpv {
                 Ok(())
             };
 
+            let fail_destroy = |err: anyhow::Error| -> Result<InitOutcome> {
+                unsafe { (lib.mpv_terminate_destroy)(ctx) };
+                Err(err)
+            };
+
             let mut wid: i64 = child_hwnd as i64;
             let wid_name = CString::new("wid").unwrap();
             let wid_rc = unsafe {
@@ -690,18 +874,95 @@ mod win_mpv {
                 )
             };
             if wid_rc < 0 {
-                unsafe { (lib.mpv_terminate_destroy)(ctx) };
-                return Err(anyhow!("mpv 绑定 wid 失败: {}", lib.err_str(wid_rc)));
+                return fail_destroy(anyhow!("mpv 绑定 wid 失败: {}", lib.err_str(wid_rc)));
             }
 
-            // Core rendering & UI isolation options.
-            let _ = set_opt("vo", vo);
-            let _ = set_opt("gpu-api", "d3d11");
-            let _ = set_opt("hwdec", if opts.hwdec { "auto-safe" } else { "no" });
+            if let Err(err) = set_opt("vo", vo).and_then(|_| set_opt("gpu-api", "d3d11")) {
+                return fail_destroy(err);
+            }
+
+            let want_d3d11_vpp = opts.sr_mode == VideoSuperResMode::RtxVsr2x || opts.rtx_hdr;
+            let mut notice: Option<String> = None;
+            let mut push_notice = |msg: String| {
+                match &mut notice {
+                    Some(existing) => {
+                        existing.push('；');
+                        existing.push_str(&msg);
+                    }
+                    None => notice = Some(msg),
+                }
+            };
+            let mut d3d11vpp_allowed = true;
+            let mut interp_active = false;
+            let mut applied_vf = String::new();
+
+            let hwdec_requested: &'static str = if want_d3d11_vpp {
+                if opts.hwdec { "d3d11va" } else { "no" }
+            } else if opts.hwdec {
+                "auto-safe"
+            } else {
+                "no"
+            };
+
+            if let Err(err) = set_opt("hwdec", hwdec_requested) {
+                return fail_destroy(err);
+            }
+
+            // Defer `nvidia-true-hdr` until `refresh_metadata()` confirms an HDR monitor
+            // (`video-target-params/max-luma > 203`) and SDR input so SDR screens avoid an
+            // unnecessary PQ1000 <-> SDR round-trip.
+            if want_d3d11_vpp {
+                if let Some(vf) = build_d3d11vpp_filter(opts.sr_mode, false) {
+                    if set_opt("vf", &vf).is_ok() {
+                        applied_vf = vf;
+                    } else {
+                        d3d11vpp_allowed = false;
+                        push_notice("当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放".to_string());
+                    }
+                }
+            }
+
+            match opts.interp_mode {
+                VideoInterpMode::Off => {}
+                VideoInterpMode::DisplayResample => {
+                    if set_opt("video-sync", "display-resample").is_ok()
+                        && set_opt("interpolation", "yes").is_ok()
+                        && set_opt("tscale", "oversample").is_ok()
+                    {
+                        interp_active = true;
+                    } else {
+                        push_notice("当前 libmpv 不支持平滑插值选项".to_string());
+                    }
+                }
+                VideoInterpMode::PlaceboMotion => {
+                    let _ = set_opt("video-sync", "display-resample");
+                    let _ = set_opt("tscale", "oversample");
+                    if vo == "gpu-next" && set_opt("interpolation", "motion").is_ok() {
+                        let _ = set_opt("motion-algo", "gather");
+                        interp_active = true;
+                    } else if set_opt("interpolation", "yes").is_ok() {
+                        interp_active = true;
+                        push_notice(
+                            if vo != "gpu-next" {
+                                "当前处于 vo=gpu 回退模式，运动插值已降级为平滑混合"
+                            } else {
+                                "当前 libmpv 不支持 interpolation=motion，已回退平滑混合"
+                            }
+                            .to_string(),
+                        );
+                    } else {
+                        push_notice("当前 libmpv 不支持运动插值选项".to_string());
+                    }
+                }
+            }
+
+            // Only enable HDR output hint initially when user enabled native HDR passthrough;
+            // `sync_true_hdr_state()` turns it on dynamically when `nvidia-true-hdr` activates.
             let _ = set_opt(
                 "target-colorspace-hint",
                 if opts.hdr_passthrough { "yes" } else { "no" },
             );
+            let _ = set_opt("target-colorspace-hint-mode", opts.hdr_hint_mode.mpv_value());
             let _ = set_opt("tone-mapping", "auto");
             let _ = set_opt("keep-open", "yes");
             let _ = set_opt("idle", "yes");
@@ -711,18 +972,33 @@ mod win_mpv {
             let _ = set_opt("input-vo-keyboard", "no");
             let _ = set_opt("cursor-autohide", "no");
             let _ = set_opt("terminal", "no");
+            // Keep terminal/formatter level at warn; `mpv_request_log_messages("v")` delivers
+            // filter logs independently without inflating stdout/formatter overhead.
             let _ = set_opt("msg-level", "all=warn");
             let _ = set_opt("loop-file", if opts.looping { "inf" } else { "no" });
             let _ = set_opt("mute", if opts.muted { "yes" } else { "no" });
             let _ = set_opt("volume", &opts.volume.min(100).to_string());
             let _ = set_opt("speed", &format!("{:.3}", opts.speed.clamp(0.25, 4.0)));
+            if opts.start_paused {
+                let _ = set_opt("pause", "yes");
+            }
 
             let init_rc = unsafe { (lib.mpv_initialize)(ctx) };
             if init_rc < 0 {
-                unsafe { (lib.mpv_terminate_destroy)(ctx) };
-                return Err(anyhow!("mpv_initialize ({vo}) 失败: {}", lib.err_str(init_rc)));
+                return fail_destroy(anyhow!(
+                    "mpv_initialize ({vo}) 失败: {}",
+                    lib.err_str(init_rc)
+                ));
             }
-            Ok(ctx)
+            Ok(InitOutcome {
+                ctx,
+                vo_used: vo,
+                hwdec_requested,
+                d3d11vpp_allowed,
+                interp_active,
+                applied_vf,
+                notice,
+            })
         }
 
         fn command(&self, args: &[&str]) -> Result<()> {
@@ -743,12 +1019,17 @@ mod win_mpv {
             Ok(())
         }
 
-        fn set_prop_str(&self, name: &str, val: &str) {
-            if let (Ok(cn), Ok(cv)) = (CString::new(name), CString::new(val)) {
-                unsafe {
-                    (self.lib.mpv_set_property_string)(self.handle, cn.as_ptr(), cv.as_ptr());
-                }
+        fn set_prop_str_checked(&self, name: &str, val: &str) -> bool {
+            let (Ok(cn), Ok(cv)) = (CString::new(name), CString::new(val)) else {
+                return false;
+            };
+            unsafe {
+                (self.lib.mpv_set_property_string)(self.handle, cn.as_ptr(), cv.as_ptr()) >= 0
             }
+        }
+
+        fn set_prop_str(&self, name: &str, val: &str) {
+            let _ = self.set_prop_str_checked(name, val);
         }
 
         fn set_prop_flag(&self, name: &str, val: bool) {
@@ -898,6 +1179,142 @@ mod win_mpv {
             if let Some(hw) = self.get_prop_str("hwdec-current") {
                 self.hwdec_current = hw;
             }
+
+            if self.file_loaded {
+                self.meta_probed_after_load = true;
+            }
+            self.sync_true_hdr_state();
+        }
+
+        fn sync_colorspace_hint(&self) {
+            let want_hint = self.hdr_passthrough || self.true_hdr_applied;
+            let _ = self.set_prop_str_checked(
+                "target-colorspace-hint",
+                if want_hint { "yes" } else { "no" },
+            );
+        }
+
+        fn sync_true_hdr_state(&mut self) -> bool {
+            let target_luma = self.get_prop_f64("video-target-params/max-luma");
+            let prev_luma = self.enhance.target_max_luma;
+            self.enhance.target_max_luma = target_luma;
+            let mut changed = prev_luma != target_luma;
+
+            if self.enhance.true_hdr_requested
+                && self.d3d11vpp_allowed
+                && self.meta.width > 0
+                && self.meta.color_transfer.is_some()
+            {
+                let display_is_hdr = target_luma.is_some_and(|l| l > 203.0);
+                let input_is_sdr = !self.meta.is_hdr();
+                let want_true_hdr = display_is_hdr && input_is_sdr;
+                if want_true_hdr != self.true_hdr_applied {
+                    let sr = if self.enhance.vsr_requested {
+                        VideoSuperResMode::RtxVsr2x
+                    } else {
+                        VideoSuperResMode::Off
+                    };
+                    let vf = build_d3d11vpp_filter(sr, want_true_hdr).unwrap_or_default();
+                    if vf != self.applied_vf && self.set_prop_str_checked("vf", &vf) {
+                        self.applied_vf = vf;
+                        self.true_hdr_applied = want_true_hdr;
+                        self.sync_colorspace_hint();
+                        self.enhance.vsr_active = false;
+                        self.enhance.true_hdr_active = false;
+                        changed = true;
+                    }
+                }
+                let is_hdr_standby_notice = self.enhance.notice.as_deref().is_some_and(|n| {
+                    n.contains("未开启 Windows HDR") || n.contains("已是原生 HDR")
+                });
+                let desired_notice = if !display_is_hdr && target_luma.is_some() {
+                    Some("显示器未开启 Windows HDR，RTX Video HDR 已待命")
+                } else if !input_is_sdr {
+                    Some("当前视频已是原生 HDR，已跳过 RTX Video HDR")
+                } else {
+                    None
+                };
+                if self.enhance.notice.is_none() || is_hdr_standby_notice {
+                    if self.enhance.notice.as_deref() != desired_notice {
+                        self.enhance.notice = desired_notice.map(str::to_string);
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        }
+
+        fn handle_log_message(&mut self, msg: &MpvEventLogMessage) -> bool {
+            if msg.text.is_null() || msg.prefix.is_null() {
+                return false;
+            }
+            // Fast raw-byte prefix filter avoids UTF-8 decoding and heap allocation for the
+            // vast majority of unrelated verbose libmpv log lines.
+            let prefix_bytes = unsafe { CStr::from_ptr(msg.prefix) }.to_bytes();
+            let is_d3d11vpp = prefix_bytes == b"d3d11vpp";
+            let is_vf = prefix_bytes == b"vf";
+            if !is_d3d11vpp && !is_vf {
+                return false;
+            }
+
+            let text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
+
+            if is_d3d11vpp {
+                if text.contains("NVIDIA RTX Super Resolution enabled") {
+                    if self.enhance.vsr_requested && !self.enhance.vsr_active {
+                        self.enhance.vsr_active = true;
+                        return true;
+                    }
+                    return false;
+                }
+                if text.contains("NVIDIA RTX Video HDR enabled") {
+                    if self.enhance.true_hdr_requested && !self.enhance.true_hdr_active {
+                        self.enhance.true_hdr_active = true;
+                        return true;
+                    }
+                    return false;
+                }
+                if self.d3d11vpp_allowed
+                    && (self.enhance.vsr_requested || self.enhance.true_hdr_requested)
+                    && msg.log_level > 0
+                    && msg.log_level <= MPV_LOG_LEVEL_WARN
+                {
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("failed")
+                        || lower.contains("error")
+                        || lower.contains("not supported")
+                        || lower.contains("unavailable")
+                    {
+                        self.disable_d3d11vpp_with_notice();
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            if self.d3d11vpp_allowed
+                && (self.enhance.vsr_requested || self.enhance.true_hdr_requested)
+                && text.contains("Disabling filter d3d11vpp")
+            {
+                self.disable_d3d11vpp_with_notice();
+                return true;
+            }
+            false
+        }
+
+        fn disable_d3d11vpp_with_notice(&mut self) {
+            self.d3d11vpp_allowed = false;
+            self.enhance.vsr_active = false;
+            self.enhance.true_hdr_active = false;
+            self.true_hdr_applied = false;
+            self.sync_colorspace_hint();
+            if !self.applied_vf.is_empty() && self.set_prop_str_checked("vf", "") {
+                self.applied_vf.clear();
+            }
+            let note = "RTX d3d11vpp 未激活（需 RTX 20+ 且在 NVIDIA App 开启），已回退普通播放"
+                .to_string();
+            self.enhance.notice = Some(note.clone());
+            self.pending_notice = Some(note);
         }
 
         pub fn poll(&mut self) -> MpvPollUpdate {
@@ -915,12 +1332,29 @@ mod win_mpv {
                     MPV_EVENT_SHUTDOWN => {
                         self.playing = false;
                         self.ended = true;
+                        self.pending_start_seek = None;
                         upd.changed = true;
                         break;
+                    }
+                    MPV_EVENT_LOG_MESSAGE => {
+                        if !ev.data.is_null() {
+                            let msg = unsafe { &*(ev.data as *const MpvEventLogMessage) };
+                            if self.handle_log_message(msg) {
+                                upd.changed = true;
+                            }
+                        }
                     }
                     MPV_EVENT_FILE_LOADED | MPV_EVENT_VIDEO_RECONFIG => {
                         need_meta = true;
                         upd.changed = true;
+                        if ev.event_id == MPV_EVENT_FILE_LOADED {
+                            self.file_loaded = true;
+                            if let Some(pos) = self.pending_start_seek.take() {
+                                self.refresh_metadata();
+                                need_meta = false;
+                                self.seek(pos);
+                            }
+                        }
                     }
                     MPV_EVENT_END_FILE => {
                         if !ev.data.is_null() {
@@ -932,11 +1366,13 @@ mod win_mpv {
                                 );
                                 self.playing = false;
                                 self.ended = true;
+                                self.pending_start_seek = None;
                                 upd.error = Some(msg);
                                 upd.changed = true;
                             } else if end.reason == MPV_END_FILE_REASON_EOF && !self.looping {
                                 self.playing = false;
                                 self.ended = true;
+                                self.pending_start_seek = None;
                                 upd.eof = true;
                                 upd.changed = true;
                             }
@@ -949,6 +1385,13 @@ mod win_mpv {
             if need_meta || self.meta.display_width == 0 {
                 self.refresh_metadata();
                 if self.meta.display_width > 0 {
+                    upd.changed = true;
+                }
+            } else if self.enhance.true_hdr_requested
+                && self.last_runtime_probe.elapsed() >= Duration::from_secs(1)
+            {
+                self.last_runtime_probe = Instant::now();
+                if self.sync_true_hdr_state() {
                     upd.changed = true;
                 }
             }
@@ -1013,6 +1456,7 @@ mod win_mpv {
         }
 
         pub fn seek(&mut self, pos: Duration) {
+            self.pending_start_seek = None;
             let clamped = if !self.meta.duration.is_zero() {
                 pos.min(self.meta.duration)
             } else {
@@ -1067,6 +1511,142 @@ mod win_mpv {
             let clamped = vol.min(100);
             self.volume = clamped;
             self.set_prop_f64("volume", clamped as f64);
+        }
+
+        /// Hot-updates `target-colorspace-hint-mode` (`target` vs `source`) without reloading.
+        pub fn set_hdr_hint_mode(&mut self, mode: VideoHdrHintMode) -> bool {
+            self.set_prop_str_checked("target-colorspace-hint-mode", mode.mpv_value())
+        }
+
+        /// Hot-updates D3D11 super-resolution, TrueHDR, and interpolation without reloading
+        /// the DLL or flickering playback.
+        pub fn set_d3d11_enhance(
+            &mut self,
+            sr_mode: VideoSuperResMode,
+            rtx_hdr: bool,
+            interp_mode: VideoInterpMode,
+        ) -> bool {
+            let prev_want_vpp = self.enhance.vsr_requested || self.enhance.true_hdr_requested;
+            let want_vpp = sr_mode == VideoSuperResMode::RtxVsr2x || rtx_hdr;
+            // If hot-enabling `d3d11vpp` while `auto-safe` picked a non-d3d11va hwdec backend
+            // (e.g. `nvdec`/`dxva2`/`d3d11va-copy`), signal caller to reload with `hwdec=d3d11va`.
+            if want_vpp
+                && !prev_want_vpp
+                && !matches!(self.hwdec_current.as_str(), "" | "no" | "d3d11va")
+            {
+                return false;
+            }
+            self.set_verbose_logs(want_vpp);
+
+            let prev_sr_req = self.enhance.vsr_requested;
+            let prev_hdr_req = self.enhance.true_hdr_requested;
+            self.enhance.vsr_requested = sr_mode == VideoSuperResMode::RtxVsr2x;
+            self.enhance.true_hdr_requested = rtx_hdr;
+            let vpp_changed = prev_sr_req != self.enhance.vsr_requested
+                || prev_hdr_req != self.enhance.true_hdr_requested;
+            if vpp_changed {
+                // Only re-arm `d3d11vpp` when the user actually changed VSR/HDR settings so
+                // toggling interpolation after a previous fallback won't spam failure toasts.
+                self.d3d11vpp_allowed = true;
+                self.enhance.notice = None;
+            }
+            if !self.enhance.vsr_requested {
+                self.enhance.vsr_active = false;
+            }
+            if !self.enhance.true_hdr_requested {
+                self.enhance.true_hdr_active = false;
+            }
+
+            let display_is_hdr = self.enhance.target_max_luma.is_some_and(|l| l > 203.0);
+            let input_is_sdr = self.meta.width > 0
+                && self.meta.color_transfer.is_some()
+                && !self.meta.is_hdr();
+            let enable_true_hdr =
+                self.d3d11vpp_allowed && rtx_hdr && display_is_hdr && input_is_sdr;
+            let vf = if self.d3d11vpp_allowed {
+                build_d3d11vpp_filter(sr_mode, enable_true_hdr).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            // Avoid tearing down and recreating the GPU filter chain when only interpolation changed.
+            if vf != self.applied_vf {
+                if self.set_prop_str_checked("vf", &vf) {
+                    self.applied_vf = vf;
+                    self.true_hdr_applied = enable_true_hdr;
+                    self.enhance.vsr_active = false;
+                    self.enhance.true_hdr_active = false;
+                } else if want_vpp {
+                    self.d3d11vpp_allowed = false;
+                    self.true_hdr_applied = false;
+                    let note = "当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放".to_string();
+                    self.enhance.notice = Some(note.clone());
+                    self.pending_notice = Some(note);
+                }
+            }
+            self.sync_colorspace_hint();
+
+            self.enhance.interp_requested = interp_mode;
+            match interp_mode {
+                VideoInterpMode::Off => {
+                    let _ = self.set_prop_str_checked("interpolation", "no");
+                    let _ = self.set_prop_str_checked("video-sync", "audio");
+                    self.enhance.interp_active = false;
+                }
+                VideoInterpMode::DisplayResample => {
+                    let ok = self.set_prop_str_checked("video-sync", "display-resample")
+                        && self.set_prop_str_checked("interpolation", "yes")
+                        && self.set_prop_str_checked("tscale", "oversample");
+                    self.enhance.interp_active = ok;
+                    if !ok {
+                        let note = "当前 libmpv 不支持平滑插值选项".to_string();
+                        self.enhance.notice = Some(note.clone());
+                        self.pending_notice = Some(note);
+                    }
+                }
+                VideoInterpMode::PlaceboMotion => {
+                    let _ = self.set_prop_str_checked("video-sync", "display-resample");
+                    let _ = self.set_prop_str_checked("tscale", "oversample");
+                    if self.vo_used == "gpu-next" && self.set_prop_str_checked("interpolation", "motion") {
+                        let _ = self.set_prop_str_checked("motion-algo", "gather");
+                        self.enhance.interp_active = true;
+                    } else if self.set_prop_str_checked("interpolation", "yes") {
+                        self.enhance.interp_active = true;
+                        let note = if self.vo_used != "gpu-next" {
+                            "当前处于 vo=gpu 回退模式，运动插值已降级为平滑混合"
+                        } else {
+                            "当前 libmpv 不支持 interpolation=motion，已回退平滑混合"
+                        }
+                        .to_string();
+                        self.enhance.notice = Some(note.clone());
+                        self.pending_notice = Some(note);
+                    } else {
+                        self.enhance.interp_active = false;
+                        let note = "当前 libmpv 不支持运动插值选项".to_string();
+                        self.enhance.notice = Some(note.clone());
+                        self.pending_notice = Some(note);
+                    }
+                }
+            }
+            self.refresh_metadata();
+            true
+        }
+
+        pub fn enhance_status(&self) -> &MpvEnhanceStatus {
+            &self.enhance
+        }
+
+        pub fn take_pending_notice(&mut self) -> Option<String> {
+            self.pending_notice.take()
+        }
+
+        /// Returns `true` until initial `FILE_LOADED`, deferred start-seek, and post-load
+        /// metadata probe have settled so paused reloads still run the poll loop to completion,
+        /// without pinning the loop forever on errors, shutdown, or audio-only containers.
+        pub fn needs_initial_poll(&self) -> bool {
+            !self.ended
+                && (!self.file_loaded
+                    || self.pending_start_seek.is_some()
+                    || !self.meta_probed_after_load)
         }
 
         /// Positions the embedded Win32 child HWND and syncs zoom/pan to `libmpv`.
@@ -1141,10 +1721,23 @@ mod win_mpv {
                 "" | "no" => "CPU",
                 other => other,
             };
+            let mut extras: Vec<&'static str> = Vec::new();
+            if self.enhance.vsr_active {
+                extras.push("RTX VSR");
+            }
+            if self.enhance.true_hdr_active {
+                extras.push("RTX HDR");
+            }
+            if self.enhance.interp_active {
+                extras.push(self.enhance.interp_requested.short_label());
+            }
             if self.meta.is_hdr() && self.hdr_passthrough {
-                format!("libmpv ({} · {hw} · HDR直通)", self.vo_used)
-            } else {
+                extras.push("HDR直通");
+            }
+            if extras.is_empty() {
                 format!("libmpv ({} · {hw})", self.vo_used)
+            } else {
+                format!("libmpv ({} · {hw} · {})", self.vo_used, extras.join("+"))
             }
         }
     }
@@ -1184,5 +1777,44 @@ mod tests {
         assert!(is_mpv_dll(Path::new(r"C:\mpv\LIBMPV-2.DLL")));
         assert!(is_mpv_dll(Path::new(r"C:\mpv\mpv-2.dll")));
         assert!(!is_mpv_dll(Path::new(r"C:\mpv\mpv.exe")));
+    }
+
+    #[test]
+    fn enhancement_filter_builders_and_badges_match_expected_syntax() {
+        assert_eq!(build_d3d11vpp_filter(VideoSuperResMode::Off, false), None);
+        assert_eq!(
+            build_d3d11vpp_filter(VideoSuperResMode::RtxVsr2x, false).as_deref(),
+            Some("d3d11vpp=scale=2:scaling-mode=nvidia")
+        );
+        assert_eq!(
+            build_d3d11vpp_filter(VideoSuperResMode::Off, true).as_deref(),
+            Some("d3d11vpp=format=x2bgr10:nvidia-true-hdr")
+        );
+        assert_eq!(
+            build_d3d11vpp_filter(VideoSuperResMode::RtxVsr2x, true).as_deref(),
+            Some("d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr")
+        );
+        assert_eq!(
+            format_enhance_badge(VideoSuperResMode::Off, false, VideoInterpMode::Off),
+            None
+        );
+        assert_eq!(
+            format_enhance_badge(
+                VideoSuperResMode::RtxVsr2x,
+                true,
+                VideoInterpMode::PlaceboMotion,
+            )
+            .as_deref(),
+            Some("VSR·HDR·运动")
+        );
+        assert_eq!(
+            format_enhance_badge(
+                VideoSuperResMode::Off,
+                false,
+                VideoInterpMode::DisplayResample,
+            )
+            .as_deref(),
+            Some("平滑")
+        );
     }
 }

@@ -47,6 +47,62 @@ impl VideoEnginePreference {
     }
 }
 
+/// Controls `libmpv`'s `target-colorspace-hint-mode` when HDR passthrough or RTX Video HDR is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoHdrHintMode {
+    /// Map HDR peak luminance to DXGI-reported monitor luminance (accurate, avoids clipping).
+    #[default]
+    Target,
+    /// Pass the source video's HDR metadata straight to the display firmware for tone-mapping.
+    Source,
+}
+
+impl VideoHdrHintMode {
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Source => "source",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Target => "精准映射 (target)",
+            Self::Source => "原片直出 (source)",
+        }
+    }
+}
+
+/// Optional `libmpv` D3D11 super-resolution mode (persisted once enabled by the user).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoSuperResMode {
+    #[default]
+    Off,
+    /// NVIDIA RTX Video Super Resolution (`d3d11vpp=scale=2:scaling-mode=nvidia`).
+    RtxVsr2x,
+}
+
+/// Optional `libmpv` frame smoothing / interpolation mode (persisted once enabled by the user).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoInterpMode {
+    #[default]
+    Off,
+    /// `libmpv` native temporal resampling (`video-sync=display-resample` + `interpolation=yes`).
+    DisplayResample,
+    /// `libplacebo` motion-compensated interpolation (`interpolation=motion` + `motion-algo=gather`).
+    PlaceboMotion,
+}
+
+impl VideoInterpMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "关",
+            Self::DisplayResample => "平滑",
+            Self::PlaceboMotion => "运动",
+        }
+    }
+}
+
 /// Returns the per-user managed optional components root (`%LOCALAPPDATA%\LumeView\components`).
 pub fn managed_components_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -71,6 +127,7 @@ pub struct AppConfig {
     pub show_inspector: bool,
     pub show_toolbar: bool,
     pub start_minimal: bool,
+    pub ui_animations: bool,
     pub slideshow_interval_secs: f32,
     pub sort_by: SortBy,
     pub sort_desc: bool,
@@ -92,6 +149,10 @@ pub struct AppConfig {
     pub video_engine: VideoEnginePreference,
     pub video_hwdec: bool,
     pub video_hdr_passthrough: bool,
+    pub video_hdr_hint_mode: VideoHdrHintMode,
+    pub video_sr_mode: VideoSuperResMode,
+    pub video_rtx_hdr: bool,
+    pub video_interp_mode: VideoInterpMode,
     pub compare_gap: f32,
     pub ffmpeg_path: Option<String>,
     pub mpv_path: Option<String>,
@@ -117,6 +178,7 @@ impl Default for AppConfig {
             show_inspector: false,
             show_toolbar: true,
             start_minimal: true,
+            ui_animations: true,
             slideshow_interval_secs: 3.0,
             sort_by: SortBy::Name,
             sort_desc: false,
@@ -128,14 +190,18 @@ impl Default for AppConfig {
             window_height: 820.0,
             window_maximized: false,
             max_cache_mb: 512,
-            prefetch_ahead: 3,
-            prefetch_behind: 1,
+            prefetch_ahead: 5,
+            prefetch_behind: 2,
             video_loop: true,
             video_muted: true,
             video_volume: 80,
             video_engine: VideoEnginePreference::Auto,
             video_hwdec: true,
             video_hdr_passthrough: true,
+            video_hdr_hint_mode: VideoHdrHintMode::Target,
+            video_sr_mode: VideoSuperResMode::Off,
+            video_rtx_hdr: false,
+            video_interp_mode: VideoInterpMode::Off,
             compare_gap: 8.0,
             ffmpeg_path: None,
             mpv_path: None,
@@ -315,6 +381,7 @@ mod tests {
 
         // Newly added fields default cleanly when missing from older configs.
         assert!(cfg.pair_raw_jpg);
+        assert!(cfg.ui_animations);
         assert!(!cfg.window_maximized);
         assert!(cfg.file_assoc_include_raw);
         assert!(!cfg.file_assoc_include_video);
@@ -322,6 +389,10 @@ mod tests {
         assert!(!cfg.quick_archive_move);
         assert!(cfg.video_loop);
         assert!(cfg.video_muted);
+        assert_eq!(cfg.video_sr_mode, VideoSuperResMode::Off);
+        assert_eq!(cfg.video_hdr_hint_mode, VideoHdrHintMode::Target);
+        assert!(!cfg.video_rtx_hdr);
+        assert_eq!(cfg.video_interp_mode, VideoInterpMode::Off);
         assert_eq!(cfg.compare_gap, 8.0);
         assert_eq!(cfg.ffmpeg_path, None);
     }
@@ -345,6 +416,11 @@ mod tests {
             quick_archive_move: true,
             video_loop: false,
             video_muted: false,
+            video_hdr_hint_mode: VideoHdrHintMode::Source,
+            video_sr_mode: VideoSuperResMode::RtxVsr2x,
+            video_rtx_hdr: true,
+            video_interp_mode: VideoInterpMode::PlaceboMotion,
+            ui_animations: false,
             compare_gap: 12.5,
             ffmpeg_path: Some(r"C:\tools\ffmpeg.exe".to_string()),
             ..AppConfig::default()
@@ -359,6 +435,11 @@ mod tests {
         assert!(decoded.quick_archive_move);
         assert!(!decoded.video_loop);
         assert!(!decoded.video_muted);
+        assert_eq!(decoded.video_hdr_hint_mode, VideoHdrHintMode::Source);
+        assert_eq!(decoded.video_sr_mode, VideoSuperResMode::RtxVsr2x);
+        assert!(decoded.video_rtx_hdr);
+        assert_eq!(decoded.video_interp_mode, VideoInterpMode::PlaceboMotion);
+        assert!(!decoded.ui_animations);
         assert_eq!(decoded.compare_gap, 12.5);
         assert_eq!(decoded.ffmpeg_path.as_deref(), Some(r"C:\tools\ffmpeg.exe"));
         assert!(decoded.start_minimal);

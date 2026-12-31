@@ -122,20 +122,59 @@ pub struct ComponentReleaseInfo {
     pub checksum_url: Option<String>,
 }
 
+/// High-level lifecycle phase of a component or app update transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransferPhase {
+    #[default]
+    Preparing,
+    Downloading,
+    Verifying,
+    Extracting,
+    Installing,
+    Done,
+}
+
+impl TransferPhase {
+    /// 0-based index across the 4 visible steps (下载 / 校验 / 解压 / 安装); 4 means all done.
+    pub fn step_index(self) -> u8 {
+        match self {
+            Self::Preparing | Self::Downloading => 0,
+            Self::Verifying => 1,
+            Self::Extracting => 2,
+            Self::Installing => 3,
+            Self::Done => 4,
+        }
+    }
+}
+
 /// Live transfer/install progress shared between background worker and UI thread.
 #[derive(Debug, Clone, Default)]
 pub struct TransferProgress {
+    pub phase: TransferPhase,
     pub stage: String,
     pub downloaded: u64,
     pub total: u64,
 }
 
 impl TransferProgress {
-    pub fn ratio(&self) -> f32 {
+    /// Raw byte-level download completion ratio (0.0..=1.0).
+    pub fn download_ratio(&self) -> f32 {
         if self.total > 0 {
             (self.downloaded as f64 / self.total as f64).clamp(0.0, 1.0) as f32
         } else {
             0.0
+        }
+    }
+
+    /// Unified lifecycle progress ratio (0.0..=1.0) from preparation through download, verify, extract, and install.
+    pub fn overall_ratio(&self) -> f32 {
+        match self.phase {
+            TransferPhase::Preparing => 0.04,
+            TransferPhase::Downloading => 0.05 + 0.70 * self.download_ratio(),
+            TransferPhase::Verifying => 0.80,
+            TransferPhase::Extracting => 0.88,
+            TransferPhase::Installing => 0.95,
+            TransferPhase::Done => 1.0,
         }
     }
 }
@@ -351,25 +390,29 @@ pub fn check_ffmpeg_release() -> Result<ComponentReleaseInfo> {
 }
 
 fn pick_mpv_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
-    // 1. Prefer universal x86_64 LGPL dev package (contains libmpv-2.dll, MIT-compatible license).
+    // Strictly select LGPL dev packages only so LumeView never silently falls back to a GPL build.
+    // Prefer universal (non-`-v3-`) archives before AVX2 `-v3-` builds for broader CPU support.
     assets
         .iter()
         .find(|a| {
             let n = a.name.to_ascii_lowercase();
             n.starts_with("mpv-dev-lgpl-x86_64-") && !n.contains("-v3-") && n.ends_with(".7z")
         })
-        // 2. Fallback to standard x86_64 dev package if LGPL naming changes.
         .or_else(|| {
             assets.iter().find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.starts_with("mpv-dev-x86_64-") && !n.contains("-v3-") && n.ends_with(".7z")
+                n.starts_with("mpv-dev-lgpl-")
+                    && n.contains("x86_64")
+                    && !n.contains("-v3-")
+                    && (n.ends_with(".7z") || n.ends_with(".zip"))
             })
         })
-        // 3. Last resort: any x86_64 mpv-dev archive.
         .or_else(|| {
             assets.iter().find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.starts_with("mpv-dev-") && n.contains("x86_64") && (n.ends_with(".7z") || n.ends_with(".zip"))
+                n.starts_with("mpv-dev-lgpl-")
+                    && n.contains("x86_64")
+                    && (n.ends_with(".7z") || n.ends_with(".zip"))
             })
         })
 }
@@ -410,7 +453,13 @@ pub fn install_component(
 
     let res = (|| -> Result<PathBuf> {
         let archive_path = staging.join(&release.asset_name);
-        set_stage(progress, format!("正在下载 {}…", release.asset_name), 0, release.asset_size);
+        set_stage(
+            progress,
+            TransferPhase::Downloading,
+            format!("正在下载 {}…", release.asset_name),
+            0,
+            release.asset_size,
+        );
         http_download_file(
             &release.asset_url,
             &archive_path,
@@ -422,7 +471,13 @@ pub fn install_component(
             return Err(anyhow!("下载已取消"));
         }
 
-        set_stage(progress, "正在校验 SHA-256 完整性…".to_string(), 1, 1);
+        set_stage(
+            progress,
+            TransferPhase::Verifying,
+            "正在校验 SHA-256 完整性…".to_string(),
+            0,
+            0,
+        );
         let actual_sha = sha256_file(&archive_path)?;
         if let Some(cs_url) = &release.checksum_url {
             if let Ok(cs_text) = http_get_text(cs_url) {
@@ -439,11 +494,24 @@ pub fn install_component(
             }
         }
 
-        set_stage(progress, "正在解压组件文件…".to_string(), 1, 1);
+        set_stage(
+            progress,
+            TransferPhase::Extracting,
+            "正在解压组件文件…".to_string(),
+            0,
+            0,
+        );
         let extract_dir = staging.join("extracted");
         fs::create_dir_all(&extract_dir)?;
         extract_archive(&archive_path, &extract_dir)?;
 
+        set_stage(
+            progress,
+            TransferPhase::Installing,
+            format!("正在安装 {} 文件…", release.kind.display_name()),
+            0,
+            0,
+        );
         let dest_dir = component_dir(release.kind)?;
         let installed_target = match release.kind {
             ComponentKind::Mpv => {
@@ -524,7 +592,7 @@ pub fn install_component(
             published_at: release.published_at.clone(),
         };
         write_component_manifest(release.kind, &manifest)?;
-        set_stage(progress, "安装完成".to_string(), 1, 1);
+        set_stage(progress, TransferPhase::Done, "安装完成".to_string(), 0, 0);
         Ok(installed_target)
     })();
 
@@ -555,14 +623,26 @@ pub fn download_and_stage_app_update(
     fs::create_dir_all(&stage_dir)?;
 
     let archive_path = stage_dir.join(asset_name);
-    set_stage(progress, format!("正在下载 {asset_name}…"), 0, release.asset_size);
+    set_stage(
+        progress,
+        TransferPhase::Downloading,
+        format!("正在下载 {asset_name}…"),
+        0,
+        release.asset_size,
+    );
     http_download_file(asset_url, &archive_path, release.asset_size, progress, cancel)?;
     if cancel.load(AtomicOrdering::Relaxed) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(anyhow!("下载已取消"));
     }
 
-    set_stage(progress, "正在校验安装包 SHA-256…".to_string(), 1, 1);
+    set_stage(
+        progress,
+        TransferPhase::Verifying,
+        "正在校验安装包 SHA-256…".to_string(),
+        0,
+        0,
+    );
     let actual_sha = sha256_file(&archive_path)?;
     if let Some(expected) = &release.expected_sha256 {
         if !actual_sha.eq_ignore_ascii_case(expected) {
@@ -575,12 +655,25 @@ pub fn download_and_stage_app_update(
         }
     }
 
-    set_stage(progress, "正在解压新版本…".to_string(), 1, 1);
+    set_stage(
+        progress,
+        TransferPhase::Extracting,
+        "正在解压新版本…".to_string(),
+        0,
+        0,
+    );
     let extract_dir = stage_dir.join("extracted");
     fs::create_dir_all(&extract_dir)?;
     extract_archive(&archive_path, &extract_dir)?;
     let _ = fs::remove_file(&archive_path);
 
+    set_stage(
+        progress,
+        TransferPhase::Installing,
+        "正在准备更新文件…".to_string(),
+        0,
+        0,
+    );
     let new_exe = find_file_recursive(&extract_dir, &["lumeview.exe"])
         .ok_or_else(|| anyhow!("更新包中未找到 lumeview.exe"))?;
 
@@ -712,8 +805,15 @@ pub fn open_external_target(target: &str) -> Result<()> {
     }
 }
 
-fn set_stage(progress: &Arc<Mutex<TransferProgress>>, stage: String, downloaded: u64, total: u64) {
+fn set_stage(
+    progress: &Arc<Mutex<TransferProgress>>,
+    phase: TransferPhase,
+    stage: String,
+    downloaded: u64,
+    total: u64,
+) {
     let mut g = progress.lock();
+    g.phase = phase;
     g.stage = stage;
     g.downloaded = downloaded;
     g.total = total;
@@ -1621,6 +1721,66 @@ mod tests {
                 lines: vec![r".\lumeview.exe --register".to_string()],
             }
         );
+    }
+
+    #[test]
+    fn pick_mpv_asset_never_falls_back_to_non_lgpl() {
+        let gpl_only = vec![GhAsset {
+            name: "mpv-dev-x86_64-20261229-git-abc.7z".to_string(),
+            browser_download_url: "https://example.com/gpl.7z".to_string(),
+            size: 100,
+        }];
+        assert!(pick_mpv_asset(&gpl_only).is_none());
+
+        let mixed = vec![
+            GhAsset {
+                name: "mpv-dev-x86_64-20261229-git-abc.7z".to_string(),
+                browser_download_url: "https://example.com/gpl.7z".to_string(),
+                size: 100,
+            },
+            GhAsset {
+                name: "mpv-dev-lgpl-x86_64-v3-20261229-git-abc.7z".to_string(),
+                browser_download_url: "https://example.com/lgpl-v3.7z".to_string(),
+                size: 100,
+            },
+            GhAsset {
+                name: "mpv-dev-lgpl-x86_64-20261229-git-abc.7z".to_string(),
+                browser_download_url: "https://example.com/lgpl.7z".to_string(),
+                size: 100,
+            },
+        ];
+        assert_eq!(
+            pick_mpv_asset(&mixed).map(|a| a.name.as_str()),
+            Some("mpv-dev-lgpl-x86_64-20261229-git-abc.7z")
+        );
+    }
+
+    #[test]
+    fn transfer_progress_ratios_are_bounded_and_monotonic() {
+        let mut p = TransferProgress::default();
+        p.phase = TransferPhase::Downloading;
+        assert_eq!(p.download_ratio(), 0.0);
+        let r0 = p.overall_ratio();
+        assert!(r0.is_finite() && (0.0..=1.0).contains(&r0));
+
+        p.total = 1000;
+        p.downloaded = 500;
+        let r_half = p.overall_ratio();
+        assert!(r_half >= r0 && r_half <= 1.0);
+
+        p.downloaded = 2000;
+        assert_eq!(p.download_ratio(), 1.0);
+
+        p.phase = TransferPhase::Verifying;
+        let r_ver = p.overall_ratio();
+        p.phase = TransferPhase::Extracting;
+        let r_ext = p.overall_ratio();
+        p.phase = TransferPhase::Installing;
+        let r_inst = p.overall_ratio();
+        p.phase = TransferPhase::Done;
+        let r_done = p.overall_ratio();
+        assert!(r_half <= r_ver && r_ver <= r_ext && r_ext <= r_inst && r_inst <= r_done);
+        assert_eq!(r_done, 1.0);
     }
 
     #[cfg(windows)]

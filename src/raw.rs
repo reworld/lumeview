@@ -6,7 +6,7 @@
 //! external codecs or C dependencies, falling back to direct TIFF raster decoding
 //! for uncompressed DNG/TIFF RAW files.
 
-use crate::decoder::dynamic_to_bgra_capped;
+use crate::decoder::{dynamic_to_bgra_capped, rgb8_downsample_oriented_to_bgra8};
 use crate::metadata::read_exif_orientation;
 use anyhow::{Context, Result, anyhow};
 use image::{DynamicImage, ImageFormat, RgbaImage};
@@ -38,14 +38,49 @@ pub struct DecodedRaw {
     pub bgra: RgbaImage,
     pub width: u32,
     pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub downscaled: bool,
     pub format_name: String,
     pub is_embedded_preview: bool,
 }
 
-/// Decodes a RAW file to RGBA8 for full viewport viewing (picks the largest embedded preview).
+fn finalize_raw_dynamic(
+    img: DynamicImage,
+    orient: u32,
+    max_dim: u32,
+) -> (RgbaImage, u32, u32, u32, u32, bool) {
+    let (raw_w, raw_h) = (img.width(), img.height());
+    let (orig_w, orig_h) = if matches!(orient, 5 | 6 | 7 | 8) {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    if let DynamicImage::ImageRgb8(ref rgb) = img {
+        if let Some(bgra) = rgb8_downsample_oriented_to_bgra8(rgb, orient, max_dim) {
+            let (dw, dh) = bgra.dimensions();
+            let downscaled = dw < orig_w || dh < orig_h;
+            return (bgra, dw, dh, orig_w, orig_h, downscaled);
+        }
+    }
+    let oriented = apply_orientation(img, orient);
+    let (bgra, w, h, _, downscaled) = dynamic_to_bgra_capped(oriented, max_dim);
+    (bgra, w, h, orig_w, orig_h, downscaled || w < orig_w || h < orig_h)
+}
+
+/// Decodes a RAW file to BGRA8 for full viewport viewing (picks the largest embedded preview).
 /// Uses `File + Seek` partial reads so 50–100 MB RAW files never get loaded wholly into RAM
 /// just to extract a 1–5 MB embedded JPEG preview.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
+    decode_raw_full_with_orientation(path, max_dim, None)
+}
+
+pub fn decode_raw_full_with_orientation(
+    path: &Path,
+    max_dim: u32,
+    known_orientation: Option<u32>,
+) -> Result<DecodedRaw> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -55,9 +90,10 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
         File::open(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
     let file_len = file.metadata()?.len();
 
-    let header_orient = parse_tiff_orientation_file(&mut file, file_len)
-        .filter(|&v| (1..=8).contains(&v))
-        .unwrap_or_else(|| read_exif_orientation(path));
+    let header_orient = known_orientation
+        .filter(|&v| (1..=8).contains(&v) && v != 1)
+        .or_else(|| parse_tiff_orientation_file(&mut file, file_len).filter(|&v| (1..=8).contains(&v)))
+        .unwrap_or_else(|| known_orientation.unwrap_or_else(|| read_exif_orientation(path)));
 
     let mut candidates = collect_jpeg_candidates_file(&mut file, file_len, &ext);
     candidates.sort_by(|a, b| b.pixels().cmp(&a.pixels()).then_with(|| b.length.cmp(&a.length)));
@@ -70,12 +106,15 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
                 } else {
                     cand.orientation
                 };
-                let oriented = apply_orientation(img, orient);
-                let (bgra, w, h, _, _) = dynamic_to_bgra_capped(oriented, max_dim);
+                let (bgra, w, h, orig_w, orig_h, downscaled) =
+                    finalize_raw_dynamic(img, orient, max_dim);
                 return Ok(DecodedRaw {
                     bgra,
                     width: w,
                     height: h,
+                    orig_width: orig_w,
+                    orig_height: orig_h,
+                    downscaled,
                     format_name: format!("RAW ({ext}) · 机内预览"),
                     is_embedded_preview: true,
                 });
@@ -96,12 +135,15 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
                     } else {
                         cand.orientation
                     };
-                    let oriented = apply_orientation(img, orient);
-                    let (bgra, w, h, _, _) = dynamic_to_bgra_capped(oriented, max_dim);
+                    let (bgra, w, h, orig_w, orig_h, downscaled) =
+                        finalize_raw_dynamic(img, orient, max_dim);
                     return Ok(DecodedRaw {
                         bgra,
                         width: w,
                         height: h,
+                        orig_width: orig_w,
+                        orig_height: orig_h,
+                        downscaled,
                         format_name: format!("RAW ({ext}) · 机内预览"),
                         is_embedded_preview: true,
                     });
@@ -114,12 +156,15 @@ pub fn decode_raw_full(path: &Path, max_dim: u32) -> Result<DecodedRaw> {
     drop(file);
     let data = fs::read(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
     if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Tiff) {
-        let oriented = apply_orientation(img, header_orient);
-        let (bgra, w, h, _, _) = dynamic_to_bgra_capped(oriented, max_dim);
+        let (bgra, w, h, orig_w, orig_h, downscaled) =
+            finalize_raw_dynamic(img, header_orient, max_dim);
         return Ok(DecodedRaw {
             bgra,
             width: w,
             height: h,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            downscaled,
             format_name: format!("RAW ({ext})"),
             is_embedded_preview: false,
         });
@@ -168,8 +213,12 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
                 } else {
                     cand.orientation
                 };
-                let oriented = apply_orientation(img, orient);
-                return Ok(resize_thumb_fast(oriented, max_dim));
+                let small = resize_thumb_fast(img, max_dim);
+                return Ok(if orient != 1 {
+                    apply_orientation(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+                } else {
+                    small
+                });
             }
         }
     }
@@ -186,8 +235,12 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
                     } else {
                         cand.orientation
                     };
-                    let oriented = apply_orientation(img, orient);
-                    return Ok(resize_thumb_fast(oriented, max_dim));
+                    let small = resize_thumb_fast(img, max_dim);
+                    return Ok(if orient != 1 {
+                        apply_orientation(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+                    } else {
+                        small
+                    });
                 }
             }
         }
@@ -196,8 +249,12 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
     drop(file);
     let data = fs::read(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
     if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Tiff) {
-        let oriented = apply_orientation(img, header_orient);
-        return Ok(resize_thumb_fast(oriented, max_dim));
+        let small = resize_thumb_fast(img, max_dim);
+        return Ok(if header_orient != 1 {
+            apply_orientation(DynamicImage::ImageRgba8(small), header_orient).into_rgba8()
+        } else {
+            small
+        });
     }
 
     Err(anyhow!("无法从 {ext} 提取缩略图"))

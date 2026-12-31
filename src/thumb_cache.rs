@@ -11,22 +11,30 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CACHE_FILES: usize = 4000;
 const PRUNE_TARGET_FILES: usize = 3000;
 
 static PRUNE_STARTED: AtomicBool = AtomicBool::new(false);
+static CACHE_DIR_READY: AtomicBool = AtomicBool::new(false);
+static CACHE_DIR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-pub fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("LumeView").join("thumb_cache"))
+pub fn cache_dir() -> Option<&'static Path> {
+    CACHE_DIR_PATH
+        .get_or_init(|| {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+                .or_else(|| std::env::var_os("APPDATA"))
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+            Some(base.join("LumeView").join("thumb_cache"))
+        })
+        .as_deref()
 }
+
+const CACHE_SCHEMA_VERSION: u8 = 2;
 
 /// Stable 64-bit FNV-1a key incorporating path, file size, mtime, and requested thumbnail size.
 pub fn thumb_cache_key(path: &Path, size_bytes: u64, mtime_secs: u64, max_dim: u32) -> u64 {
@@ -37,10 +45,19 @@ pub fn thumb_cache_key(path: &Path, size_bytes: u64, mtime_secs: u64, max_dim: u
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
+    feed(&mut h, &[CACHE_SCHEMA_VERSION]);
     #[cfg(windows)]
     {
-        let norm = path.to_string_lossy().to_lowercase();
-        feed(&mut h, norm.as_bytes());
+        let lossy = path.to_string_lossy();
+        if lossy.is_ascii() {
+            for &b in lossy.as_bytes() {
+                h ^= b.to_ascii_lowercase() as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        } else {
+            let norm = lossy.to_lowercase();
+            feed(&mut h, norm.as_bytes());
+        }
     }
     #[cfg(not(windows))]
     {
@@ -77,13 +94,13 @@ pub fn has_cached_thumb(path: &Path, max_dim: u32) -> bool {
         return false;
     };
     let key = thumb_cache_key(path, size, mtime, max_dim);
-    cache_entry_path(&dir, key).is_file()
+    cache_entry_path(dir, key).is_file()
 }
 
 /// Attempts to load a cached pre-swizzled BGRA thumbnail from disk.
 pub fn load_cached_thumb(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
     let dir = cache_dir()?;
-    load_cached_thumb_in(&dir, path, max_dim)
+    load_cached_thumb_in(dir, path, max_dim)
 }
 
 pub fn load_cached_thumb_in(dir: &Path, path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
@@ -102,8 +119,13 @@ pub fn store_cached_thumb(path: &Path, max_dim: u32, render_image: &RenderImage)
     let Some(dir) = cache_dir() else {
         return;
     };
-    let _ = store_cached_thumb_in(&dir, path, max_dim, render_image);
-    maybe_schedule_prune(dir);
+    if !CACHE_DIR_READY.load(Ordering::Relaxed) {
+        if fs::create_dir_all(dir).is_ok() {
+            CACHE_DIR_READY.store(true, Ordering::Relaxed);
+        }
+    }
+    let _ = store_cached_thumb_in(dir, path, max_dim, render_image);
+    maybe_schedule_prune(dir.to_path_buf());
 }
 
 pub fn store_cached_thumb_in(
@@ -125,7 +147,9 @@ pub fn store_cached_thumb_in(
     img.write_to(&mut Cursor::new(&mut encoded), ImageFormat::Qoi)
         .ok()?;
 
-    fs::create_dir_all(dir).ok()?;
+    if !dir.is_dir() {
+        fs::create_dir_all(dir).ok()?;
+    }
     let key = thumb_cache_key(path, size, mtime, max_dim);
     let dest = cache_entry_path(dir, key);
     let tmp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));

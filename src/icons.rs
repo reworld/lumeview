@@ -1,6 +1,7 @@
-//! Crisp monochrome SVG icon data (24x24 / 16x16 viewBox) rendered via `resvg` + `tiny-skia`.
+//! Crisp monochrome SVG icon data (24x24 / 16x16 viewBox) rendered via `resvg` + `tiny-skia`,
+//! with Argus-style hover micro-animations cached lazily per quantized frame.
 //!
-//! Rasterizes each icon once at 48x48 (3x supersampled for HiDPI sharpness) into a cached
+//! Rasterizes each icon at 48x48 (3x supersampled for HiDPI sharpness) into a cached
 //! tinted BGRA `RenderImage` so GPUI renders via the proven `img()` D3D11 texture path,
 //! completely avoiding GPUI 0.3.0's `svg().data().text_color(...)` alpha-mask black-frame issue
 //! observed on Windows.
@@ -13,6 +14,7 @@ use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 use smallvec::smallvec;
 use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::sync::{Arc, LazyLock};
 
 pub const WIN_MIN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.35" stroke-linecap="round"><path d="M3.5 8.5h9"/></svg>"##;
@@ -45,11 +47,62 @@ pub const LINK_FILE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 pub const FILM: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="M7.5 4v16M16.5 4v16M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></svg>"##;
 pub const REFRESH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0 1.8 5.2"/><path d="M20 4v7h-7"/></svg>"##;
 
+pub const IMAGE_FILE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><circle cx="8.5" cy="9.5" r="1.5" fill="#000000" stroke="none"/><path d="M21 16l-4.5-4.5a1.2 1.2 0 0 0-1.7 0L9 17.3l-2.3-2.3a1.2 1.2 0 0 0-1.7 0L3 17"/></svg>"##;
+pub const FOLDER_OPEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>"##;
+pub const COMPARE_SPLIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="M12 4v16"/></svg>"##;
+pub const PANEL_LEFT_CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/><path d="M16 9.5L13.5 12 16 14.5"/></svg>"##;
+
+/// Semantic hover micro-animation curves played once when the pointer enters a button or nav item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IconMotion {
+    None,
+    /// 45° clockwise gear rotation with subtle spring settle (matches 8-tooth gear symmetry).
+    SpinGear,
+    /// Gentle damped pendulum sway (moon / help).
+    Rock,
+    /// Sunburst rotation + subtle elastic pulse (sun).
+    SunPulse,
+    /// Directional nudge left + spring return (prev / step-prev).
+    NudgeLeft,
+    /// Directional nudge right + spring return (next / step-next / play / overflow).
+    NudgeRight,
+    /// Directional nudge up + spring return (gallery / info / collapse).
+    NudgeUp,
+    /// Directional nudge down + spring return (minimize).
+    NudgeDown,
+    /// Elastic scale-up pop (zoom-in / maximize / open / compare).
+    PopUp,
+    /// Elastic scale-down squeeze (zoom-out / pause).
+    PopDown,
+    /// Crisp 90° X twist with slight pop (close).
+    CloseTwist,
+    /// Multi-part SVG animation: 3 slider knobs glide in opposing phases (`SLIDERS`).
+    SlidersGlide,
+    /// Multi-part SVG animation: film sprocket dividers scroll smoothly (`FILM`).
+    FilmScroll,
+    /// Multi-part SVG animation: document checkmark lifts & pops (`LINK_FILE`).
+    CheckBounce,
+    /// Multi-part SVG animation: sidebar divider & chevron glide left inside steady frame (`PANEL_LEFT_CLOSE`).
+    PanelCollapse,
+}
+
+/// Duration of a single hover micro-animation in milliseconds.
+pub const ICON_ANIM_DURATION_MS: u64 = 280;
+const ANIM_STEPS: u8 = 12;
 const RASTER_PX: u32 = 48;
+const MAX_ICON_CACHE_ENTRIES: usize = 1024;
+const MAX_ANIM_ICON_CACHE_ENTRIES: usize = 2048;
+
+type AnimAlphaKey = (usize, IconMotion, u8);
+type AnimIconKey = (usize, IconMotion, u8, u32);
 
 static ALPHA_CACHE: LazyLock<Mutex<HashMap<usize, Option<Arc<Vec<u8>>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static ICON_CACHE: LazyLock<Mutex<HashMap<(usize, u32), Arc<RenderImage>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ANIM_ALPHA_CACHE: LazyLock<Mutex<HashMap<AnimAlphaKey, Option<Arc<Vec<u8>>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ANIM_ICON_CACHE: LazyLock<Mutex<HashMap<AnimIconKey, Arc<RenderImage>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn rgba_key(c: Rgba) -> (u8, u8, u8, u8, u32) {
@@ -61,26 +114,200 @@ fn rgba_key(c: Rgba) -> (u8, u8, u8, u8, u32) {
     (r, g, b, a, key)
 }
 
-fn rasterize_alpha(data: &'static [u8]) -> Option<Arc<Vec<u8>>> {
-    let ptr = data.as_ptr() as usize;
-    if let Some(hit) = ALPHA_CACHE.lock().get(&ptr) {
-        return hit.clone();
-    }
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
+fn bell_attack(t: f32) -> f32 {
+    let s = (t.clamp(0.0, 1.0) * PI).sin();
+    s.max(0.0).powf(0.82)
+}
+
+fn rasterize_tree_alpha(data: &[u8], transform_fn: impl FnOnce(tiny_skia::Transform) -> tiny_skia::Transform) -> Option<Arc<Vec<u8>>> {
     let options = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(data, &options).ok()?;
     let size = tree.size();
     let mut pixmap = tiny_skia::Pixmap::new(RASTER_PX, RASTER_PX)?;
     let sx = RASTER_PX as f32 / size.width().max(1.0);
     let sy = RASTER_PX as f32 / size.height().max(1.0);
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(sx, sy),
-        &mut pixmap.as_mut(),
-    );
+    let base = tiny_skia::Transform::from_scale(sx, sy);
+    let ts = transform_fn(base);
+    resvg::render(&tree, ts, &mut pixmap.as_mut());
     let alpha: Vec<u8> = pixmap.pixels().iter().map(|p| p.alpha()).collect();
-    let arc = Arc::new(alpha);
+    Some(Arc::new(alpha))
+}
+
+fn rasterize_alpha(data: &'static [u8]) -> Option<Arc<Vec<u8>>> {
+    let ptr = data.as_ptr() as usize;
+    if let Some(hit) = ALPHA_CACHE.lock().get(&ptr) {
+        return hit.clone();
+    }
+    let arc = rasterize_tree_alpha(data, |base| base)?;
     ALPHA_CACHE.lock().insert(ptr, Some(arc.clone()));
     Some(arc)
+}
+
+fn rasterize_animated_alpha(
+    data: &'static [u8],
+    motion: IconMotion,
+    step: u8,
+) -> Option<Arc<Vec<u8>>> {
+    if step == 0 || motion == IconMotion::None {
+        return rasterize_alpha(data);
+    }
+    let key_ptr = match motion {
+        // Hardcoded multi-part motions ignore `data`; key strictly by `(0, motion, step)`
+        // so cache entries are never duplicated or aliased across unrelated icons.
+        IconMotion::SlidersGlide
+        | IconMotion::FilmScroll
+        | IconMotion::CheckBounce
+        | IconMotion::PanelCollapse => 0,
+        _ => data.as_ptr() as usize,
+    };
+    let key = (key_ptr, motion, step);
+    if let Some(hit) = ANIM_ALPHA_CACHE.lock().get(&key) {
+        return hit.clone();
+    }
+
+    let t = (step as f32) / (ANIM_STEPS as f32 + 1.0);
+    let attack = bell_attack(t);
+    let half = RASTER_PX as f32 * 0.5;
+
+    let arc = match motion {
+        IconMotion::None => rasterize_alpha(data),
+        IconMotion::SlidersGlide => {
+            debug_assert_eq!(data, SLIDERS);
+            let c1 = 9.0 + 3.6 * attack;
+            let c2 = 15.0 - 3.6 * attack;
+            let c3 = 10.0 + 3.0 * attack;
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="{c1:.2}" cy="6" r="2.2" fill="#000000"/><circle cx="{c2:.2}" cy="12" r="2.2" fill="#000000"/><circle cx="{c3:.2}" cy="18" r="2.2" fill="#000000"/></svg>"##
+            );
+            rasterize_tree_alpha(svg.as_bytes(), |base| base)
+        }
+        IconMotion::FilmScroll => {
+            debug_assert_eq!(data, FILM);
+            let y1 = 9.5 + 2.2 * attack;
+            let y2 = 14.5 + 2.2 * attack;
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="M7.5 4v16M16.5 4v16M3 {y1:.2}h4.5M3 {y2:.2}h4.5M16.5 {y1:.2}H21M16.5 {y2:.2}H21"/></svg>"##
+            );
+            rasterize_tree_alpha(svg.as_bytes(), |base| base)
+        }
+        IconMotion::CheckBounce => {
+            debug_assert_eq!(data, LINK_FILE);
+            let dy = -1.7 * attack;
+            let y_a = 14.5 + dy;
+            let y_b = 16.3 + dy;
+            let y_c = 12.5 + dy;
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9.5 {y_a:.2}L11.3 {y_b:.2}L14.8 {y_c:.2}"/></svg>"##
+            );
+            rasterize_tree_alpha(svg.as_bytes(), |base| base)
+        }
+        IconMotion::PanelCollapse => {
+            debug_assert_eq!(data, PANEL_LEFT_CLOSE);
+            let div_x = 9.0 - 1.4 * attack;
+            let tip_x = 13.5 - 2.0 * attack;
+            let tail_x = 16.0 - 2.0 * attack;
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M{div_x:.2} 4v16"/><path d="M{tail_x:.2} 9.5L{tip_x:.2} 12 {tail_x:.2} 14.5"/></svg>"##
+            );
+            rasterize_tree_alpha(svg.as_bytes(), |base| base)
+        }
+        IconMotion::SpinGear => {
+            let deg = 45.0 * ease_out_back(t);
+            rasterize_tree_alpha(data, |base| {
+                base.post_concat(tiny_skia::Transform::from_rotate_at(deg, half, half))
+            })
+        }
+        IconMotion::Rock => {
+            let deg = (t * 2.0 * PI).sin() * (1.0 - t * 0.35) * 14.0;
+            rasterize_tree_alpha(data, |base| {
+                base.post_concat(tiny_skia::Transform::from_rotate_at(deg, half, half))
+            })
+        }
+        IconMotion::SunPulse => {
+            let deg = 45.0 * ease_out_cubic(t);
+            let s = 1.0 + 0.11 * attack;
+            rasterize_tree_alpha(data, |base| {
+                base.post_translate(-half, -half)
+                    .post_scale(s, s)
+                    .post_translate(half, half)
+                    .post_concat(tiny_skia::Transform::from_rotate_at(deg, half, half))
+            })
+        }
+        IconMotion::NudgeLeft => {
+            let dx = -4.2 * attack;
+            rasterize_tree_alpha(data, |base| base.post_translate(dx, 0.0))
+        }
+        IconMotion::NudgeRight => {
+            let dx = 4.2 * attack;
+            rasterize_tree_alpha(data, |base| base.post_translate(dx, 0.0))
+        }
+        IconMotion::NudgeUp => {
+            let dy = -3.8 * attack;
+            rasterize_tree_alpha(data, |base| base.post_translate(0.0, dy))
+        }
+        IconMotion::NudgeDown => {
+            let dy = 3.4 * attack;
+            rasterize_tree_alpha(data, |base| base.post_translate(0.0, dy))
+        }
+        IconMotion::PopUp => {
+            let s = 1.0 + 0.15 * attack;
+            rasterize_tree_alpha(data, |base| {
+                base.post_translate(-half, -half)
+                    .post_scale(s, s)
+                    .post_translate(half, half)
+            })
+        }
+        IconMotion::PopDown => {
+            let s = 1.0 - 0.13 * attack;
+            rasterize_tree_alpha(data, |base| {
+                base.post_translate(-half, -half)
+                    .post_scale(s, s)
+                    .post_translate(half, half)
+            })
+        }
+        IconMotion::CloseTwist => {
+            let deg = 90.0 * ease_out_cubic(t);
+            let s = 1.0 + 0.08 * attack;
+            rasterize_tree_alpha(data, |base| {
+                base.post_translate(-half, -half)
+                    .post_scale(s, s)
+                    .post_translate(half, half)
+                    .post_concat(tiny_skia::Transform::from_rotate_at(deg, half, half))
+            })
+        }
+    };
+
+    ANIM_ALPHA_CACHE.lock().insert(key, arc.clone());
+    arc
+}
+
+fn tint_alpha_mask(mask: &[u8], r: u8, g: u8, b: u8, a: u8) -> Option<Arc<RenderImage>> {
+    let mut bgra = Vec::with_capacity(mask.len() * 4);
+    if a == 255 {
+        for &ma in mask {
+            bgra.extend_from_slice(&[b, g, r, ma]);
+        }
+    } else {
+        let a16 = a as u16;
+        for &ma in mask {
+            let out_a = ((ma as u16 * a16 + 127) / 255) as u8;
+            bgra.extend_from_slice(&[b, g, r, out_a]);
+        }
+    }
+    let buf = RgbaImage::from_raw(RASTER_PX, RASTER_PX, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
 }
 
 fn get_tinted_icon(data: &'static [u8], color: Rgba) -> Option<Arc<RenderImage>> {
@@ -90,23 +317,53 @@ fn get_tinted_icon(data: &'static [u8], color: Rgba) -> Option<Arc<RenderImage>>
         return Some(hit.clone());
     }
     let mask = rasterize_alpha(data)?;
-    let mut bgra = Vec::with_capacity((RASTER_PX * RASTER_PX * 4) as usize);
-    let af = a as f32 / 255.0;
-    for &ma in mask.iter() {
-        let out_a = ((ma as f32 * af).round() as u32).min(255) as u8;
-        bgra.push(b);
-        bgra.push(g);
-        bgra.push(r);
-        bgra.push(out_a);
+    let ri = tint_alpha_mask(&mask, r, g, b, a)?;
+    let mut cache = ICON_CACHE.lock();
+    if cache.len() >= MAX_ICON_CACHE_ENTRIES {
+        cache.clear();
     }
-    let buf = RgbaImage::from_raw(RASTER_PX, RASTER_PX, bgra)?;
-    let ri = Arc::new(RenderImage::new(smallvec![Frame::new(buf)]));
-    ICON_CACHE.lock().insert((ptr, ckey), ri.clone());
+    cache.insert((ptr, ckey), ri.clone());
+    Some(ri)
+}
+
+fn get_tinted_animated_icon(
+    data: &'static [u8],
+    motion: IconMotion,
+    progress: f32,
+    color: Rgba,
+) -> Option<Arc<RenderImage>> {
+    if motion == IconMotion::None || progress <= 0.0 || progress >= 1.0 {
+        return get_tinted_icon(data, color);
+    }
+    let step = ((progress * (ANIM_STEPS as f32 + 1.0)).round() as u8).clamp(1, ANIM_STEPS);
+    let ptr = data.as_ptr() as usize;
+    let (r, g, b, a, ckey) = rgba_key(color);
+    let key = (ptr, motion, step, ckey);
+    if let Some(hit) = ANIM_ICON_CACHE.lock().get(&key) {
+        return Some(hit.clone());
+    }
+    let mask = rasterize_animated_alpha(data, motion, step)?;
+    let ri = tint_alpha_mask(&mask, r, g, b, a)?;
+    let mut cache = ANIM_ICON_CACHE.lock();
+    if cache.len() >= MAX_ANIM_ICON_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, ri.clone());
     Some(ri)
 }
 
 pub fn icon(data: &'static [u8], size: f32, color: Rgba) -> impl IntoElement {
-    if let Some(ri) = get_tinted_icon(data, color) {
+    icon_animated(data, size, color, IconMotion::None, 0.0)
+}
+
+pub fn icon_animated(
+    data: &'static [u8],
+    size: f32,
+    color: Rgba,
+    motion: IconMotion,
+    progress: f32,
+) -> impl IntoElement {
+    if let Some(ri) = get_tinted_animated_icon(data, motion, progress, color) {
         img(ri)
             .flex_none()
             .w(px(size))
@@ -146,7 +403,7 @@ impl gpui::Render for SimpleTooltip {
         div()
             .px(px(8.0))
             .py(px(4.0))
-            .rounded(px(5.0))
+            .rounded(px(6.0))
             .bg(self.bg)
             .border_1()
             .border_color(self.border)
@@ -187,6 +444,10 @@ mod tests {
             ("link_file", LINK_FILE),
             ("film", FILM),
             ("refresh", REFRESH),
+            ("image_file", IMAGE_FILE),
+            ("folder_open", FOLDER_OPEN),
+            ("compare_split", COMPARE_SPLIT),
+            ("panel_left_close", PANEL_LEFT_CLOSE),
         ];
         let fg = Rgba {
             r: 0.9,
@@ -208,6 +469,42 @@ mod tests {
                 .find(|p| p[3] > 128)
                 .expect("lit pixel");
             assert!(lit[0] >= lit[2], "{name} expected BGRA tint order, got {lit:?}");
+        }
+    }
+
+    #[test]
+    fn all_icon_motions_render_non_empty_mid_frames() {
+        let cases: &[(&str, &[u8], IconMotion)] = &[
+            ("spin_gear", SETTINGS, IconMotion::SpinGear),
+            ("rock", MOON, IconMotion::Rock),
+            ("sun_pulse", SUN, IconMotion::SunPulse),
+            ("nudge_left", CHEVRON_LEFT, IconMotion::NudgeLeft),
+            ("nudge_right", CHEVRON_RIGHT, IconMotion::NudgeRight),
+            ("nudge_up", GALLERY, IconMotion::NudgeUp),
+            ("nudge_down", WIN_MIN, IconMotion::NudgeDown),
+            ("pop_up", ZOOM_IN, IconMotion::PopUp),
+            ("pop_down", ZOOM_OUT, IconMotion::PopDown),
+            ("close_twist", WIN_CLOSE, IconMotion::CloseTwist),
+            ("sliders_glide", SLIDERS, IconMotion::SlidersGlide),
+            ("film_scroll", FILM, IconMotion::FilmScroll),
+            ("check_bounce", LINK_FILE, IconMotion::CheckBounce),
+            ("panel_collapse", PANEL_LEFT_CLOSE, IconMotion::PanelCollapse),
+        ];
+        let fg = Rgba {
+            r: 0.22,
+            g: 0.74,
+            b: 0.97,
+            a: 1.0,
+        };
+        for &(name, data, motion) in cases {
+            let ri = get_tinted_animated_icon(data, motion, 0.45, fg)
+                .unwrap_or_else(|| panic!("{name} animated frame failed to rasterize"));
+            let bytes = ri.as_bytes(0).expect("frame bytes");
+            let nonzero_alpha = bytes.chunks_exact(4).filter(|p| p[3] > 0).count();
+            assert!(
+                nonzero_alpha >= 20,
+                "{name} animated frame rendered too few visible pixels ({nonzero_alpha})"
+            );
         }
     }
 }

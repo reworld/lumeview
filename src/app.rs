@@ -3,13 +3,16 @@ use crate::compare::{
     CompareLayout, CompareLayoutMode, CompareSelection, CompareSyncedTileRect, CompareViewMode,
     CompareViewport, MAX_COMPARE_ZOOM, MIN_COMPARE_ZOOM, recommended_video_max_dim,
 };
-use crate::config::{AppConfig, VideoEnginePreference, load_favorites, save_favorites};
+use crate::config::{
+    AppConfig, VideoEnginePreference, VideoHdrHintMode, VideoInterpMode, VideoSuperResMode,
+    load_favorites, save_favorites,
+};
 use crate::culling::{
     rename_media_with_companion, transfer_files_to_dir, write_xmp_rating,
 };
 use crate::decoder::{
-    DecodedImage, ViewTransform, apply_view_transform, encode_frame_to_png_bytes, rgb_to_hsl,
-    sample_bgra_frame, save_frame_to_path,
+    DecodedImage, MAX_DISPLAY_DIM, ViewTransform, apply_view_transform, decode_full,
+    encode_frame_to_png_bytes, rgb_to_hsl, sample_bgra_frame, save_frame_to_path,
 };
 use crate::folder::{
     ImageEntry, MediaFilter, SortBy, attach_raw_companions, fav_key_for_path,
@@ -18,11 +21,13 @@ use crate::folder::{
 };
 use crate::file_assoc;
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
-use crate::mpv::{MpvOpenOptions, MpvPlayer, extract_window_hwnd, find_libmpv};
+use crate::mpv::{
+    MpvEnhanceStatus, MpvOpenOptions, MpvPlayer, extract_window_hwnd, find_libmpv,
+};
 use crate::theme::Palette;
 use crate::updater::{
     AppReleaseInfo, ComponentKind, ComponentReleaseInfo, LocalComponentStatus, StagedAppUpdate,
-    TransferProgress, check_app_release, check_ffmpeg_release, check_mpv_release,
+    TransferPhase, TransferProgress, check_app_release, check_ffmpeg_release, check_mpv_release,
     download_and_stage_app_update, install_component, launch_update_script, open_external_target,
     probe_local_components, read_component_manifest, remove_managed_component,
 };
@@ -181,6 +186,20 @@ impl ActiveVideoPlayer {
         }
     }
 
+    pub fn enhance_status(&self) -> Option<&MpvEnhanceStatus> {
+        match self {
+            Self::Mpv(p) => Some(p.enhance_status()),
+            Self::Ffmpeg(_) => None,
+        }
+    }
+
+    pub fn needs_initial_poll(&self) -> bool {
+        match self {
+            Self::Mpv(p) => p.needs_initial_poll(),
+            Self::Ffmpeg(_) => false,
+        }
+    }
+
     pub fn backend_label(&self) -> String {
         match self {
             Self::Mpv(p) => p.backend_label(),
@@ -232,6 +251,11 @@ pub struct LumeView {
     pub transform: ViewTransform,
     pub load_error: Option<String>,
     pub loading_active: bool,
+    pub loading_badge_visible: bool,
+    loading_started_at: Option<Instant>,
+    last_image_switch_at: Option<Instant>,
+    pending_active_decode: Option<(PathBuf, u64, u32)>,
+    pending_active_decode_seq: u64,
     pub browse_direction: i8, // +1 forward, -1 backward
 
     pub viewport: Viewport,
@@ -252,6 +276,8 @@ pub struct LumeView {
     pub current_frame: usize,
     pub anim_playing: bool,
     pub anim_task_running: bool,
+    pub icon_anims: HashMap<&'static str, Instant>,
+    icon_anim_loop_running: bool,
 
     pub slideshow_active: bool,
     pub slideshow_epoch: u64,
@@ -265,6 +291,8 @@ pub struct LumeView {
     pub rename_ext: String,
     pub show_toolbar_overflow: bool,
     pub show_filter_overflow: bool,
+    pub show_sort_menu: bool,
+    pub show_video_enhance_menu: bool,
     pub context_menu_pos: Option<(f32, f32)>,
     pub file_assoc_registered: bool,
     pub file_assoc_busy: bool,
@@ -328,6 +356,7 @@ pub struct LumeView {
     pub ffmpeg_release: Option<ComponentReleaseInfo>,
     pub ffmpeg_check_error: Option<String>,
     pub active_transfer_label: Option<String>,
+    pub active_transfer_component: Option<ComponentKind>,
     pub transfer_progress: Arc<Mutex<TransferProgress>>,
     pub transfer_cancel: Arc<AtomicBool>,
     transfer_poll_running: bool,
@@ -428,6 +457,11 @@ impl LumeView {
             transform: ViewTransform::default(),
             load_error: None,
             loading_active: false,
+            loading_badge_visible: false,
+            loading_started_at: None,
+            last_image_switch_at: None,
+            pending_active_decode: None,
+            pending_active_decode_seq: 0,
             browse_direction: 1,
 
             viewport,
@@ -448,6 +482,8 @@ impl LumeView {
             current_frame: 0,
             anim_playing: true,
             anim_task_running: false,
+            icon_anims: HashMap::new(),
+            icon_anim_loop_running: false,
 
             slideshow_active: false,
             slideshow_epoch: 0,
@@ -461,6 +497,8 @@ impl LumeView {
             rename_ext: String::new(),
             show_toolbar_overflow: false,
             show_filter_overflow: false,
+            show_sort_menu: false,
+            show_video_enhance_menu: false,
             context_menu_pos: None,
             file_assoc_registered: false,
             file_assoc_busy: false,
@@ -522,6 +560,7 @@ impl LumeView {
             ffmpeg_release: None,
             ffmpeg_check_error: None,
             active_transfer_label: None,
+            active_transfer_component: None,
             transfer_progress: Arc::new(Mutex::new(TransferProgress::default())),
             transfer_cancel: Arc::new(AtomicBool::new(false)),
             transfer_poll_running: false,
@@ -691,6 +730,69 @@ impl LumeView {
             .is_some_and(ActiveVideoPlayer::is_mpv)
     }
 
+    /// Bucketed physical-pixel decode cap for Stage-1 screen-resolution progressive decoding.
+    /// Keeps 24MP–60MP photos 4x–10x faster and leaner in RAM/VRAM while browsing in fit modes,
+    /// and switches directly to full native resolution when 1:1 / manual zoom is locked.
+    pub fn recommended_screen_decode_dim(&self) -> u32 {
+        if self.config.lock_zoom && matches!(self.viewport.mode, ZoomMode::ActualSize | ZoomMode::Manual) {
+            return MAX_DISPLAY_DIM;
+        }
+        let phys_long = (self.viewport_size.0.max(self.viewport_size.1) * self.device_scale).ceil() as u32;
+        if phys_long <= 2560 {
+            2560
+        } else if phys_long <= 3840 {
+            3840
+        } else {
+            4096
+        }
+    }
+
+    /// Automatically queues a Stage-2 full-resolution decode when the user zooms past the
+    /// Stage-1 screen-resolution proxy (or moves the window onto a higher-DPI monitor).
+    pub fn maybe_upgrade_active_to_full_res(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading_active || self.is_active_video() {
+            return;
+        }
+        let Some(active) = &self.active_image else {
+            return;
+        };
+        if !active.is_progressive_proxy {
+            return;
+        }
+        let drawn_phys_w = self.last_rect.2 * self.device_scale;
+        let drawn_phys_h = self.last_rect.3 * self.device_scale;
+        let (tex_w, tex_h) = if self.transform.quarter_turns % 2 == 1 {
+            (active.height, active.width)
+        } else {
+            (active.width, active.height)
+        };
+        let needs_full = matches!(self.viewport.mode, ZoomMode::ActualSize)
+            || drawn_phys_w > tex_w as f32 * 1.12
+            || drawn_phys_h > tex_h as f32 * 1.12;
+        if !needs_full {
+            return;
+        }
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        if self.cache.is_full_in_flight_at_least(&path, MAX_DISPLAY_DIM) {
+            return;
+        }
+        let gen_id = self.cache.current_generation();
+        self.cache.set_active_target(Some(&path));
+        self.cache
+            .request_full_with_dim(&path, 0, gen_id, MAX_DISPLAY_DIM);
+        self.ensure_poll_loop(window, cx);
+    }
+
+    pub fn is_upgrading_active_full_res(&self) -> bool {
+        !self.loading_active
+            && self.active_image.as_ref().is_some_and(|d| d.is_progressive_proxy)
+            && self
+                .current_entry()
+                .is_some_and(|e| self.cache.is_full_in_flight_at_least(&e.path, MAX_DISPLAY_DIM))
+    }
+
     pub fn displayed_image(&self) -> Option<(Arc<RenderImage>, u32, u32)> {
         if let Some(player) = &self.active_video {
             return if player.is_mpv() {
@@ -699,12 +801,60 @@ impl LumeView {
                 self.video_frame.clone()
             };
         }
-        if let Some(ov) = &self.transformed_override {
-            return Some(ov.clone());
+        if let Some((ov, w, h)) = &self.transformed_override {
+            if let Some(d) = &self.active_image {
+                if d.logical_width > 0 && d.logical_height > 0 {
+                    let (lw, lh) = if self.transform.quarter_turns % 2 == 1 {
+                        (d.logical_height, d.logical_width)
+                    } else {
+                        (d.logical_width, d.logical_height)
+                    };
+                    return Some((ov.clone(), lw, lh));
+                }
+            }
+            return Some((ov.clone(), *w, *h));
         }
-        self.active_image
-            .as_ref()
-            .map(|d| (d.render_image.clone(), d.width, d.height))
+        if let Some(d) = &self.active_image {
+            if d.logical_width > 0 && d.logical_height > 0 {
+                return Some((d.render_image.clone(), d.logical_width, d.logical_height));
+            }
+            return Some((d.render_image.clone(), d.width, d.height));
+        }
+        None
+    }
+
+    /// Image to paint on the main viewport canvas: returns `(image, logical_w, logical_h, is_preview)`.
+    /// When the active high-res image is still decoding, falls back to the cached thumbnail scaled up
+    /// to full-display logical dimensions (`8192` long edge for downscaled thumbnails, true size for
+    /// tiny `<128px` originals) so `AutoFit` / `FitWindow` keeps the exact same display size without
+    /// a small-blurry -> large-sharp jump.
+    pub fn displayed_canvas_image(&self) -> Option<(Arc<RenderImage>, u32, u32, bool)> {
+        if let Some((img, w, h)) = self.displayed_image() {
+            return Some((img, w, h, false));
+        }
+        if self.loading_active {
+            if let Some(entry) = self.current_entry() {
+                if !entry.is_video() {
+                    if let Some(thumb) = self.cache.get_thumb(&entry.path) {
+                        let sz = thumb.size(0);
+                        let sw = sz.width.0.max(1) as u32;
+                        let sh = sz.height.0.max(1) as u32;
+                        let long_edge = sw.max(sh);
+                        let (tw, th) = if long_edge >= 128 {
+                            let scale = (8192.0_f32 / long_edge as f32).max(1.0);
+                            (
+                                ((sw as f32 * scale).round() as u32).max(1),
+                                ((sh as f32 * scale).round() as u32).max(1),
+                            )
+                        } else {
+                            (sw, sh)
+                        };
+                        return Some((thumb, tw, th, true));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Logical media dimensions for zoom/pan interactions, covering images, FFmpeg, and `libmpv`.
@@ -728,6 +878,8 @@ impl LumeView {
             || self.rename_active
             || (!self.minimal_mode && self.show_toolbar_overflow)
             || (!self.minimal_mode && self.show_filter_overflow)
+            || (!self.minimal_mode && !self.show_clean_mode && self.show_sort_menu)
+            || self.show_video_enhance_menu
             || self.context_menu_pos.is_some()
             || self.is_dragging_files
             || (!self.minimal_mode
@@ -740,7 +892,11 @@ impl LumeView {
             return;
         };
 
-        let bottom_reserve = if show_video_controls { 68.0 } else { 0.0 };
+        let bottom_reserve = if show_video_controls {
+            if compact_mode { 92.0 } else { 68.0 }
+        } else {
+            0.0
+        };
         let scale = self.device_scale.max(0.5);
         let vw = self.viewport_size.0.max(0.0);
         let vh = (self.viewport_size.1 - bottom_reserve).max(0.0);
@@ -1167,6 +1323,9 @@ impl LumeView {
 
     pub fn open_context_menu(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
         self.show_toolbar_overflow = false;
+        self.show_filter_overflow = false;
+        self.show_sort_menu = false;
+        self.show_video_enhance_menu = false;
         self.context_menu_pos = Some(pos);
         cx.notify();
     }
@@ -1431,6 +1590,8 @@ impl LumeView {
             self.show_help = false;
             self.show_toolbar_overflow = false;
             self.show_filter_overflow = false;
+            self.show_sort_menu = false;
+            self.show_video_enhance_menu = false;
             // Zero synchronous Win32 registry/DLL work on UI thread — probe lazily per active tab.
             match self.settings_tab {
                 SettingsTab::FileAssoc => self.refresh_file_assoc_status(cx),
@@ -1450,6 +1611,8 @@ impl LumeView {
         self.show_help = false;
         self.show_toolbar_overflow = false;
         self.show_filter_overflow = false;
+        self.show_sort_menu = false;
+        self.show_video_enhance_menu = false;
         match tab {
             SettingsTab::FileAssoc => self.refresh_file_assoc_status(cx),
             SettingsTab::VideoComponents if !self.component_probed_once => {
@@ -1581,6 +1744,9 @@ impl LumeView {
             return;
         }
         self.config.video_engine = engine;
+        if engine == VideoEnginePreference::FfmpegOnly {
+            self.show_video_enhance_menu = false;
+        }
         self.config.save();
         self.show_toast(format!("视频引擎: {}", engine.label()), cx);
         self.reload_active_video_if_any(window, cx);
@@ -1617,12 +1783,130 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn set_video_hdr_hint_mode(
+        &mut self,
+        mode: VideoHdrHintMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.video_hdr_hint_mode == mode {
+            return;
+        }
+        self.config.video_hdr_hint_mode = mode;
+        self.config.save();
+        let mut applied_ok = true;
+        if let Some(ActiveVideoPlayer::Mpv(mpv)) = self.active_video.as_mut() {
+            applied_ok = mpv.set_hdr_hint_mode(mode);
+        }
+        if applied_ok {
+            self.show_toast(format!("HDR 输出模式: {}", mode.label()), cx);
+        } else {
+            self.show_toast("当前 libmpv 不支持 target-colorspace-hint-mode 选项", cx);
+        }
+        cx.notify();
+    }
+
     fn reload_active_video_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(idx) = self.current_index {
             if self.entries.get(idx).is_some_and(ImageEntry::is_video) && !self.compare_active {
-                self.select_index(idx, window, cx);
+                let resume = self
+                    .active_video
+                    .as_ref()
+                    .map(|p| (p.position(), !p.is_playing() || p.is_ended()));
+                self.select_index_with_resume(idx, resume, true, window, cx);
             }
         }
+    }
+
+    pub fn toggle_video_enhance_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.active_video.as_ref().is_some_and(ActiveVideoPlayer::is_mpv) {
+            self.show_video_enhance_menu = false;
+            return;
+        }
+        self.show_video_enhance_menu = !self.show_video_enhance_menu;
+        if self.show_video_enhance_menu {
+            self.show_help = false;
+            self.show_settings = false;
+            self.show_toolbar_overflow = false;
+            self.show_filter_overflow = false;
+            self.show_sort_menu = false;
+            self.context_menu_pos = None;
+        }
+        cx.notify();
+    }
+
+    fn apply_video_enhance_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sr = self.config.video_sr_mode;
+        let hdr = self.config.video_rtx_hdr;
+        let interp = self.config.video_interp_mode;
+
+        if let Some(ActiveVideoPlayer::Mpv(mpv)) = self.active_video.as_mut() {
+            if mpv.set_d3d11_enhance(sr, hdr, interp) {
+                if let Some(note) = mpv.take_pending_notice() {
+                    self.show_toast(note, cx);
+                }
+            } else {
+                self.reload_active_video_if_any(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_video_vsr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let turning_on = self.config.video_sr_mode == VideoSuperResMode::Off;
+        self.config.video_sr_mode = if turning_on {
+            VideoSuperResMode::RtxVsr2x
+        } else {
+            VideoSuperResMode::Off
+        };
+        self.config.save();
+
+        let msg = if turning_on && !self.config.video_hwdec {
+            "已开启 RTX VSR 2× 超分（建议开启 D3D11VA 硬解以获零拷贝性能）"
+        } else if turning_on {
+            "已开启 RTX VSR 2× 超分（后续播放默认开启）"
+        } else {
+            "已关闭 RTX VSR 2× 超分"
+        };
+        self.show_toast(msg, cx);
+        self.apply_video_enhance_change(window, cx);
+    }
+
+    pub fn toggle_video_rtx_hdr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let turning_on = !self.config.video_rtx_hdr;
+        self.config.video_rtx_hdr = turning_on;
+        self.config.save();
+
+        let msg = if turning_on && !self.config.video_hwdec {
+            "已开启 RTX Video HDR（建议开启 D3D11VA 硬解，且需 Windows HDR 开启）"
+        } else if turning_on {
+            "已开启 RTX Video HDR（需 Windows HDR 开启，后续默认开启）"
+        } else {
+            "已关闭 RTX Video HDR"
+        };
+        self.show_toast(msg, cx);
+        self.apply_video_enhance_change(window, cx);
+    }
+
+    pub fn set_video_interp_mode(
+        &mut self,
+        mode: VideoInterpMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.video_interp_mode == mode {
+            return;
+        }
+        self.config.video_interp_mode = mode;
+        self.config.save();
+
+        let msg = match mode {
+            VideoInterpMode::Off => "已关闭视频补帧/平滑",
+            VideoInterpMode::DisplayResample => "已开启平滑混合（消除顿挫，后续默认开启）",
+            VideoInterpMode::PlaceboMotion => "已开启运动插值（libplacebo，后续默认开启）",
+        };
+        self.show_toast(msg, cx);
+        self.apply_video_enhance_change(window, cx);
     }
 
     pub fn pick_mpv_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1806,8 +2090,10 @@ impl LumeView {
             ComponentKind::Ffmpeg => self.ffmpeg_release.clone(),
         };
         self.active_transfer_label = Some(format!("正在安装 {}", kind.display_name()));
+        self.active_transfer_component = Some(kind);
         {
             let mut g = self.transfer_progress.lock();
+            g.phase = TransferPhase::Preparing;
             g.stage = format!("正在获取 {} 最新版本信息…", kind.display_name());
             g.downloaded = 0;
             g.total = 0;
@@ -1838,6 +2124,7 @@ impl LumeView {
             let _ = weak_win.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |t, cx| {
                     t.active_transfer_label = None;
+                    t.active_transfer_component = None;
                     match res {
                         Ok((rel, _path)) => {
                             match kind {
@@ -1908,10 +2195,12 @@ impl LumeView {
             return;
         };
         self.active_transfer_label = Some(format!("正在下载 LumeView {}", rel.tag_name));
+        self.active_transfer_component = None;
         self.staged_app_update = None;
         self.app_update_error = None;
         {
             let mut g = self.transfer_progress.lock();
+            g.phase = TransferPhase::Preparing;
             g.stage = format!("准备下载 {}…", rel.tag_name);
             g.downloaded = 0;
             g.total = rel.asset_size;
@@ -1931,6 +2220,7 @@ impl LumeView {
                 .await;
             let _ = this.update(cx, |t, cx| {
                 t.active_transfer_label = None;
+                t.active_transfer_component = None;
                 match res {
                     Ok(staged) => {
                         let msg = match &staged {
@@ -2047,6 +2337,8 @@ impl LumeView {
             self.show_help = false;
             self.show_settings = false;
             self.show_filter_overflow = false;
+            self.show_sort_menu = false;
+            self.show_video_enhance_menu = false;
         }
         cx.notify();
     }
@@ -2057,6 +2349,21 @@ impl LumeView {
             self.show_help = false;
             self.show_settings = false;
             self.show_toolbar_overflow = false;
+            self.show_sort_menu = false;
+            self.show_video_enhance_menu = false;
+            self.context_menu_pos = None;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_sort_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_sort_menu = !self.show_sort_menu;
+        if self.show_sort_menu {
+            self.show_help = false;
+            self.show_settings = false;
+            self.show_toolbar_overflow = false;
+            self.show_filter_overflow = false;
+            self.show_video_enhance_menu = false;
             self.context_menu_pos = None;
         }
         cx.notify();
@@ -2343,6 +2650,8 @@ impl LumeView {
             self.show_clean_mode = false;
             self.show_toolbar_overflow = false;
             self.show_filter_overflow = false;
+            self.show_sort_menu = false;
+            self.show_video_enhance_menu = false;
             self.show_quick_archive = false;
             self.color_picker_active = false;
             self.sampled_color = None;
@@ -2363,6 +2672,80 @@ impl LumeView {
         self.config.show_folder_tree = !self.config.show_folder_tree;
         self.config.save();
         cx.notify();
+    }
+
+    pub fn toggle_ui_animations(&mut self, cx: &mut Context<Self>) {
+        self.config.ui_animations = !self.config.ui_animations;
+        if !self.config.ui_animations {
+            self.icon_anims.clear();
+        }
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn trigger_icon_anim(
+        &mut self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.config.ui_animations {
+            return;
+        }
+        self.icon_anims.insert(id, Instant::now());
+        self.ensure_icon_anim_loop(window, cx);
+        cx.notify();
+    }
+
+    pub fn icon_anim_progress(&self, id: &'static str) -> f32 {
+        if !self.config.ui_animations {
+            return 0.0;
+        }
+        let Some(&started) = self.icon_anims.get(id) else {
+            return 0.0;
+        };
+        let dur_ms = crate::icons::ICON_ANIM_DURATION_MS as f32;
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        if elapsed_ms >= dur_ms {
+            0.0
+        } else {
+            (elapsed_ms / dur_ms).clamp(0.0, 1.0)
+        }
+    }
+
+    fn ensure_icon_anim_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.icon_anim_loop_running || self.icon_anims.is_empty() {
+            return;
+        }
+        self.icon_anim_loop_running = true;
+        let weak_win = window.window_handle();
+        let dur = Duration::from_millis(crate::icons::ICON_ANIM_DURATION_MS);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(21))
+                    .await;
+
+                let mut keep_going = false;
+                let res = weak_win.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        let now = Instant::now();
+                        this.icon_anims
+                            .retain(|_, started| now.saturating_duration_since(*started) < dur);
+                        keep_going = this.config.ui_animations && !this.icon_anims.is_empty();
+                        if !keep_going {
+                            this.icon_anim_loop_running = false;
+                        }
+                        cx.notify();
+                    });
+                });
+                if res.is_err() || !keep_going {
+                    let _ = this.update(cx, |this, _| this.icon_anim_loop_running = false);
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn toggle_pair_raw_jpg(&mut self, cx: &mut Context<Self>) {
@@ -3062,6 +3445,10 @@ impl LumeView {
         let Some(entry) = self.current_entry() else {
             return;
         };
+        let src_path = entry.path.clone();
+        let needs_full_decode = self.active_video.is_none()
+            && self.active_image.as_ref().is_some_and(|d| d.is_progressive_proxy);
+        let transform = self.transform;
         let dir = entry
             .path
             .parent()
@@ -3084,7 +3471,17 @@ impl LumeView {
                 let save_res = cx
                     .background_executor()
                     .spawn(async move {
-                        save_frame_to_path(&disp_img, frame_idx, &dest)
+                        let target_img = if needs_full_decode {
+                            let full = decode_full(&src_path).map_err(|e| format!("{e:#}"))?;
+                            if transform.is_identity() {
+                                full.render_image
+                            } else {
+                                apply_view_transform(&full, transform).0
+                            }
+                        } else {
+                            disp_img
+                        };
+                        save_frame_to_path(&target_img, frame_idx, &dest)
                             .map(|()| dest)
                             .map_err(|e| format!("{e:#}"))
                     })
@@ -3132,8 +3529,22 @@ impl LumeView {
     }
 
     pub fn select_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_index_with_resume(index, None, false, window, cx);
+    }
+
+    fn select_index_with_resume(
+        &mut self,
+        index: usize,
+        mpv_resume: Option<(Duration, bool)>,
+        preserve_enhance_menu: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.entries.len() {
             return;
+        }
+        if !preserve_enhance_menu {
+            self.show_video_enhance_menu = false;
         }
         if let Some(prev) = self.current_index {
             if index > prev {
@@ -3162,6 +3573,9 @@ impl LumeView {
         let gen_id = self.cache.bump_generation();
 
         if is_video {
+            self.pending_active_decode = None;
+            self.loading_badge_visible = true;
+            self.loading_started_at = None;
             if !self.startup_tools_probed {
                 let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
                 self.video_tools = tools.clone();
@@ -3169,6 +3583,7 @@ impl LumeView {
                 self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
                 self.startup_tools_probed = true;
             }
+            self.cache.set_active_target(None);
             self.active_image = None;
             self.clear_active_video(window, cx);
             self.video_open_seq = self.video_open_seq.wrapping_add(1);
@@ -3181,6 +3596,10 @@ impl LumeView {
             if try_mpv {
                 if let Some(dll_path) = self.mpv_dll_path.clone() {
                     if let Some(parent_hwnd) = extract_window_hwnd(window) {
+                        let (start_pos, start_paused) = match mpv_resume {
+                            Some((pos, paused)) => (Some(pos), paused),
+                            None => (None, false),
+                        };
                         let opts = MpvOpenOptions {
                             looping: self.config.video_loop,
                             muted: self.config.video_muted,
@@ -3188,15 +3607,25 @@ impl LumeView {
                             speed: self.video_speed,
                             hwdec: self.config.video_hwdec,
                             hdr_passthrough: self.config.video_hdr_passthrough,
+                            hdr_hint_mode: self.config.video_hdr_hint_mode,
+                            sr_mode: self.config.video_sr_mode,
+                            rtx_hdr: self.config.video_rtx_hdr,
+                            interp_mode: self.config.video_interp_mode,
+                            start_pos,
+                            start_paused,
                         };
                         match MpvPlayer::open(target_path.clone(), &dll_path, parent_hwnd, opts) {
-                            Ok(mpv) => {
+                            Ok(mut mpv) => {
+                                let open_notice = mpv.take_pending_notice();
                                 self.loading_active = false;
                                 self.active_video = Some(ActiveVideoPlayer::Mpv(mpv));
                                 let compact = self.last_window_width < 780.0;
                                 let show_bar = !self.show_clean_mode;
                                 self.sync_active_mpv_bounds(compact, show_bar);
                                 self.ensure_video_poll_loop(window, cx);
+                                if let Some(note) = open_notice {
+                                    self.show_toast(note, cx);
+                                }
                             }
                             Err(err) => {
                                 mpv_fallback_reason = Some(format!("{err:#}"));
@@ -3208,6 +3637,7 @@ impl LumeView {
 
             // 2. Fallback to enhanced FFmpeg (D3D11VA + HDR→SDR tone-mapping) when libmpv unavailable.
             if self.active_video.is_none() {
+                self.show_video_enhance_menu = false;
                 if let Some(tools) = self.video_tools.clone() {
                     if let Some(reason) = mpv_fallback_reason {
                         self.show_toast(format!("libmpv 启动失败，已回退 FFmpeg: {reason}"), cx);
@@ -3278,17 +3708,75 @@ impl LumeView {
         } else {
             self.video_open_seq = self.video_open_seq.wrapping_add(1);
             self.clear_active_video(window, cx);
+            self.cache.set_active_target(Some(&target_path));
+            let screen_dim = self.recommended_screen_decode_dim();
+            let now = Instant::now();
+            let rapid_burst = self
+                .last_image_switch_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(140));
+            self.last_image_switch_at = Some(now);
             if let Some(cached) = self.cache.get(&target_path) {
+                self.pending_active_decode = None;
                 self.loading_active = false;
+                self.loading_badge_visible = false;
+                self.loading_started_at = None;
                 self.active_image = Some(cached);
                 self.ensure_animation_loop(window, cx);
             } else {
+                self.active_image = None;
                 self.loading_active = true;
-                self.cache.request_full(&target_path, 0, gen_id);
+                self.loading_badge_visible = false;
+                self.loading_started_at = Some(now);
+                // Opportunistically show an existing disk-cached thumbnail in minimal mode too
+                // without triggering batch filmstrip generation.
+                if self.minimal_mode || !self.config.show_gallery {
+                    self.cache.request_cached_thumb_only(&target_path);
+                }
+                if rapid_burst {
+                    // During rapid arrow-key sweeps, coalesce uncached image decodes briefly so
+                    // passing high-res photos never clog the express worker lanes.
+                    self.pending_active_decode = Some((target_path.clone(), gen_id, screen_dim));
+                    self.pending_active_decode_seq = self.pending_active_decode_seq.wrapping_add(1);
+                    let seq = self.pending_active_decode_seq;
+                    let weak_win = window.window_handle();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(55))
+                            .await;
+                        let _ = weak_win.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.pending_active_decode_seq != seq {
+                                    return;
+                                }
+                                if let Some((path, g, dim)) = this.pending_active_decode.take() {
+                                    if this.current_entry().is_some_and(|e| e.path == path)
+                                        && this.loading_active
+                                        && !this.compare_active
+                                    {
+                                        this.cache.set_active_target(Some(&path));
+                                        this.cache.request_full_with_dim(&path, 0, g, dim);
+                                        this.ensure_poll_loop(window, cx);
+                                    }
+                                }
+                            });
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.pending_active_decode = None;
+                    self.cache
+                        .request_full_with_dim(&target_path, 0, gen_id, screen_dim);
+                }
             }
         }
 
-        self.schedule_prefetch(index, gen_id);
+        if self.loading_active {
+            // Give the active image 100% uncontended CPU/L3/RAM bandwidth first;
+            // prefetch will launch immediately once active_image finishes decoding.
+            self.cache.clear_pending_prefetch();
+        } else {
+            self.schedule_prefetch(index, gen_id);
+        }
         self.request_visible_thumbs(index);
         self.center_gallery_on(index);
         self.ensure_poll_loop(window, cx);
@@ -3311,6 +3799,7 @@ impl LumeView {
             (behind, ahead)
         };
 
+        let screen_dim = self.recommended_screen_decode_dim();
         let mut prio = 1u8;
         for step in 1..=fwd {
             let idx = if self.config.wrap_around {
@@ -3322,7 +3811,7 @@ impl LumeView {
             };
             if idx != index && !self.entries[idx].is_video() {
                 let p = self.entries[idx].path.clone();
-                self.cache.request_full(&p, prio, gen_id);
+                self.cache.request_full_with_dim(&p, prio, gen_id, screen_dim);
                 prio = prio.saturating_add(1);
             }
         }
@@ -3336,7 +3825,7 @@ impl LumeView {
             };
             if idx != index && !self.entries[idx].is_video() {
                 let p = self.entries[idx].path.clone();
-                self.cache.request_full(&p, prio, gen_id);
+                self.cache.request_full_with_dim(&p, prio, gen_id, screen_dim);
                 prio = prio.saturating_add(1);
             }
         }
@@ -3350,12 +3839,17 @@ impl LumeView {
         let radius = 18usize;
         let start = center_index.saturating_sub(radius);
         let end = (center_index + radius + 1).min(len);
-        // Request outward from center so closest thumbnails pop in immediately.
+        // `thumb_queue` pops LIFO (`pop_back`), so push farthest neighbors first and
+        // `center_index` last with priority so the active image always decodes first.
         let mut indices: Vec<usize> = (start..end).collect();
-        indices.sort_by_key(|&i| i.abs_diff(center_index));
+        indices.sort_by_key(|&i| std::cmp::Reverse(i.abs_diff(center_index)));
         for i in indices {
             let p = self.entries[i].path.clone();
-            self.cache.request_thumb(&p);
+            if i == center_index {
+                self.cache.request_thumb_priority(&p);
+            } else {
+                self.cache.request_thumb(&p);
+            }
         }
     }
 
@@ -3370,7 +3864,11 @@ impl LumeView {
     }
 
     fn ensure_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.poll_task_running || (!self.cache.has_in_flight() && !self.cache.has_pending_done()) {
+        if self.poll_task_running
+            || (!self.cache.has_in_flight()
+                && !self.cache.has_pending_done()
+                && !self.loading_active)
+        {
             return;
         }
         self.poll_task_running = true;
@@ -3378,7 +3876,7 @@ impl LumeView {
         cx.spawn(async move |this, cx| {
             loop {
                 let sleep_ms = this
-                    .read_with(cx, |this, _| if this.loading_active { 8 } else { 28 })
+                    .read_with(cx, |this, _| if this.loading_active { 4 } else { 28 })
                     .unwrap_or(50);
                 cx.background_executor()
                     .timer(Duration::from_millis(sleep_ms))
@@ -3403,7 +3901,7 @@ impl LumeView {
                         }
                         let pinned_refs: Vec<&Path> =
                             pinned_owned.iter().map(PathBuf::as_path).collect();
-                        let (updated, evicted, active_err) =
+                        let (mut updated, evicted, active_err) =
                             this.cache.drain_completed_pinned(&pinned_refs);
 
                         for img in evicted {
@@ -3413,6 +3911,9 @@ impl LumeView {
                         if let Some((err_path, msg)) = active_err {
                             if !this.compare_active && active_path.as_ref() == Some(&err_path) {
                                 this.loading_active = false;
+                                this.loading_badge_visible = false;
+                                this.loading_started_at = None;
+                                this.pending_active_decode = None;
                                 this.active_image = None;
                                 this.load_error = Some(msg);
                             } else if this.compare_active {
@@ -3425,14 +3926,56 @@ impl LumeView {
                         }
 
                         if this.loading_active {
+                            if !this.loading_badge_visible
+                                && this
+                                    .loading_started_at
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(120))
+                            {
+                                this.loading_badge_visible = true;
+                                updated = true;
+                            }
                             if let Some(p) = &active_path {
                                 if let Some(img) = this.cache.get(p) {
                                     this.loading_active = false;
+                                    this.loading_badge_visible = false;
+                                    this.loading_started_at = None;
+                                    this.pending_active_decode = None;
                                     this.load_error = None;
                                     this.active_image = Some(img);
                                     this.current_frame = 0;
+                                    if let Some(cur_idx) = this.current_index {
+                                        let g = this.cache.current_generation();
+                                        this.schedule_prefetch(cur_idx, g);
+                                    }
                                     this.update_window_title(window);
                                     this.ensure_animation_loop(window, cx);
+                                } else if !is_supported_video(p)
+                                    && this.load_error.is_none()
+                                    && !this.cache.is_full_in_flight(p)
+                                    && !this
+                                        .pending_active_decode
+                                        .as_ref()
+                                        .is_some_and(|(pp, ..)| pp == p)
+                                {
+                                    // Self-heal if an in-flight prefetch was dropped as stale right as user landed on it.
+                                    let gen_id = this.cache.current_generation();
+                                    let screen_dim = this.recommended_screen_decode_dim();
+                                    this.cache.set_active_target(Some(p));
+                                    this.cache.request_full_with_dim(p, 0, gen_id, screen_dim);
+                                }
+                            }
+                        } else if updated
+                            && this.active_image.as_ref().is_some_and(|d| d.is_progressive_proxy)
+                        {
+                            // Seamless Stage-2 upgrade: swap screen-res proxy for full native resolution in-place.
+                            if let Some(p) = &active_path {
+                                if let Some(upgraded) = this.cache.get(p) {
+                                    if !upgraded.is_progressive_proxy {
+                                        this.active_image = Some(upgraded);
+                                        if !this.transform.is_identity() {
+                                            this.apply_transform_update(window, cx);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3457,7 +4000,10 @@ impl LumeView {
                             cx.notify();
                         }
 
-                        keep_going = this.cache.has_in_flight() || this.cache.has_pending_done();
+                        keep_going = this.cache.has_in_flight()
+                            || this.cache.has_pending_done()
+                            || this.pending_active_decode.is_some()
+                            || (this.loading_active && !this.loading_badge_visible);
                         if !keep_going {
                             this.poll_task_running = false;
                         }
@@ -3485,11 +4031,15 @@ impl LumeView {
                 let prev_dims = (mpv.meta().display_width, mpv.meta().display_height);
                 let upd = mpv.poll();
                 let new_dims = (mpv.meta().display_width, mpv.meta().display_height);
+                let pending_notice = mpv.take_pending_notice();
                 if new_dims != prev_dims && new_dims.0 > 0 {
                     self.update_window_title(window);
                 }
                 if upd.eof {
                     self.video_awaiting_frame = false;
+                }
+                if let Some(note) = pending_notice {
+                    self.show_toast(note, cx);
                 }
                 if let Some(err) = upd.error {
                     self.video_awaiting_frame = false;
@@ -3548,10 +4098,11 @@ impl LumeView {
         if self.video_poll_running || self.compare_active {
             return;
         }
-        let should_run = self
-            .active_video
-            .as_ref()
-            .is_some_and(|p| (p.is_playing() && !p.is_ended()) || self.video_awaiting_frame);
+        let should_run = self.active_video.as_ref().is_some_and(|p| {
+            (p.is_playing() && !p.is_ended())
+                || self.video_awaiting_frame
+                || p.needs_initial_poll()
+        });
         if !should_run {
             return;
         }
@@ -3574,7 +4125,9 @@ impl LumeView {
                             cx.notify();
                         }
                         keep_going = this.active_video.as_ref().is_some_and(|p| {
-                            (p.is_playing() && !p.is_ended()) || this.video_awaiting_frame
+                            (p.is_playing() && !p.is_ended())
+                                || this.video_awaiting_frame
+                                || p.needs_initial_poll()
                         });
                         if !keep_going {
                             this.video_poll_running = false;
@@ -4208,6 +4761,9 @@ impl LumeView {
             return;
         }
         self.promote_to_enhanced(window, cx);
+        self.show_sort_menu = false;
+        self.show_video_enhance_menu = false;
+        self.show_filter_overflow = false;
         self.compare_active = true;
         self.compare_looping = self.config.video_loop;
         self.compare_reset_view_internal();
@@ -4241,6 +4797,9 @@ impl LumeView {
             return;
         }
         self.selection_anchor = self.compare_selection.paths().first().cloned();
+        self.show_sort_menu = false;
+        self.show_video_enhance_menu = false;
+        self.show_filter_overflow = false;
         self.compare_active = true;
         self.compare_looping = self.config.video_loop;
         self.compare_reset_view_internal();
@@ -5450,12 +6009,30 @@ impl LumeView {
             self.show_toast("没有可复制的图片", cx);
             return;
         };
+        let src_path = self.current_entry().map(|e| e.path.clone());
+        let needs_full_decode = self.active_video.is_none()
+            && self.active_image.as_ref().is_some_and(|d| d.is_progressive_proxy);
+        let transform = self.transform;
         let frame_idx = self.current_frame;
         cx.spawn(async move |this, cx| {
             let encoded = cx
                 .background_executor()
                 .spawn(async move {
-                    encode_frame_to_png_bytes(&img, frame_idx).map_err(|e| format!("{e:#}"))
+                    let target_img = if needs_full_decode {
+                        if let Some(path) = src_path {
+                            let full = decode_full(&path).map_err(|e| format!("{e:#}"))?;
+                            if transform.is_identity() {
+                                full.render_image
+                            } else {
+                                apply_view_transform(&full, transform).0
+                            }
+                        } else {
+                            img
+                        }
+                    } else {
+                        img
+                    };
+                    encode_frame_to_png_bytes(&target_img, frame_idx).map_err(|e| format!("{e:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match encoded {
@@ -5550,7 +6127,7 @@ impl LumeView {
             return false;
         }
         let prev = self.sampled_color.as_ref().map(|c| (c.x, c.y, c.rgba));
-        let Some((disp_img, img_w, img_h)) = self.displayed_image() else {
+        let Some((disp_img, logical_w, logical_h)) = self.displayed_image() else {
             let changed = self.sampled_color.is_some();
             self.sampled_color = None;
             return changed;
@@ -5563,9 +6140,14 @@ impl LumeView {
         }
         let u = ((vx - rx) / rw).clamp(0.0, 0.999999);
         let v = ((vy - ry) / rh).clamp(0.0, 0.999999);
-        let px_x = (u * img_w as f32) as u32;
-        let px_y = (v * img_h as f32) as u32;
-        if let Some(rgba) = sample_bgra_frame(&disp_img, self.current_frame, img_w, img_h, px_x, px_y) {
+        let tex_sz = disp_img.size(self.current_frame.min(disp_img.frame_count().saturating_sub(1)));
+        let tex_w = (tex_sz.width.0.max(1)) as u32;
+        let tex_h = (tex_sz.height.0.max(1)) as u32;
+        let sample_x = (u * tex_w as f32) as u32;
+        let sample_y = (v * tex_h as f32) as u32;
+        let px_x = (u * logical_w as f32) as u32;
+        let px_y = (v * logical_h as f32) as u32;
+        if let Some(rgba) = sample_bgra_frame(&disp_img, self.current_frame, tex_w, tex_h, sample_x, sample_y) {
             if prev == Some((px_x, px_y, rgba)) {
                 return false;
             }
@@ -5654,6 +6236,12 @@ impl LumeView {
             "escape" if plain => {
                 if self.context_menu_pos.take().is_some() {
                     cx.notify();
+                } else if self.show_video_enhance_menu {
+                    self.show_video_enhance_menu = false;
+                    cx.notify();
+                } else if self.show_sort_menu {
+                    self.show_sort_menu = false;
+                    cx.notify();
                 } else if self.show_filter_overflow {
                     self.show_filter_overflow = false;
                     cx.notify();
@@ -5689,6 +6277,12 @@ impl LumeView {
                 let next = !self.expected_fullscreen;
                 self.expected_fullscreen = next;
                 self.show_clean_mode = next;
+                if next {
+                    self.show_sort_menu = false;
+                    self.show_video_enhance_menu = false;
+                    self.show_filter_overflow = false;
+                    self.show_toolbar_overflow = false;
+                }
                 window.toggle_fullscreen();
                 cx.notify();
                 return;
@@ -5698,6 +6292,9 @@ impl LumeView {
                 if self.show_help {
                     self.show_settings = false;
                     self.show_toolbar_overflow = false;
+                    self.show_filter_overflow = false;
+                    self.show_sort_menu = false;
+                    self.show_video_enhance_menu = false;
                 }
                 cx.notify();
                 return;
@@ -5707,6 +6304,9 @@ impl LumeView {
                 if self.show_help {
                     self.show_settings = false;
                     self.show_toolbar_overflow = false;
+                    self.show_filter_overflow = false;
+                    self.show_sort_menu = false;
+                    self.show_video_enhance_menu = false;
                 }
                 cx.notify();
                 return;

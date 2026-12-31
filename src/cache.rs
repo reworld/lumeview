@@ -1,4 +1,7 @@
-use crate::decoder::{DecodedImage, decode_full, decode_thumbnail, thumbnail_from_decoded};
+use crate::decoder::{
+    DecodedImage, MAX_DISPLAY_DIM, decode_full_with_max_dim, decode_thumbnail,
+    thumbnail_from_decoded,
+};
 use crate::folder::is_supported_video;
 use crate::thumb_cache::{has_cached_thumb, load_cached_thumb, store_cached_thumb};
 use crate::video::{VideoTools, decode_video_thumbnail, find_video_tools};
@@ -15,6 +18,7 @@ struct FullTask {
     path: PathBuf,
     priority: u8, // 0 = active image, 1+ = prefetch
     generation: u64,
+    max_dim: u32,
 }
 
 #[derive(Clone)]
@@ -32,8 +36,46 @@ pub struct ThumbLoadResult {
 
 struct FullQueue {
     tasks: Vec<FullTask>,
-    executing_full: HashSet<PathBuf>,
+    /// Tracks every concurrently executing task's `max_dim` per path so Stage-1 and Stage-2
+    /// decodes on the same file are reference-counted accurately.
+    executing_full: HashMap<PathBuf, Vec<u32>>,
+    active_target: Option<PathBuf>,
     shutdown: bool,
+}
+
+fn push_executing(q: &mut FullQueue, path: PathBuf, max_dim: u32) {
+    q.executing_full.entry(path).or_default().push(max_dim);
+}
+
+fn remove_executing(q: &mut FullQueue, path: &Path, max_dim: u32) {
+    if let Some(dims) = q.executing_full.get_mut(path) {
+        if let Some(pos) = dims.iter().position(|&d| d == max_dim) {
+            dims.swap_remove(pos);
+        } else {
+            dims.pop();
+        }
+        if dims.is_empty() {
+            q.executing_full.remove(path);
+        }
+    }
+}
+
+fn max_remaining_dim(q: &FullQueue, path: &Path) -> Option<u32> {
+    let exec_max = q
+        .executing_full
+        .get(path)
+        .and_then(|v| v.iter().copied().max());
+    let queued_max = q
+        .tasks
+        .iter()
+        .filter(|t| t.path.as_path() == path)
+        .map(|t| t.max_dim)
+        .max();
+    match (exec_max, queued_max) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 const MAX_THUMB_QUEUE: usize = 96;
@@ -50,7 +92,7 @@ pub struct ImageCacheManager {
     entries: HashMap<PathBuf, DecodedImage>,
     lru_order: VecDeque<PathBuf>,
     current_bytes: usize,
-    in_flight_full: HashSet<PathBuf>,
+    in_flight_full: HashMap<PathBuf, u32>,
 
     thumbnails: HashMap<PathBuf, Arc<RenderImage>>,
     failed_thumbs: HashSet<PathBuf>,
@@ -61,7 +103,7 @@ pub struct ImageCacheManager {
     generation: Arc<AtomicU64>,
     derive_thumbs: Arc<AtomicBool>,
     thumb_workers_started: bool,
-    full_queue: Arc<(Mutex<FullQueue>, Condvar)>,
+    full_queue: Arc<(Mutex<FullQueue>, Condvar, Condvar)>,
     thumb_queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
 
     done_full: Arc<Mutex<Vec<FullLoadResult>>>,
@@ -91,9 +133,11 @@ impl ImageCacheManager {
         let full_queue = Arc::new((
             Mutex::new(FullQueue {
                 tasks: Vec::new(),
-                executing_full: HashSet::new(),
+                executing_full: HashMap::new(),
+                active_target: None,
                 shutdown: false,
             }),
+            Condvar::new(),
             Condvar::new(),
         ));
         let thumb_queue = Arc::new((
@@ -108,8 +152,11 @@ impl ImageCacheManager {
         let done_thumb = Arc::new(Mutex::new(Vec::new()));
 
         let full_workers = thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(2, 4))
+            .map(|n| (n.get() / 2).clamp(2, 6))
             .unwrap_or(2);
+        // Reserve dedicated express lane worker(s) exclusively for active (priority 0) decodes
+        // so background prefetch tasks can NEVER starve the photo the user is currently viewing.
+        let express_workers = if full_workers >= 4 { 2 } else { 1 };
 
         for idx in 0..full_workers {
             let fq = full_queue.clone();
@@ -117,46 +164,61 @@ impl ImageCacheManager {
             let derive_flag = derive_thumbs.clone();
             let df = done_full.clone();
             let dt = done_thumb.clone();
+            let is_express = idx < express_workers;
             thread::Builder::new()
                 .name(format!("lumeview-decode-{idx}"))
                 .spawn(move || loop {
-                    let task = {
-                        let (lock, cv) = &*fq;
+                    let (task, is_active_target) = {
+                        let (lock, cv_express, cv_normal) = &*fq;
+                        let my_cv = if is_express { cv_express } else { cv_normal };
                         let mut guard = lock.lock();
                         loop {
                             if guard.shutdown {
                                 return;
                             }
-                            if !guard.tasks.is_empty() {
-                                // Pick highest priority (smallest number), preferring newest generation.
-                                let best_idx = guard
-                                    .tasks
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(_, t)| (t.priority, std::cmp::Reverse(t.generation)))
-                                    .map(|(i, _)| i)
-                                    .unwrap();
+                            let active = guard.active_target.as_deref();
+                            let best_idx = guard
+                                .tasks
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| {
+                                    !is_express
+                                        || t.priority == 0
+                                        || active == Some(t.path.as_path())
+                                })
+                                .min_by_key(|(_, t)| {
+                                    let is_cur = active == Some(t.path.as_path());
+                                    (!is_cur, t.priority, std::cmp::Reverse(t.generation))
+                                })
+                                .map(|(i, _)| i);
+                            if let Some(best_idx) = best_idx {
                                 let task = guard.tasks.swap_remove(best_idx);
-                                guard.executing_full.insert(task.path.clone());
-                                break task;
+                                let is_cur = guard.active_target.as_deref() == Some(task.path.as_path());
+                                push_executing(&mut guard, task.path.clone(), task.max_dim);
+                                break (task, is_cur);
                             }
-                            cv.wait(&mut guard);
+                            my_cv.wait(&mut guard);
                         }
                     };
 
-                    // Skip stale prefetch work immediately.
+                    // Skip superseded tasks immediately, but NEVER drop the currently active target.
                     let cur_gen = gen_ctr.load(Ordering::Relaxed);
-                    if task.priority > 0 && task.generation + 2 < cur_gen {
+                    let still_active = is_active_target
+                        || fq.0.lock().active_target.as_deref() == Some(task.path.as_path());
+                    if !still_active && task.generation + 1 < cur_gen {
+                        // Remove from `executing_full` BEFORE pushing to `done_full` so
+                        // `drain_completed_pinned` can never observe a finished item as still running.
+                        remove_executing(&mut fq.0.lock(), &task.path, task.max_dim);
                         df.lock().push(FullLoadResult {
                             path: task.path.clone(),
                             result: Err("__stale__".to_string()),
                             thumb: None,
                         });
-                        fq.0.lock().executing_full.remove(&task.path);
                         continue;
                     }
 
-                    let res = decode_full(&task.path).map_err(|e| format!("{e:#}"));
+                    let res = decode_full_with_max_dim(&task.path, task.max_dim)
+                        .map_err(|e| format!("{e:#}"));
                     // Deliver decoded full image to the UI thread IMMEDIATELY before any
                     // optional thumbnail resize/disk write (cuts 15-40ms latency on 33-60MP photos).
                     let decoded_for_thumb = if derive_flag.load(Ordering::Relaxed) {
@@ -164,15 +226,18 @@ impl ImageCacheManager {
                     } else {
                         None
                     };
+                    remove_executing(&mut fq.0.lock(), &task.path, task.max_dim);
                     df.lock().push(FullLoadResult {
                         path: task.path.clone(),
                         result: res,
                         thumb: None,
                     });
-                    fq.0.lock().executing_full.remove(&task.path);
 
+                    // Only derive thumbnails on decode workers when no further full-image decode is queued,
+                    // so rapid browsing never blocks full-res workers on 33–60MP thumbnail downscaling.
                     if let Some(decoded) = decoded_for_thumb {
-                        if !has_cached_thumb(&task.path, 128) {
+                        let queue_idle = fq.0.lock().tasks.is_empty();
+                        if queue_idle && !has_cached_thumb(&task.path, 128) {
                             if let Some(timg) = thumbnail_from_decoded(&decoded, 128) {
                                 store_cached_thumb(&task.path, 128, &timg);
                                 dt.lock().push(ThumbLoadResult {
@@ -191,7 +256,7 @@ impl ImageCacheManager {
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
             current_bytes: 0,
-            in_flight_full: HashSet::new(),
+            in_flight_full: HashMap::new(),
             thumbnails: HashMap::new(),
             failed_thumbs: HashSet::new(),
             thumb_order: VecDeque::new(),
@@ -291,6 +356,29 @@ impl ImageCacheManager {
         self.generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn set_active_target(&mut self, path: Option<&Path>) {
+        let (lock, cv_express, _) = &*self.full_queue;
+        let mut q = lock.lock();
+        q.active_target = path.map(Path::to_path_buf);
+        if let Some(target) = path {
+            if q.tasks.iter().any(|t| t.path.as_path() == target) {
+                cv_express.notify_one();
+            }
+        }
+    }
+
+    pub fn is_full_in_flight(&self, path: &Path) -> bool {
+        self.in_flight_full.contains_key(path)
+    }
+
+    pub fn is_full_in_flight_at_least(&self, path: &Path, min_dim: u32) -> bool {
+        self.in_flight_full.get(path).copied().unwrap_or(0) >= min_dim
+    }
+
     pub fn get(&mut self, path: &Path) -> Option<DecodedImage> {
         if let Some(img) = self.entries.get(path).cloned() {
             self.touch_lru(path);
@@ -317,47 +405,128 @@ impl ImageCacheManager {
     }
 
     pub fn request_full(&mut self, path: &Path, priority: u8, generation: u64) {
+        self.request_full_with_dim(path, priority, generation, MAX_DISPLAY_DIM);
+    }
+
+    pub fn request_full_with_dim(
+        &mut self,
+        path: &Path,
+        priority: u8,
+        generation: u64,
+        max_dim: u32,
+    ) {
         if is_supported_video(path) {
             return;
         }
-        if self.entries.contains_key(path) {
-            self.touch_lru(path);
-            return;
+        let target_dim = max_dim.clamp(256, MAX_DISPLAY_DIM);
+        if let Some(existing) = self.entries.get(path) {
+            if !existing.is_progressive_proxy || existing.width.max(existing.height) >= target_dim {
+                self.touch_lru(path);
+                return;
+            }
         }
-        if self.in_flight_full.contains(path) {
-            // Promote priority if it's already queued.
-            let mut q = self.full_queue.0.lock();
+        if let Some(&cur_dim) = self.in_flight_full.get(path) {
+            let (lock, cv_express, cv_normal) = &*self.full_queue;
+            let mut q = lock.lock();
             if let Some(t) = q.tasks.iter_mut().find(|t| t.path == path) {
+                let prev_prio = t.priority;
+                let prev_dim = t.max_dim;
                 t.priority = t.priority.min(priority);
                 t.generation = generation;
+                if target_dim > t.max_dim {
+                    t.max_dim = target_dim;
+                }
+                if target_dim > cur_dim {
+                    self.in_flight_full.insert(path.to_path_buf(), target_dim);
+                }
+                if priority == 0 && (prev_prio > 0 || target_dim > prev_dim) {
+                    cv_express.notify_all();
+                } else if target_dim > prev_dim {
+                    cv_normal.notify_one();
+                }
+                return;
+            }
+            if cur_dim >= target_dim {
+                return;
+            }
+            // Stage-1 proxy is currently decoding on a worker, but user just zoomed in:
+            // enqueue a Stage-2 full-resolution follow-up task.
+            self.in_flight_full.insert(path.to_path_buf(), target_dim);
+            q.tasks.push(FullTask {
+                path: path.to_path_buf(),
+                priority,
+                generation,
+                max_dim: target_dim,
+            });
+            if priority == 0 {
+                cv_express.notify_all();
+                cv_normal.notify_one();
+            } else {
+                cv_normal.notify_one();
             }
             return;
         }
-        self.in_flight_full.insert(path.to_path_buf());
-        let (lock, cv) = &*self.full_queue;
+        self.in_flight_full.insert(path.to_path_buf(), target_dim);
+        let (lock, cv_express, cv_normal) = &*self.full_queue;
         let mut q = lock.lock();
         q.tasks.push(FullTask {
             path: path.to_path_buf(),
             priority,
             generation,
+            max_dim: target_dim,
         });
-        cv.notify_one();
+        if priority == 0 {
+            cv_express.notify_all();
+            cv_normal.notify_one();
+        } else {
+            cv_normal.notify_one();
+        }
     }
 
     pub fn request_thumb(&mut self, path: &Path) {
-        self.request_thumb_inner(path);
+        self.request_thumb_inner(path, false);
+    }
+
+    /// Requests a thumbnail at the top of the LIFO thumb stack (moving it there if queued).
+    pub fn request_thumb_priority(&mut self, path: &Path) {
+        self.request_thumb_inner(path, true);
+    }
+
+    /// In minimal mode (no batch filmstrip scanning), opportunistically loads a thumbnail
+    /// strictly when a disk-cached QOI entry already exists.
+    pub fn request_cached_thumb_only(&mut self, path: &Path) {
+        if is_supported_video(path)
+            || self.thumbnails.contains_key(path)
+            || self.failed_thumbs.contains(path)
+            || self.in_flight_thumb.contains(path)
+        {
+            return;
+        }
+        if has_cached_thumb(path, 128) {
+            self.request_thumb_inner(path, true);
+        }
     }
 
     /// Queues a thumbnail strictly on the background pool without ever resizing full-res images on the UI thread.
     pub fn request_thumb_async_only(&mut self, path: &Path) {
-        self.request_thumb_inner(path);
+        self.request_thumb_inner(path, false);
     }
 
-    fn request_thumb_inner(&mut self, path: &Path) {
-        if self.thumbnails.contains_key(path)
-            || self.failed_thumbs.contains(path)
-            || self.in_flight_thumb.contains(path)
-        {
+    fn request_thumb_inner(&mut self, path: &Path, high_priority: bool) {
+        if self.thumbnails.contains_key(path) || self.failed_thumbs.contains(path) {
+            return;
+        }
+        if self.in_flight_thumb.contains(path) {
+            if high_priority {
+                let (lock, cv) = &*self.thumb_queue;
+                let mut q = lock.lock();
+                if let Some(pos) = q.paths.iter().position(|p| p.as_path() == path) {
+                    if let Some(item) = q.paths.remove(pos) {
+                        q.paths.push_back(item);
+                        cv.notify_one();
+                    }
+                }
+            }
             return;
         }
         if is_supported_video(path) && self.video_tools.lock().is_none() {
@@ -399,21 +568,31 @@ impl ImageCacheManager {
 
     pub fn clear_pending_prefetch(&mut self) {
         let mut q = self.full_queue.0.lock();
-        let mut kept = Vec::with_capacity(q.tasks.len());
+        let active = q.active_target.clone();
+        let mut kept = Vec::with_capacity(1);
         let mut dropped = Vec::new();
         for t in q.tasks.drain(..) {
-            if t.priority == 0 {
+            let keep = match active.as_deref() {
+                Some(target) => t.path.as_path() == target,
+                None => t.priority == 0,
+            };
+            if keep {
                 kept.push(t);
             } else {
                 dropped.push(t.path);
             }
         }
+        q.tasks = kept;
         for p in dropped {
-            if !q.executing_full.contains(&p) && !kept.iter().any(|t| t.path == p) {
-                self.in_flight_full.remove(&p);
+            match max_remaining_dim(&q, &p) {
+                Some(dim) => {
+                    self.in_flight_full.insert(p, dim);
+                }
+                None => {
+                    self.in_flight_full.remove(&p);
+                }
             }
         }
-        q.tasks = kept;
     }
 
     /// Drains completed decodes while protecting all paths in `pinned` from LRU eviction.
@@ -445,9 +624,31 @@ impl ImageCacheManager {
         let mut error: Option<(PathBuf, String)> = None;
 
         for item in full_batch {
-            self.in_flight_full.remove(&item.path);
+            let remaining_dim = {
+                let q = self.full_queue.0.lock();
+                max_remaining_dim(&q, &item.path)
+            };
+            match remaining_dim {
+                Some(dim) => {
+                    self.in_flight_full.insert(item.path.clone(), dim);
+                }
+                None => {
+                    self.in_flight_full.remove(&item.path);
+                }
+            }
             match item.result {
                 Ok(decoded) => {
+                    // Never downgrade an already-cached full-res entry or larger proxy with a smaller one.
+                    let keep_existing_full = self.entries.get(&item.path).is_some_and(|prev| {
+                        (!prev.is_progressive_proxy && decoded.is_progressive_proxy)
+                            || (prev.is_progressive_proxy
+                                && decoded.is_progressive_proxy
+                                && prev.width.max(prev.height) > decoded.width.max(decoded.height))
+                    });
+                    if keep_existing_full {
+                        evicted_candidates.push(decoded.render_image);
+                        continue;
+                    }
                     updated = true;
                     let sz = decoded.byte_size;
                     // Reuse worker-derived thumbnail with zero UI-thread resize or disk I/O.
@@ -514,10 +715,17 @@ impl ImageCacheManager {
             }
         }
 
-        let evicted = evicted_candidates
-            .into_iter()
-            .filter(|img| !Self::is_still_retained(&self.entries, &self.thumbnails, img))
-            .collect();
+        let evicted = if evicted_candidates.is_empty() {
+            Vec::new()
+        } else {
+            evicted_candidates
+                .into_iter()
+                .filter(|img| {
+                    Arc::strong_count(img) == 1
+                        || !Self::is_still_retained(&self.entries, &self.thumbnails, img)
+                })
+                .collect()
+        };
 
         (updated, evicted, error)
     }
@@ -548,9 +756,10 @@ impl ImageCacheManager {
 impl Drop for ImageCacheManager {
     fn drop(&mut self) {
         {
-            let (lock, cv) = &*self.full_queue;
+            let (lock, cv_express, cv_normal) = &*self.full_queue;
             lock.lock().shutdown = true;
-            cv.notify_all();
+            cv_express.notify_all();
+            cv_normal.notify_all();
         }
         {
             let (lock, cv) = &*self.thumb_queue;
@@ -567,28 +776,96 @@ mod tests {
     #[test]
     fn clear_pending_prefetch_releases_dropped_in_flight_paths() {
         let mut cache = ImageCacheManager::new_with_video(64, None);
+        let stale_active = PathBuf::from("nonexistent_stale_active.png");
         let active = PathBuf::from("nonexistent_active.png");
         let prefetch = PathBuf::from("nonexistent_prefetch.png");
-        // Seed queue directly with shutdown paused state avoided: insert under lock before workers spin.
+        // Seed queue directly under lock before workers spin.
         {
             let mut q = cache.full_queue.0.lock();
+            q.active_target = Some(active.clone());
+            q.tasks.push(FullTask {
+                path: stale_active.clone(),
+                priority: 0,
+                generation: 1,
+                max_dim: MAX_DISPLAY_DIM,
+            });
             q.tasks.push(FullTask {
                 path: active.clone(),
                 priority: 0,
-                generation: 1,
+                generation: 2,
+                max_dim: MAX_DISPLAY_DIM,
             });
             q.tasks.push(FullTask {
                 path: prefetch.clone(),
                 priority: 1,
-                generation: 1,
+                generation: 2,
+                max_dim: MAX_DISPLAY_DIM,
             });
         }
-        cache.in_flight_full.insert(active.clone());
-        cache.in_flight_full.insert(prefetch.clone());
+        cache.in_flight_full.insert(stale_active.clone(), MAX_DISPLAY_DIM);
+        cache.in_flight_full.insert(active.clone(), MAX_DISPLAY_DIM);
+        cache.in_flight_full.insert(prefetch.clone(), MAX_DISPLAY_DIM);
 
         cache.clear_pending_prefetch();
 
-        assert!(cache.in_flight_full.contains(&active));
-        assert!(!cache.in_flight_full.contains(&prefetch));
+        assert!(cache.in_flight_full.contains_key(&active));
+        assert!(!cache.in_flight_full.contains_key(&stale_active));
+        assert!(!cache.in_flight_full.contains_key(&prefetch));
+    }
+
+    #[test]
+    fn executing_full_refcount_tracks_concurrent_stage_dims() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        let p = PathBuf::from("concurrent_photo.jpg");
+        {
+            let mut q = cache.full_queue.0.lock();
+            push_executing(&mut q, p.clone(), 2560);
+            push_executing(&mut q, p.clone(), MAX_DISPLAY_DIM);
+            assert_eq!(max_remaining_dim(&q, &p), Some(MAX_DISPLAY_DIM));
+
+            // Stage-2 finishes first while Stage-1 is still running: must keep 2560 active.
+            remove_executing(&mut q, &p, MAX_DISPLAY_DIM);
+            assert_eq!(max_remaining_dim(&q, &p), Some(2560));
+
+            // Stage-1 exits next: key must disappear cleanly.
+            remove_executing(&mut q, &p, 2560);
+            assert_eq!(max_remaining_dim(&q, &p), None);
+            assert!(!q.executing_full.contains_key(&p));
+        }
+
+        // Prefetch dropped while a smaller Stage-1 decode executes must shrink `in_flight_full`.
+        {
+            let mut q = cache.full_queue.0.lock();
+            q.active_target = None;
+            push_executing(&mut q, p.clone(), 2560);
+            q.tasks.push(FullTask {
+                path: p.clone(),
+                priority: 1,
+                generation: 1,
+                max_dim: MAX_DISPLAY_DIM,
+            });
+        }
+        cache.in_flight_full.insert(p.clone(), MAX_DISPLAY_DIM);
+        cache.clear_pending_prefetch();
+        assert_eq!(cache.in_flight_full.get(&p).copied(), Some(2560));
+    }
+
+    #[test]
+    fn request_thumb_priority_moves_queued_path_to_lifo_top() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        let target = PathBuf::from("lifo_target.jpg");
+        let other = PathBuf::from("lifo_other.jpg");
+        cache.thumb_workers_started = true; // Keep queue frozen for deterministic inspection.
+        {
+            let mut q = cache.thumb_queue.0.lock();
+            q.paths.push_back(target.clone());
+            q.paths.push_back(other.clone());
+        }
+        cache.in_flight_thumb.insert(target.clone());
+        cache.in_flight_thumb.insert(other.clone());
+
+        cache.request_thumb_priority(&target);
+        let back = cache.thumb_queue.0.lock().paths.back().cloned();
+        assert_eq!(back.as_ref(), Some(&target));
     }
 }

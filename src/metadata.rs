@@ -118,6 +118,15 @@ pub fn read_exif_orientation(path: &Path) -> u32 {
         .unwrap_or(1)
 }
 
+/// Parses orientation, human-readable EXIF fields, and true sensor dimensions from an in-memory header slice.
+pub fn read_exif_summary_from_bytes(bytes: &[u8]) -> ExifSummary {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
+        return ExifSummary::default();
+    };
+    parse_exif_summary_from_exif(&exif)
+}
+
 /// Parses orientation, human-readable EXIF fields, and true sensor dimensions in a single file open.
 pub fn read_exif_summary(path: &Path) -> ExifSummary {
     let Ok(file) = File::open(path) else {
@@ -127,7 +136,10 @@ pub fn read_exif_summary(path: &Path) -> ExifSummary {
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
         return ExifSummary::default();
     };
+    parse_exif_summary_from_exif(&exif)
+}
 
+fn parse_exif_summary_from_exif(exif: &exif::Exif) -> ExifSummary {
     let orientation = exif
         .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|f| f.value.get_uint(0))
@@ -182,7 +194,7 @@ pub fn read_exif_summary(path: &Path) -> ExifSummary {
         if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
             let val = field
                 .display_value()
-                .with_unit(&exif)
+                .with_unit(exif)
                 .to_string()
                 .trim()
                 .trim_matches('"')
