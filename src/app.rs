@@ -294,6 +294,12 @@ pub struct LumeView {
     pub show_sort_menu: bool,
     pub show_video_enhance_menu: bool,
     pub context_menu_pos: Option<(f32, f32)>,
+    pub ctx_menu_expanded: bool,
+    dir_watcher: Option<crate::dir_watch::DirWatcher>,
+    dir_watch_seen_seq: u64,
+    dir_watch_pending_since: Option<Instant>,
+    dir_watch_task_running: bool,
+    dir_watch_gen: u64,
     pub file_assoc_registered: bool,
     pub file_assoc_busy: bool,
     pub file_assoc_probing: bool,
@@ -500,6 +506,12 @@ impl LumeView {
             show_sort_menu: false,
             show_video_enhance_menu: false,
             context_menu_pos: None,
+            ctx_menu_expanded: false,
+            dir_watcher: None,
+            dir_watch_seen_seq: 0,
+            dir_watch_pending_since: None,
+            dir_watch_task_running: false,
+            dir_watch_gen: 0,
             file_assoc_registered: false,
             file_assoc_busy: false,
             file_assoc_probing: false,
@@ -1235,6 +1247,7 @@ impl LumeView {
         self.scan_seq = self.scan_seq.wrapping_add(1);
         let seq = self.scan_seq;
         self.scanning_dir = true;
+        self.sync_dir_watcher(dir.clone(), window, cx);
         if clear_while_loading {
             self.folder_empty_message = None;
         }
@@ -1294,6 +1307,145 @@ impl LumeView {
         cx.notify();
     }
 
+    fn sync_dir_watcher(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dir_watcher.as_ref().is_some_and(|w| w.dir() == dir.as_path()) {
+            return;
+        }
+        self.dir_watcher = crate::dir_watch::DirWatcher::start(dir);
+        self.dir_watch_seen_seq = 0;
+        self.dir_watch_pending_since = None;
+        self.dir_watch_gen = self.dir_watch_gen.wrapping_add(1);
+
+        if self.dir_watcher.is_none() || self.dir_watch_task_running {
+            return;
+        }
+        self.dir_watch_task_running = true;
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let mut keep_going = false;
+                let res = weak_win.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        let Some(watcher) = this.dir_watcher.as_ref() else {
+                            this.dir_watch_task_running = false;
+                            return;
+                        };
+                        keep_going = true;
+                        let watch_dir = watcher.dir().to_path_buf();
+                        let seq = watcher.change_seq();
+                        if this.current_dir.as_deref() != Some(watch_dir.as_path()) {
+                            return;
+                        }
+                        if this.ole_drag_in_progress || this.rename_active || this.scanning_dir {
+                            return;
+                        }
+                        if seq != this.dir_watch_seen_seq {
+                            this.dir_watch_seen_seq = seq;
+                            this.dir_watch_pending_since = Some(Instant::now());
+                            return;
+                        }
+                        if this
+                            .dir_watch_pending_since
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))
+                        {
+                            this.dir_watch_pending_since = None;
+                            this.refresh_directory_live_async(watch_dir, window, cx);
+                        }
+                    });
+                });
+                if res.is_err() || !keep_going {
+                    let _ = this.update(cx, |this, _| {
+                        this.dir_watch_task_running = false;
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_directory_live_async(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scanning_dir || self.current_dir.as_deref() != Some(dir.as_path()) {
+            return;
+        }
+        let expected_scan_seq = self.scan_seq;
+        let sort_by = self.config.sort_by;
+        let sort_desc = self.config.sort_desc;
+        let scan_dir = dir.clone();
+        let weak_win = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { scan_directory(&scan_dir, sort_by, sort_desc) })
+                .await;
+            let _ = weak_win.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.scan_seq != expected_scan_seq
+                        || this.scanning_dir
+                        || this.current_dir.as_deref() != Some(dir.as_path())
+                    {
+                        return;
+                    }
+                    if entries_signature_eq(&this.all_entries, &scanned) {
+                        return;
+                    }
+                    let keep_path = this.current_entry().map(|e| e.path.clone());
+                    let already_loaded_same = keep_path.as_deref().is_some_and(|p| {
+                        this.current_entry().is_some_and(|e| e.path.as_path() == p)
+                            && (this.active_image.is_some()
+                                || this.active_video.is_some()
+                                || this.loading_active)
+                    });
+                    let compare_missing = this.compare_active
+                        && this.compare_selection.paths().iter().any(|cp| {
+                            !scanned.iter().any(|e| &e.path == cp)
+                        });
+                    this.all_entries = scanned;
+                    this.ext_summary = summarize_extensions(&this.all_entries);
+                    this.refresh_fav_count();
+                    if already_loaded_same && !this.compare_active {
+                        this.entries = this.compute_filtered_entries();
+                        if !this.gallery_selection.is_empty() {
+                            let visible_set: HashSet<&Path> =
+                                this.entries.iter().map(|e| e.path.as_path()).collect();
+                            this.gallery_selection
+                                .retain(|p| visible_set.contains(p.as_path()));
+                        }
+                        if let Some(ref kp) = keep_path {
+                            if let Some(idx) = this.entries.iter().position(|e| &e.path == kp) {
+                                this.current_index = Some(idx);
+                                if !this.minimal_mode {
+                                    this.request_visible_thumbs(idx);
+                                    this.center_gallery_on(idx);
+                                    let gen_id = this.cache.bump_generation();
+                                    this.schedule_prefetch(idx, gen_id);
+                                    this.ensure_poll_loop(window, cx);
+                                }
+                                this.update_window_title(window);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                    this.apply_entries_filter(keep_path, window, cx);
+                    if compare_missing {
+                        this.compare_sync_resources(window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     pub fn effective_show_raw(&self) -> bool {
         self.config.show_raw || self.session_allow_raw
     }
@@ -1326,14 +1478,21 @@ impl LumeView {
         self.show_filter_overflow = false;
         self.show_sort_menu = false;
         self.show_video_enhance_menu = false;
+        self.ctx_menu_expanded = false;
         self.context_menu_pos = Some(pos);
         cx.notify();
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.ctx_menu_expanded = false;
         if self.context_menu_pos.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub fn toggle_ctx_menu_expanded(&mut self, cx: &mut Context<Self>) {
+        self.ctx_menu_expanded = !self.ctx_menu_expanded;
+        cx.notify();
     }
 
     fn compute_filtered_entries(&self) -> Vec<ImageEntry> {
@@ -6064,6 +6223,59 @@ impl LumeView {
         }
     }
 
+    /// Launches the native Windows "Open With" dialog for the active media file on a
+    /// background STA thread so GPUI's UI thread never stalls.
+    pub fn open_with_current(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { file_assoc::open_with_dialog(&path) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |t, cx| {
+                    t.show_toast(format!("{e}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_current_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_tree.refresh();
+        if self.compare_active {
+            self.release_all_compare_resources(window, cx);
+            let sel_paths: Vec<PathBuf> = self.compare_selection.paths().to_vec();
+            for p in sel_paths {
+                let dropped = self.cache.remove_path(&p);
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+            }
+        }
+        if let Some(dir) = self.current_dir.clone() {
+            let cur_path = self.current_entry().map(|e| e.path.clone());
+            if let Some(p) = cur_path.clone() {
+                if self
+                    .active_video
+                    .as_ref()
+                    .is_some_and(|v| v.path() == p.as_path())
+                {
+                    self.clear_active_video(window, cx);
+                }
+                let dropped = self.cache.remove_path(&p);
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+            }
+            self.load_directory_async(dir, cur_path, false, window, cx);
+            self.show_toast("已刷新", cx);
+            cx.notify();
+        }
+    }
+
     pub fn delete_current_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.compare_active {
             self.show_toast("对比模式下请先退出对比 (C) 再删除文件", cx);
@@ -6314,6 +6526,10 @@ impl LumeView {
             _ if self.show_settings || self.show_help => {
                 return;
             }
+            "o" if ctrl && alt && !shift => {
+                self.open_with_current(cx);
+                return;
+            }
             "o" if ctrl && shift && !alt => {
                 self.open_folder_dialog(window, cx);
                 return;
@@ -6410,32 +6626,7 @@ impl LumeView {
                 return;
             }
             "f5" if plain => {
-                self.folder_tree.refresh();
-                if self.compare_active {
-                    self.release_all_compare_resources(window, cx);
-                    let sel_paths: Vec<PathBuf> = self.compare_selection.paths().to_vec();
-                    for p in sel_paths {
-                        let dropped = self.cache.remove_path(&p);
-                        for img in dropped {
-                            cx.drop_image(img, Some(window));
-                        }
-                    }
-                }
-                if let Some(dir) = self.current_dir.clone() {
-                    let cur_path = self.current_entry().map(|e| e.path.clone());
-                    if let Some(p) = cur_path.clone() {
-                        if self.active_video.as_ref().is_some_and(|v| v.path() == p.as_path()) {
-                            self.clear_active_video(window, cx);
-                        }
-                        let dropped = self.cache.remove_path(&p);
-                        for img in dropped {
-                            cx.drop_image(img, Some(window));
-                        }
-                    }
-                    self.load_directory_async(dir, cur_path, false, window, cx);
-                    self.show_toast("已刷新", cx);
-                    cx.notify();
-                }
+                self.refresh_current_dir(window, cx);
                 return;
             }
             _ => {}
@@ -6767,8 +6958,19 @@ impl LumeView {
 
 impl Drop for LumeView {
     fn drop(&mut self) {
+        self.dir_watcher = None;
         self.flush_window_bounds();
     }
+}
+
+fn entries_signature_eq(a: &[ImageEntry], b: &[ImageEntry]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.path == y.path
+                && x.size_bytes == y.size_bytes
+                && x.modified == y.modified
+                && x.companion_raw == y.companion_raw
+        })
 }
 
 fn load_app_icon() -> Option<Arc<RenderImage>> {

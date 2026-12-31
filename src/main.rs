@@ -6,6 +6,7 @@ mod compare;
 mod config;
 mod culling;
 mod decoder;
+mod dir_watch;
 mod drag_out;
 mod file_assoc;
 mod folder;

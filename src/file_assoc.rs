@@ -13,6 +13,7 @@
 use crate::folder::{RAW_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[cfg(windows)]
 const PROG_ID_IMAGE: &str = "LumeView.Image";
@@ -137,6 +138,7 @@ mod win_reg {
     use anyhow::{Result, anyhow};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::ptr::{null, null_mut};
 
     pub type HKEY = isize;
@@ -222,6 +224,15 @@ mod win_reg {
         ) -> isize;
 
         fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+
+        fn SHOpenWithDialog(hwnd_parent: isize, poainfo: *const OpenAsInfo) -> i32;
+    }
+
+    #[repr(C)]
+    struct OpenAsInfo {
+        pcsz_file: *const u16,
+        pcsz_class: *const u16,
+        oaif_in_flags: u32,
     }
 
     #[link(name = "shlwapi")]
@@ -419,6 +430,36 @@ mod win_reg {
             return Err(anyhow!("ShellExecuteW 打开系统设置失败 (代码 {rc})"));
         }
         Ok(())
+    }
+
+    /// Opens the native Windows "Open With" dialog for `path` and executes the chosen app.
+    /// Returns `Ok(false)` when the user cancels the dialog.
+    pub fn shell_open_with_dialog(path: &Path) -> Result<bool> {
+        const OAIF_ALLOW_REGISTRATION: u32 = 0x0000_0001;
+        const OAIF_EXEC: u32 = 0x0000_0004;
+        const HRESULT_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+
+        let co_hr = unsafe {
+            CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        let need_uninit = co_hr == 0 || co_hr == 1;
+        let file_w = to_wide(&path.to_string_lossy());
+        let info = OpenAsInfo {
+            pcsz_file: file_w.as_ptr(),
+            pcsz_class: null(),
+            oaif_in_flags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+        };
+        let hr = unsafe { SHOpenWithDialog(0, &info) };
+        if need_uninit {
+            unsafe { CoUninitialize() };
+        }
+        if hr == 0 {
+            Ok(true)
+        } else if hr == HRESULT_CANCELLED {
+            Ok(false)
+        } else {
+            Err(anyhow!("唤起系统「打开方式」失败 (HRESULT {hr:#010x})"))
+        }
     }
 
     pub fn set_app_user_model_id(id: &str) {
@@ -757,6 +798,19 @@ pub fn unregister_context_menu() -> Result<()> {
 #[cfg(not(windows))]
 pub fn unregister_context_menu() -> Result<()> {
     Err(anyhow!("右键菜单集成目前仅支持 Windows"))
+}
+
+/// Opens the native Windows "Open With" dialog for `path`.
+/// Safe to invoke from a background worker thread; returns `Ok(false)` if cancelled.
+#[cfg(windows)]
+pub fn open_with_dialog(path: &Path) -> Result<bool> {
+    win_reg::shell_open_with_dialog(path)
+}
+
+#[cfg(not(windows))]
+pub fn open_with_dialog(path: &Path) -> Result<bool> {
+    let _ = path;
+    Err(anyhow!("系统「打开方式」目前仅支持 Windows"))
 }
 
 /// Queries live Windows default-app ownership for each curated format in the active presets.

@@ -1176,11 +1176,6 @@ enum ToolbarAction {
     TogglePlay { is_video: bool },
     RotateCcw,
     RotateCw,
-    FlipH,
-    FlipV,
-    CycleChecker,
-    ToggleGrayscale,
-    ToggleColorPicker,
     ToggleSlideshow,
     SaveAs,
     CopyImage,
@@ -1202,11 +1197,6 @@ impl ToolbarAction {
             }
             Self::RotateCcw => t.rotate_ccw(w, cx),
             Self::RotateCw => t.rotate_cw(w, cx),
-            Self::FlipH => t.flip_h(w, cx),
-            Self::FlipV => t.flip_v(w, cx),
-            Self::CycleChecker => t.cycle_checker(cx),
-            Self::ToggleGrayscale => t.toggle_grayscale(cx),
-            Self::ToggleColorPicker => t.toggle_color_picker(cx),
             Self::ToggleSlideshow => t.toggle_slideshow(w, cx),
             Self::SaveAs => t.save_as_dialog(w, cx),
             Self::CopyImage => t.copy_image_to_clipboard(cx),
@@ -1304,7 +1294,6 @@ fn compute_toolbar_overflow(
         });
     }
 
-    let checker_lbl = this.config.checker.label();
     items.extend([
         ToolbarOverflowItem {
             id: "tb-rotl",
@@ -1327,62 +1316,12 @@ fn compute_toolbar_overflow(
             action: ToolbarAction::RotateCw,
         },
         ToolbarOverflowItem {
-            id: "tb-fliph",
-            label: "水平".into(),
-            active: this.transform.flip_h,
-            enabled: has_img && !this.compare_active,
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("水平"),
-            action: ToolbarAction::FlipH,
-        },
-        ToolbarOverflowItem {
-            id: "tb-flipv",
-            label: "垂直".into(),
-            active: this.transform.flip_v,
-            enabled: has_img && !this.compare_active,
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("垂直"),
-            action: ToolbarAction::FlipV,
-        },
-        ToolbarOverflowItem {
-            id: "tb-checker",
-            label: checker_lbl.into(),
-            active: this.config.checker != CheckerMode::None,
-            enabled: true,
-            accent: None,
-            sep_before: true,
-            est_w: estimate_btn_width(checker_lbl),
-            action: ToolbarAction::CycleChecker,
-        },
-        ToolbarOverflowItem {
-            id: "tb-gray",
-            label: "灰度".into(),
-            active: this.grayscale,
-            enabled: has_media || this.compare_active,
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("灰度"),
-            action: ToolbarAction::ToggleGrayscale,
-        },
-        ToolbarOverflowItem {
-            id: "tb-pick",
-            label: "取色".into(),
-            active: this.color_picker_active,
-            enabled: has_media && !this.compare_active,
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("取色"),
-            action: ToolbarAction::ToggleColorPicker,
-        },
-        ToolbarOverflowItem {
             id: "tb-slide",
             label: "幻灯".into(),
             active: this.slideshow_active,
             enabled: this.entries.len() > 1 && !this.compare_active,
             accent: None,
-            sep_before: false,
+            sep_before: true,
             est_w: estimate_btn_width("幻灯"),
             action: ToolbarAction::ToggleSlideshow,
         },
@@ -8971,7 +8910,9 @@ fn render_help_overlay(
         ("E", "极简模式 ↔ 专业模式"),
         ("T / F / I / H / F11", "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏"),
         ("Ctrl+O / Ctrl+Shift+O / Ctrl+S", "打开文件 / 打开文件夹 / 另存为"),
+        ("Ctrl+Alt+O", "唤起系统「打开方式」选择其他软件打开"),
         ("Ctrl+C / Ctrl+Shift+C / Ctrl+E", "复制图片 / 复制路径 / 资源管理器定位"),
+        ("画布右键菜单", "打开方式、翻转/透明背景/灰度/取色等低频工具均收至右键"),
         ("Delete / F5 / F1 / ?", "移至回收站 / 刷新 / 帮助"),
     ];
 
@@ -9100,10 +9041,10 @@ fn render_context_menu(
     p: Palette,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    const MENU_W: f32 = 204.0;
-    const MENU_EST_H: f32 = 340.0;
+    const MENU_W: f32 = 224.0;
+    let menu_est_h: f32 = if this.ctx_menu_expanded { 480.0 } else { 376.0 };
     let left = pos.0.clamp(8.0, (win_w - MENU_W - 8.0).max(8.0));
-    let top = pos.1.clamp(8.0, (win_h - MENU_EST_H - 8.0).max(8.0));
+    let top = pos.1.clamp(8.0, (win_h - menu_est_h - 8.0).max(8.0));
     let is_fav = this
         .current_entry()
         .is_some_and(|e| this.is_favorite_entry(e));
@@ -9111,16 +9052,26 @@ fn render_context_menu(
         .current_entry()
         .is_some_and(|e| this.compare_selection.contains(&e.path));
     let is_video = this.is_active_video();
+    let has_entry = this.current_entry().is_some();
+    let checker_lbl = format!(
+        "透明背景 · {}",
+        match this.config.checker {
+            CheckerMode::None => "无",
+            CheckerMode::Dark => "深色",
+            CheckerMode::Light => "浅色",
+        }
+    );
 
     let item = |id: &'static str,
-                label: &'static str,
+                label: String,
                 hint: &'static str,
                 danger: bool,
+                active: bool,
                 on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>| {
         div()
             .id(id)
             .w_full()
-            .h(px(28.0))
+            .h(px(26.0))
             .px(px(10.0))
             .rounded(px(5.0))
             .flex()
@@ -9128,14 +9079,20 @@ fn render_context_menu(
             .items_center()
             .justify_between()
             .text_xs()
-            .text_color(if danger { p.danger_hover } else { p.text })
+            .text_color(if danger {
+                p.danger_hover
+            } else if active {
+                p.accent
+            } else {
+                p.text
+            })
             .cursor_pointer()
             .hover(move |s| s.bg(p.surface_hover))
             .on_click(move |e, w, cx| {
                 cx.stop_propagation();
                 on_click(e, w, cx);
             })
-            .child(label)
+            .child(if active { format!("✓ {label}") } else { label })
             .child(div().text_color(p.text_dim).child(hint))
     };
 
@@ -9178,22 +9135,53 @@ fn render_context_menu(
                 .child(item(
                     "ctx-toggle-mode",
                     if this.minimal_mode {
-                        "切换到专业模式"
+                        "切换到专业模式".into()
                     } else {
-                        "切换到极简模式"
+                        "切换到极简模式".into()
                     },
                     "E",
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, w, cx| {
                         t.close_context_menu(cx);
                         t.toggle_minimal_mode(w, cx);
                     })),
                 ))
+                .when(has_entry, |el| {
+                    el.child(divider())
+                        .child(item(
+                            "ctx-open-with",
+                            "打开方式…".into(),
+                            "Ctrl+Alt+O",
+                            false,
+                            false,
+                            Box::new(cx.listener(|t, _, _, cx| {
+                                t.close_context_menu(cx);
+                                t.open_with_current(cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-reveal",
+                            "资源管理器定位".into(),
+                            "Ctrl+E",
+                            false,
+                            false,
+                            Box::new(cx.listener(|t, _, _, cx| {
+                                t.close_context_menu(cx);
+                                t.reveal_current(cx);
+                            })),
+                        ))
+                })
                 .child(divider())
                 .child(item(
                     "ctx-fav",
-                    if is_fav { "★ 取消收藏" } else { "☆ 加入收藏" },
+                    if is_fav {
+                        "★ 取消收藏".into()
+                    } else {
+                        "☆ 加入收藏".into()
+                    },
                     "Q",
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, w, cx| {
                         t.close_context_menu(cx);
@@ -9202,8 +9190,13 @@ fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-cmp-add",
-                    if in_cmp { "移出对比选区" } else { "加入对比选区" },
+                    if in_cmp {
+                        "移出对比选区".into()
+                    } else {
+                        "加入对比选区".into()
+                    },
                     "X",
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, w, cx| {
                         t.close_context_menu(cx);
@@ -9212,8 +9205,9 @@ fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-cmp-mode",
-                    "开启对比模式",
+                    "开启对比模式".into(),
                     "C",
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, w, cx| {
                         t.close_context_menu(cx);
@@ -9221,10 +9215,46 @@ fn render_context_menu(
                     })),
                 ))
                 .child(divider())
+                .when(!is_video, |el| {
+                    el.child(item(
+                        "ctx-copy-img",
+                        "复制图片".into(),
+                        "Ctrl+C",
+                        false,
+                        false,
+                        Box::new(cx.listener(|t, _, _, cx| {
+                            t.close_context_menu(cx);
+                            t.copy_image_to_clipboard(cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-save",
+                        "另存为…".into(),
+                        "Ctrl+S",
+                        false,
+                        false,
+                        Box::new(cx.listener(|t, _, w, cx| {
+                            t.close_context_menu(cx);
+                            t.save_as_dialog(w, cx);
+                        })),
+                    ))
+                })
+                .child(item(
+                    "ctx-copy-path",
+                    "复制文件路径".into(),
+                    "Ctrl+Shift+C",
+                    false,
+                    false,
+                    Box::new(cx.listener(|t, _, _, cx| {
+                        t.close_context_menu(cx);
+                        t.copy_path_to_clipboard(cx);
+                    })),
+                ))
                 .child(item(
                     "ctx-arch",
-                    "快捷归档 (1–9)",
+                    "快捷归档 (1–9)".into(),
                     "V",
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, _, cx| {
                         t.close_context_menu(cx);
@@ -9233,65 +9263,33 @@ fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-rename",
-                    "重命名文件",
+                    "重命名文件".into(),
                     "F2",
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, _, cx| {
                         t.close_context_menu(cx);
                         t.open_rename_dialog(cx);
                     })),
                 ))
-                .when(!is_video, |el| {
-                    el.child(item(
-                        "ctx-save",
-                        "另存为…",
-                        "Ctrl+S",
-                        false,
-                        Box::new(cx.listener(|t, _, w, cx| {
-                            t.close_context_menu(cx);
-                            t.save_as_dialog(w, cx);
-                        })),
-                    ))
-                })
                 .child(divider())
-                .when(!is_video, |el| {
-                    el.child(item(
-                        "ctx-copy-img",
-                        "复制图片",
-                        "Ctrl+C",
-                        false,
-                        Box::new(cx.listener(|t, _, _, cx| {
-                            t.close_context_menu(cx);
-                            t.copy_image_to_clipboard(cx);
-                        })),
-                    ))
-                })
                 .child(item(
-                    "ctx-copy-path",
-                    "复制文件路径",
-                    "Ctrl+Shift+C",
+                    "ctx-more-toggle",
+                    "视图与工具".into(),
+                    if this.ctx_menu_expanded { "▾" } else { "▸" },
+                    false,
                     false,
                     Box::new(cx.listener(|t, _, _, cx| {
-                        t.close_context_menu(cx);
-                        t.copy_path_to_clipboard(cx);
+                        t.toggle_ctx_menu_expanded(cx);
                     })),
                 ))
-                .child(item(
-                    "ctx-reveal",
-                    "资源管理器定位",
-                    "Ctrl+E",
-                    false,
-                    Box::new(cx.listener(|t, _, _, cx| {
-                        t.close_context_menu(cx);
-                        t.reveal_current(cx);
-                    })),
-                ))
-                .when(!is_video, |el| {
-                    el.child(divider())
-                        .child(item(
+                .when(this.ctx_menu_expanded, |el| {
+                    el.when(!is_video, |el| {
+                        el.child(item(
                             "ctx-rot",
-                            "顺时针旋转 90°",
+                            "顺时针旋转 90°".into(),
                             "R",
+                            false,
                             false,
                             Box::new(cx.listener(|t, _, w, cx| {
                                 t.close_context_menu(cx);
@@ -9299,22 +9297,115 @@ fn render_context_menu(
                             })),
                         ))
                         .child(item(
+                            "ctx-rot-ccw",
+                            "逆时针旋转 90°".into(),
+                            "L",
+                            false,
+                            false,
+                            Box::new(cx.listener(|t, _, w, cx| {
+                                t.close_context_menu(cx);
+                                t.rotate_ccw(w, cx);
+                            })),
+                        ))
+                        .child(item(
                             "ctx-fliph",
-                            "水平翻转",
+                            "水平翻转".into(),
                             "Shift+H",
                             false,
+                            this.transform.flip_h,
                             Box::new(cx.listener(|t, _, w, cx| {
                                 t.close_context_menu(cx);
                                 t.flip_h(w, cx);
                             })),
                         ))
+                        .child(item(
+                            "ctx-flipv",
+                            "垂直翻转".into(),
+                            "Shift+V",
+                            false,
+                            this.transform.flip_v,
+                            Box::new(cx.listener(|t, _, w, cx| {
+                                t.close_context_menu(cx);
+                                t.flip_v(w, cx);
+                            })),
+                        ))
+                    })
+                    .child(item(
+                        "ctx-checker",
+                        checker_lbl,
+                        "B",
+                        false,
+                        this.config.checker != CheckerMode::None,
+                        Box::new(cx.listener(|t, _, _, cx| {
+                            t.close_context_menu(cx);
+                            t.cycle_checker(cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-gray",
+                        "灰度预览".into(),
+                        "G",
+                        false,
+                        this.grayscale,
+                        Box::new(cx.listener(|t, _, _, cx| {
+                            t.close_context_menu(cx);
+                            t.toggle_grayscale(cx);
+                        })),
+                    ))
+                    .when(!is_video, |el| {
+                        el.child(item(
+                            "ctx-pick",
+                            "取色器".into(),
+                            "K",
+                            false,
+                            this.color_picker_active,
+                            Box::new(cx.listener(|t, _, _, cx| {
+                                t.close_context_menu(cx);
+                                t.toggle_color_picker(cx);
+                            })),
+                        ))
+                    })
+                    .child(item(
+                        "ctx-zlock",
+                        "锁定缩放".into(),
+                        "Z",
+                        false,
+                        this.config.lock_zoom,
+                        Box::new(cx.listener(|t, _, _, cx| {
+                            t.close_context_menu(cx);
+                            t.toggle_lock_zoom(cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-slide",
+                        "幻灯片".into(),
+                        "S",
+                        false,
+                        this.slideshow_active,
+                        Box::new(cx.listener(|t, _, w, cx| {
+                            t.close_context_menu(cx);
+                            t.toggle_slideshow(w, cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-refresh",
+                        "刷新目录".into(),
+                        "F5",
+                        false,
+                        false,
+                        Box::new(cx.listener(|t, _, w, cx| {
+                            t.close_context_menu(cx);
+                            t.refresh_current_dir(w, cx);
+                        })),
+                    ))
                 })
                 .child(divider())
                 .child(item(
                     "ctx-del",
-                    "移至回收站",
+                    "移至回收站".into(),
                     "Del",
                     true,
+                    false,
                     Box::new(cx.listener(|t, _, w, cx| {
                         t.close_context_menu(cx);
                         t.delete_current_to_trash(w, cx);
