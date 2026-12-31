@@ -445,6 +445,24 @@ pub(super) fn render_color_picker_hud(
         .child(content)
 }
 
+pub(super) fn render_zoom_hud(msg: String, p: Palette, liquid_glass: bool) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            glass_panel_surface(div(), p, liquid_glass, 999.0, false, true)
+                .px(px(16.0))
+                .py(px(7.0))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(msg),
+        )
+}
+
 pub(super) fn render_toast(
     msg: String,
     bottom_px: f32,

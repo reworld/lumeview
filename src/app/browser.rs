@@ -226,6 +226,9 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         self.current_dir = Some(dir.clone());
+        if self.config.record_recent_dir(&dir) {
+            self.config.save();
+        }
         self.ext_filter = None;
         self.load_directory_async(dir, None, true, window, cx);
     }

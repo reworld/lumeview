@@ -1,5 +1,15 @@
-use gpui::{Rgba, rgb, rgba};
+use gpui::{BoxShadow, Rgba, point, px, rgb, rgba};
 use serde::{Deserialize, Serialize};
+
+/// Unified corner-radius design tokens across LumeView UI surfaces.
+#[allow(dead_code)]
+pub const RADIUS_XS: f32 = 4.0;
+#[allow(dead_code)]
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 10.0;
+pub const RADIUS_LG: f32 = 14.0;
+#[allow(dead_code)]
+pub const RADIUS_PILL: f32 = 999.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
@@ -61,7 +71,12 @@ pub struct Palette {
     pub surface: Rgba,
     pub surface_hover: Rgba,
     pub surface_active: Rgba,
+    pub surface_well: Rgba,
+    pub surface_pressed: Rgba,
     pub border: Rgba,
+    pub border_subtle: Rgba,
+    pub border_strong: Rgba,
+    pub top_highlight: Rgba,
     pub text: Rgba,
     pub text_muted: Rgba,
     pub text_dim: Rgba,
@@ -87,6 +102,107 @@ pub struct Palette {
 }
 
 impl Palette {
+    fn is_light(&self) -> bool {
+        self.canvas_bg.r > 0.5 && self.canvas_bg.g > 0.5
+    }
+
+    /// 1px inset top specular rim highlight for machined button and card surfaces (zero CPU cost).
+    pub fn top_rim_shadow(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.top_highlight.into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: true,
+        }]
+    }
+
+    /// Subtle inner top shadow for recessed segmented wells and pressed button states.
+    pub fn recessed_shadow(&self) -> Vec<BoxShadow> {
+        let col = if self.is_light() {
+            rgba(0x00000018)
+        } else {
+            rgba(0x00000048)
+        };
+        vec![BoxShadow {
+            color: col.into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+            inset: true,
+        }]
+    }
+
+    /// Tactile primary CTA shadow: crisp 1px top highlight combined with a soft grounding drop shadow.
+    pub fn primary_btn_shadow(&self) -> Vec<BoxShadow> {
+        let drop = if self.is_light() {
+            rgba(0x00000022)
+        } else {
+            rgba(0x00000044)
+        };
+        vec![
+            BoxShadow {
+                color: rgba(0xffffff42).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+            BoxShadow {
+                color: drop.into(),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Subtle multi-layer elevation shadow for floating bars, menus, toasts, and modal dialogs.
+    pub fn elevation_shadow(&self, strong: bool) -> Vec<BoxShadow> {
+        let is_light = self.is_light();
+        let (a1, a2) = match (is_light, strong) {
+            (true, true) => (0x24u32, 0x12u32),
+            (true, false) => (0x18u32, 0x0cu32),
+            (false, true) => (0x66u32, 0x33u32),
+            (false, false) => (0x48u32, 0x24u32),
+        };
+        let (y1, blur1, y2, blur2) = if strong {
+            (10.0, 28.0, 2.0, 8.0)
+        } else {
+            (4.0, 14.0, 1.0, 4.0)
+        };
+        vec![
+            BoxShadow {
+                color: rgba(a1).into(),
+                offset: point(px(0.0), px(y1)),
+                blur_radius: px(blur1),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(a2).into(),
+                offset: point(px(0.0), px(y2)),
+                blur_radius: px(blur2),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Combined drop elevation + 1px inset top specular highlight for floating bars and panels.
+    pub fn surface_shadow(&self, strong: bool) -> Vec<BoxShadow> {
+        let mut shadows = self.elevation_shadow(strong);
+        shadows.push(BoxShadow {
+            color: self.top_highlight.into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: true,
+        });
+        shadows
+    }
+
     /// Builds the opaque high-contrast flat chrome palette for the given theme and checker.
     pub fn for_theme(theme: ThemeMode, checker: CheckerMode) -> Self {
         let (checker_a, checker_b) = match checker {
@@ -107,7 +223,12 @@ impl Palette {
                 surface: rgb(0x252834),
                 surface_hover: rgb(0x303444),
                 surface_active: rgb(0x1c3e54),
+                surface_well: rgb(0x101117),
+                surface_pressed: rgb(0x1d202b),
                 border: rgb(0x303444),
+                border_subtle: rgba(0xffffff12),
+                border_strong: rgba(0xffffff22),
+                top_highlight: rgba(0xffffff16),
                 text: rgb(0xf1f5f9),
                 text_muted: rgb(0xa8b1c0),
                 text_dim: rgb(0x94a0b2),
@@ -134,7 +255,12 @@ impl Palette {
                 surface: rgb(0x18191e),
                 surface_hover: rgb(0x24262e),
                 surface_active: rgb(0x113245),
+                surface_well: rgb(0x040406),
+                surface_pressed: rgb(0x111217),
                 border: rgb(0x2d303b),
+                border_subtle: rgba(0xffffff16),
+                border_strong: rgba(0xffffff26),
+                top_highlight: rgba(0xffffff1c),
                 text: rgb(0xf8fafc),
                 text_muted: rgb(0xa1a8b5),
                 text_dim: rgb(0x8f99aa),
@@ -161,7 +287,12 @@ impl Palette {
                 surface: rgb(0xe2e8f0),
                 surface_hover: rgb(0xcbd5e1),
                 surface_active: rgb(0xdbeafe),
+                surface_well: rgb(0xe8edf3),
+                surface_pressed: rgb(0xc4d0de),
                 border: rgb(0x94a3b8),
+                border_subtle: rgba(0x00000014),
+                border_strong: rgba(0x00000024),
+                top_highlight: rgba(0xffffffcc),
                 text: rgb(0x0f172a),
                 text_muted: rgb(0x475569),
                 text_dim: rgb(0x526074),

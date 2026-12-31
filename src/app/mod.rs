@@ -27,7 +27,7 @@ use crate::theme::Palette;
 use crate::updater::{
     AppReleaseInfo, ComponentKind, ComponentReleaseInfo, LocalComponentStatus, StagedAppUpdate,
     TransferPhase, TransferProgress, check_app_release, check_ffmpeg_release, check_mpv_release,
-    download_and_stage_app_update, install_component, launch_update_script, open_external_target,
+    download_and_stage_app_update, install_component, launch_staged_update, open_external_target,
     probe_local_components, read_component_manifest, remove_managed_component,
 };
 use crate::video::{
@@ -375,6 +375,7 @@ pub struct LumeView {
     pub is_dragging_files: bool,
 
     pub gallery_scroll_offset: f32,
+    pub(super) gallery_scroll_target: Option<f32>,
     pub gallery_selection: HashSet<PathBuf>,
     gallery_drag_pending: Option<(usize, (f32, f32))>,
     ole_drag_in_progress: bool,
@@ -386,6 +387,8 @@ pub struct LumeView {
     pub folder_empty_message: Option<String>,
     pub toast: Option<(String, Instant, u64)>,
     pub toast_seq: u64,
+    pub zoom_hud: Option<(String, Instant, u64)>,
+    zoom_hud_seq: u64,
 
     pub cache: ImageCacheManager,
     pub poll_task_running: bool,
@@ -593,6 +596,7 @@ impl LumeView {
             is_dragging_files: false,
 
             gallery_scroll_offset: 0.0,
+            gallery_scroll_target: None,
             gallery_selection: HashSet::new(),
             gallery_drag_pending: None,
             ole_drag_in_progress: false,
@@ -604,6 +608,8 @@ impl LumeView {
             folder_empty_message: None,
             toast: None,
             toast_seq: 0,
+            zoom_hud: None,
+            zoom_hud_seq: 0,
 
             cache,
             poll_task_running: false,
@@ -1093,6 +1099,27 @@ impl LumeView {
             let _ = this.update(cx, |this, cx| {
                 if this.toast.as_ref().is_some_and(|t| t.2 == seq) {
                     this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a brief centered zoom indicator HUD (e.g. `125%`, `适应窗口`) that auto-hides.
+    pub fn show_zoom_hud(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.zoom_hud_seq = self.zoom_hud_seq.wrapping_add(1);
+        let seq = self.zoom_hud_seq;
+        self.zoom_hud = Some((msg.into(), Instant::now() + Duration::from_millis(850), seq));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.zoom_hud.as_ref().is_some_and(|z| z.2 == seq) {
+                    this.zoom_hud = None;
                     cx.notify();
                 }
             });

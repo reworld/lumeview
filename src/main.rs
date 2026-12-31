@@ -35,6 +35,9 @@ use gpui_platform::application;
 use std::path::PathBuf;
 
 fn main() {
+    if let Some(code) = updater::handle_internal_update_args() {
+        std::process::exit(code);
+    }
     file_assoc::set_process_app_user_model_id();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--register") {
@@ -75,7 +78,7 @@ fn main() {
         std::process::exit(if res.is_ok() { 0 } else { 1 });
     }
 
-    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let initial_paths: Vec<PathBuf> = updater::filter_startup_paths(std::env::args_os().skip(1));
     let cfg = AppConfig::load();
     let win_w = cfg.window_width.clamp(360.0, 3840.0);
     let win_h = cfg.window_height.clamp(420.0, 2160.0);

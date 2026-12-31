@@ -10,7 +10,7 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 #[derive(Clone, Debug)]
@@ -114,6 +114,7 @@ pub struct ImageCacheManager {
 
     generation: Arc<AtomicU64>,
     derive_thumbs: Arc<AtomicBool>,
+    active_full_count: Arc<AtomicUsize>,
     thumb_workers_started: bool,
     full_queue: Arc<(Mutex<FullQueue>, Condvar, Condvar)>,
     thumb_queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
@@ -142,6 +143,7 @@ impl ImageCacheManager {
         let video_tools = Arc::new(Mutex::new(initial_video_tools));
         let generation = Arc::new(AtomicU64::new(0));
         let derive_thumbs = Arc::new(AtomicBool::new(derive_thumbs_init));
+        let active_full_count = Arc::new(AtomicUsize::new(0));
         let full_queue = Arc::new((
             Mutex::new(FullQueue {
                 tasks: Vec::new(),
@@ -174,8 +176,10 @@ impl ImageCacheManager {
 
         for idx in 0..full_workers {
             let fq = full_queue.clone();
+            let tq_wake = thumb_queue.clone();
             let gen_ctr = generation.clone();
             let derive_flag = derive_thumbs.clone();
+            let active_full = active_full_count.clone();
             let df = done_full.clone();
             let dt = done_thumb.clone();
             let is_express = idx < express_workers;
@@ -220,6 +224,7 @@ impl ImageCacheManager {
                                     let counted_active = is_cur || task.priority == 0;
                                     if counted_active {
                                         guard.executing_active += 1;
+                                        active_full.fetch_add(1, Ordering::Release);
                                     } else {
                                         guard.executing_prefetch += 1;
                                     }
@@ -240,13 +245,15 @@ impl ImageCacheManager {
                             {
                                 let (lock, cv_express, cv_normal) = &*fq;
                                 let mut guard = lock.lock();
-                                if counted_as_active {
+                                let wake_thumbs = if counted_as_active {
                                     guard.executing_active =
                                         guard.executing_active.saturating_sub(1);
+                                    active_full.fetch_sub(1, Ordering::AcqRel) == 1
                                 } else {
                                     guard.executing_prefetch =
                                         guard.executing_prefetch.saturating_sub(1);
-                                }
+                                    false
+                                };
                                 remove_executing(&mut guard, &task.path, task.max_dim);
                                 if !guard.tasks.is_empty() {
                                     let active_path = guard.active_target.as_deref();
@@ -260,6 +267,11 @@ impl ImageCacheManager {
                                     {
                                         cv_normal.notify_one();
                                     }
+                                }
+                                if wake_thumbs {
+                                    drop(guard);
+                                    let _tguard = tq_wake.0.lock();
+                                    tq_wake.1.notify_all();
                                 }
                             }
                             df.lock().push(FullLoadResult {
@@ -282,12 +294,14 @@ impl ImageCacheManager {
                         {
                             let (lock, cv_express, cv_normal) = &*fq;
                             let mut guard = lock.lock();
-                            if counted_as_active {
+                            let wake_thumbs = if counted_as_active {
                                 guard.executing_active = guard.executing_active.saturating_sub(1);
+                                active_full.fetch_sub(1, Ordering::AcqRel) == 1
                             } else {
                                 guard.executing_prefetch =
                                     guard.executing_prefetch.saturating_sub(1);
-                            }
+                                false
+                            };
                             remove_executing(&mut guard, &task.path, task.max_dim);
                             if !guard.tasks.is_empty() {
                                 let active_path = guard.active_target.as_deref();
@@ -301,6 +315,11 @@ impl ImageCacheManager {
                                 {
                                     cv_normal.notify_one();
                                 }
+                            }
+                            if wake_thumbs {
+                                drop(guard);
+                                let _tguard = tq_wake.0.lock();
+                                tq_wake.1.notify_all();
                             }
                         }
                         df.lock().push(FullLoadResult {
@@ -344,6 +363,7 @@ impl ImageCacheManager {
             max_thumbs: 320,
             generation,
             derive_thumbs,
+            active_full_count,
             thumb_workers_started: false,
             full_queue,
             thumb_queue,
@@ -372,6 +392,7 @@ impl ImageCacheManager {
             let tq = self.thumb_queue.clone();
             let dt = self.done_thumb.clone();
             let vt = self.video_tools.clone();
+            let active_full = self.active_full_count.clone();
             thread::Builder::new()
                 .name(format!("lumeview-thumb-{idx}"))
                 .spawn(move || {
@@ -383,8 +404,15 @@ impl ImageCacheManager {
                                 if guard.shutdown {
                                     return;
                                 }
+                                // Keep worker 0 always responsive so the filmstrip never stalls during
+                                // rapid switching; secondary thumb workers yield while a full-res active
+                                // photo is decoding so it gets uncontended CPU/I/O bandwidth.
+                                let active_busy =
+                                    idx > 0 && active_full.load(Ordering::Acquire) > 0;
+                                let can_pop = !active_busy
+                                    || guard.paths.back().is_some_and(|t| t.cache_only);
                                 // LIFO so the most recently scrolled-to visible thumbnails render first.
-                                if let Some(t) = guard.paths.pop_back() {
+                                if can_pop && let Some(t) = guard.paths.pop_back() {
                                     break t;
                                 }
                                 cv.wait(&mut guard);

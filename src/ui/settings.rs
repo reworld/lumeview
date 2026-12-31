@@ -647,7 +647,8 @@ fn settings_section(
             body.rounded(px(10.0))
                 .bg(p.glass_bar)
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.border_subtle)
+                .shadow(p.top_rim_shadow())
                 .overflow_hidden(),
         )
 }
@@ -680,23 +681,35 @@ fn settings_status_badge(
 fn settings_toggle_switch(checked: bool, p: Palette) -> Div {
     div()
         .flex_none()
-        .w(px(36.0))
-        .h(px(20.0))
-        .rounded(px(10.0))
+        .w(px(38.0))
+        .h(px(21.0))
+        .rounded(px(999.0))
         .p(px(2.0))
-        .bg(if checked { p.accent } else { p.chrome_bg })
+        .bg(if checked { p.accent } else { p.surface_well })
         .border_1()
-        .border_color(if checked { p.accent } else { p.border })
+        .border_color(if checked { p.accent } else { p.border_subtle })
+        .shadow(if checked {
+            p.top_rim_shadow()
+        } else {
+            p.recessed_shadow()
+        })
         .flex()
         .flex_row()
         .items_center()
         .when(checked, |el| el.justify_end())
         .child(
             div()
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(7.0))
-                .bg(if checked { p.accent_text } else { p.text_muted }),
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded(px(999.0))
+                .bg(if checked { rgb(0xffffff) } else { p.text_muted })
+                .shadow(vec![gpui::BoxShadow {
+                    color: rgba(0x00000038).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }]),
         )
 }
 
@@ -713,7 +726,9 @@ pub(super) fn settings_toggle_row(
         .id(id)
         .px(px(14.0))
         .py(px(11.0))
-        .when(top_divider, |el| el.border_t_1().border_color(p.border))
+        .when(top_divider, |el| {
+            el.border_t_1().border_color(p.border_subtle)
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -721,6 +736,7 @@ pub(super) fn settings_toggle_row(
         .gap(px(14.0))
         .cursor_pointer()
         .hover(move |s| s.bg(p.surface))
+        .active(move |s| s.bg(p.surface_pressed))
         .on_click(on_click)
         .child(
             div()
@@ -756,7 +772,9 @@ fn settings_control_row(
     div()
         .px(px(14.0))
         .py(px(11.0))
-        .when(top_divider, |el| el.border_t_1().border_color(p.border))
+        .when(top_divider, |el| {
+            el.border_t_1().border_color(p.border_subtle)
+        })
         .flex()
         .flex_row()
         .flex_wrap()
@@ -795,10 +813,11 @@ pub(super) fn settings_segment_group(p: Palette) -> Div {
         .items_center()
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded(px(7.0))
-        .bg(p.chrome_bg)
+        .rounded(px(8.0))
+        .bg(p.surface_well)
         .border_1()
-        .border_color(p.border)
+        .border_color(p.border_subtle)
+        .shadow(p.recessed_shadow())
 }
 
 pub(super) fn settings_segment_item(
@@ -810,21 +829,26 @@ pub(super) fn settings_segment_item(
 ) -> impl IntoElement {
     div()
         .id(id.into())
-        .px(px(9.0))
+        .px(px(10.0))
         .py(px(4.0))
-        .rounded(px(5.0))
+        .rounded(px(5.5))
         .bg(if active {
             p.surface_active
         } else {
             rgba(0x00000000)
         })
         .border_1()
-        .border_color(if active { p.border } else { rgba(0x00000000) })
+        .border_color(if active {
+            p.border_strong
+        } else {
+            rgba(0x00000000)
+        })
+        .when(active, |s| s.shadow(p.top_rim_shadow()))
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
-            FontWeight::NORMAL
+            FontWeight::MEDIUM
         })
         .text_color(if active { p.accent } else { p.text_muted })
         .cursor_pointer()
@@ -835,7 +859,7 @@ pub(super) fn settings_segment_item(
                 s.bg(p.surface).text_color(p.text)
             }
         })
-        .active(move |s| s.bg(p.surface_active))
+        .active(move |s| s.bg(p.surface_pressed).shadow(p.recessed_shadow()))
         .on_click(on_click)
         .child(label.into())
 }
@@ -850,31 +874,45 @@ fn settings_btn(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let (bg, border, fg, weight) = if !enabled {
-        (p.chrome_bg, p.border, p.text_dim, FontWeight::NORMAL)
+        (
+            p.surface_well,
+            p.border_subtle,
+            p.text_dim,
+            FontWeight::NORMAL,
+        )
     } else {
         match style {
             SettingsBtnStyle::Primary => (p.accent, p.accent, p.accent_text, FontWeight::SEMIBOLD),
-            SettingsBtnStyle::Secondary => (p.surface, p.border, p.text, FontWeight::MEDIUM),
-            SettingsBtnStyle::Subtle => {
-                (rgba(0x00000000), p.border, p.text_muted, FontWeight::NORMAL)
-            }
+            SettingsBtnStyle::Secondary => (p.surface, p.border_strong, p.text, FontWeight::MEDIUM),
+            SettingsBtnStyle::Subtle => (
+                rgba(0x00000000),
+                p.border_subtle,
+                p.text_muted,
+                FontWeight::MEDIUM,
+            ),
             SettingsBtnStyle::Danger => (
                 rgba(0x00000000),
-                p.border,
+                rgba(0xe11d4844),
                 p.danger_hover,
-                FontWeight::NORMAL,
+                FontWeight::MEDIUM,
             ),
         }
     };
 
     div()
         .id(id)
-        .h(px(26.0))
-        .px(px(11.0))
-        .rounded(px(6.0))
+        .h(px(28.0))
+        .px(px(12.0))
+        .rounded(px(7.0))
         .bg(bg)
         .border_1()
         .border_color(border)
+        .when(enabled && style == SettingsBtnStyle::Primary, |el| {
+            el.shadow(p.primary_btn_shadow())
+        })
+        .when(enabled && style == SettingsBtnStyle::Secondary, |el| {
+            el.shadow(p.top_rim_shadow())
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -885,12 +923,24 @@ fn settings_btn(
         .when(enabled, |el| {
             el.cursor_pointer()
                 .hover(move |s| match style {
-                    SettingsBtnStyle::Primary => s.bg(p.accent).opacity(0.9),
-                    SettingsBtnStyle::Secondary => s.bg(p.surface_hover),
-                    SettingsBtnStyle::Subtle => s.bg(p.surface).text_color(p.text),
-                    SettingsBtnStyle::Danger => s.bg(p.surface),
+                    SettingsBtnStyle::Primary => s.bg(p.accent).opacity(0.92),
+                    SettingsBtnStyle::Secondary => {
+                        s.bg(p.surface_hover).border_color(p.border_strong)
+                    }
+                    SettingsBtnStyle::Subtle => s
+                        .bg(p.surface)
+                        .border_color(p.border_strong)
+                        .text_color(p.text)
+                        .shadow(p.top_rim_shadow()),
+                    SettingsBtnStyle::Danger => s.bg(rgba(0xe11d481a)).border_color(p.danger_hover),
                 })
-                .active(move |s| s.opacity(0.82))
+                .active(move |s| match style {
+                    SettingsBtnStyle::Primary => s.opacity(0.82),
+                    SettingsBtnStyle::Secondary | SettingsBtnStyle::Subtle => {
+                        s.bg(p.surface_pressed).shadow(p.recessed_shadow())
+                    }
+                    SettingsBtnStyle::Danger => s.bg(rgba(0xe11d482e)),
+                })
                 .on_click(on_click)
         })
         .when_some(leading_icon, |el, ico| el.child(icons::icon(ico, 13.0, fg)))

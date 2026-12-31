@@ -409,7 +409,8 @@ impl LumeView {
             self.device_scale,
             self.canvas_padding(),
         );
-        cx.notify();
+        let pct = (self.viewport.scale * 100.0).round() as u32;
+        self.show_zoom_hud(format!("{pct}%"), cx);
     }
 
     pub fn canvas_padding(&self) -> f32 {
@@ -427,7 +428,7 @@ impl LumeView {
             || (self.viewport.mode == ZoomMode::Manual && self.viewport.scale >= 0.98);
         if is_zoomed_in {
             self.set_zoom_mode(ZoomMode::AutoFit, cx);
-            self.show_toast("自动适应", cx);
+            self.show_zoom_hud("适应窗口", cx);
             return;
         }
 
@@ -456,15 +457,14 @@ impl LumeView {
             self.device_scale,
             padding,
         );
-        self.show_toast(
+        self.show_zoom_hud(
             if (target_scale - 1.0).abs() < 0.01 {
-                "原始大小 (100%)"
+                "100% · 原始大小"
             } else {
-                "放大 (200%)"
+                "200%"
             },
             cx,
         );
-        cx.notify();
     }
 
     pub fn toggle_lock_zoom(&mut self, cx: &mut Context<Self>) {

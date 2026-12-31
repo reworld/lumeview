@@ -2,36 +2,24 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum ToolbarAction {
-    ActualSize,
     LockZoom,
-    TogglePlay { is_video: bool },
+    ToggleAnimPlay,
     RotateCcw,
     RotateCw,
     ToggleSlideshow,
-    SaveAs,
     CopyImage,
-    Reveal,
     Delete,
 }
 
 impl ToolbarAction {
     fn run(self, t: &mut LumeView, w: &mut Window, cx: &mut Context<LumeView>) {
         match self {
-            Self::ActualSize => t.set_zoom_mode(ZoomMode::ActualSize, cx),
             Self::LockZoom => t.toggle_lock_zoom(cx),
-            Self::TogglePlay { is_video } => {
-                if is_video {
-                    t.video_toggle_play(w, cx);
-                } else {
-                    t.toggle_animation(w, cx);
-                }
-            }
+            Self::ToggleAnimPlay => t.toggle_animation(w, cx),
             Self::RotateCcw => t.rotate_ccw(w, cx),
             Self::RotateCw => t.rotate_cw(w, cx),
             Self::ToggleSlideshow => t.toggle_slideshow(w, cx),
-            Self::SaveAs => t.save_as_dialog(w, cx),
             Self::CopyImage => t.copy_image_to_clipboard(cx),
-            Self::Reveal => t.reveal_current(cx),
             Self::Delete => t.delete_current_to_trash(w, cx),
         }
     }
@@ -79,49 +67,30 @@ pub(super) fn compute_toolbar_overflow(
             .is_some_and(|i| i.meta.is_animated);
     let cmp_count = this.compare_selection.len();
 
-    let mut items = vec![
-        ToolbarOverflowItem {
-            id: "tb-100",
-            label: "1:1".into(),
-            active: !this.compare_active && this.viewport.mode == ZoomMode::ActualSize,
-            enabled: has_media && !this.compare_active,
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("1:1"),
-            action: ToolbarAction::ActualSize,
-        },
-        ToolbarOverflowItem {
-            id: "tb-zlock",
-            label: "锁缩放".into(),
-            active: this.config.lock_zoom,
-            enabled: true,
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("锁缩放"),
-            action: ToolbarAction::LockZoom,
-        },
-    ];
+    let mut items = vec![ToolbarOverflowItem {
+        id: "tb-zlock",
+        label: "锁缩放".into(),
+        active: this.config.lock_zoom,
+        enabled: true,
+        accent: None,
+        sep_before: false,
+        est_w: estimate_btn_width("锁缩放"),
+        action: ToolbarAction::LockZoom,
+    }];
 
-    if !this.compare_active && (is_video || is_anim) {
-        let playing = if is_video {
-            this.active_video.as_ref().is_some_and(|v| v.is_playing())
-        } else {
-            this.anim_playing
-        };
+    // Video already has its own bottom playback bar; only show play/pause here for animated images (GIF/WebP/APNG).
+    if !this.compare_active && is_anim {
+        let playing = this.anim_playing;
         let label = if playing { "暂停" } else { "播放" };
         items.push(ToolbarOverflowItem {
             id: "tb-play",
             label: label.into(),
             active: playing,
             enabled: true,
-            accent: Some(if is_video {
-                this.palette().badge_video
-            } else {
-                this.palette().accent
-            }),
+            accent: Some(this.palette().accent),
             sep_before: true,
             est_w: estimate_btn_width(label),
-            action: ToolbarAction::TogglePlay { is_video },
+            action: ToolbarAction::ToggleAnimPlay,
         });
     }
 
@@ -157,34 +126,14 @@ pub(super) fn compute_toolbar_overflow(
             action: ToolbarAction::ToggleSlideshow,
         },
         ToolbarOverflowItem {
-            id: "tb-save",
-            label: "保存".into(),
-            active: false,
-            enabled: has_media && !this.compare_active,
-            accent: None,
-            sep_before: true,
-            est_w: estimate_btn_width("保存"),
-            action: ToolbarAction::SaveAs,
-        },
-        ToolbarOverflowItem {
             id: "tb-copy",
             label: "复制".into(),
             active: false,
             enabled: has_media && !this.compare_active,
             accent: None,
-            sep_before: false,
+            sep_before: true,
             est_w: estimate_btn_width("复制"),
             action: ToolbarAction::CopyImage,
-        },
-        ToolbarOverflowItem {
-            id: "tb-reveal",
-            label: "定位".into(),
-            active: false,
-            enabled: this.current_entry().is_some(),
-            accent: None,
-            sep_before: false,
-            est_w: estimate_btn_width("定位"),
-            action: ToolbarAction::Reveal,
         },
         ToolbarOverflowItem {
             id: "tb-del",
@@ -198,7 +147,7 @@ pub(super) fn compute_toolbar_overflow(
         },
     ]);
 
-    // Actual compact widths after moving utility & nav controls to 26px crisp SVG icon buttons.
+    // Actual compact widths for streamlined left group (Open + Folder | Zoom Well | Compare).
     let cmp_extra = if cmp_count >= 10 {
         31.0
     } else if cmp_count > 0 {
@@ -206,8 +155,8 @@ pub(super) fn compute_toolbar_overflow(
     } else {
         0.0
     };
-    let left_w = 422.0 + cmp_extra;
-    let right_w = 138.0;
+    let left_w = 348.0 + cmp_extra;
+    let right_w = 152.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
 
@@ -308,82 +257,54 @@ pub(super) fn render_toolbar(
             cx,
             |t, w, cx| t.open_folder_dialog(w, cx),
         ))
-        .child(glass_pill_btn(
-            "tb-multi",
-            "多选",
-            false,
-            true,
-            p,
-            liquid_glass,
-            cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
-        ))
         .child(sep(p))
-        .child(glass_icon_btn(
-            "tb-prev",
-            icons::CHEVRON_LEFT,
-            icons::IconMotion::NudgeLeft,
-            15.0,
-            "上一张 (← / A)",
-            false,
-            !this.entries.is_empty(),
-            p,
-            p.accent,
-            this,
-            cx,
-            |t, w, cx| t.navigate(-1, w, cx),
-        ))
-        .child(glass_icon_btn(
-            "tb-next",
-            icons::CHEVRON_RIGHT,
-            icons::IconMotion::NudgeRight,
-            15.0,
-            "下一张 (→ / D)",
-            false,
-            !this.entries.is_empty(),
-            p,
-            p.accent,
-            this,
-            cx,
-            |t, w, cx| t.navigate(1, w, cx),
-        ))
-        .child(sep(p))
-        .child(glass_icon_btn(
-            "tb-zout",
-            icons::ZOOM_OUT,
-            icons::IconMotion::PopDown,
-            14.0,
-            "缩小 (−)",
-            false,
-            has_media && !this.compare_active,
-            p,
-            p.accent,
-            this,
-            cx,
-            |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
-        ))
-        .child(glass_pill_btn(
-            "tb-fit",
-            "适应",
-            !this.compare_active && this.viewport.mode == ZoomMode::AutoFit,
-            has_media && !this.compare_active,
-            p,
-            liquid_glass,
-            cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::AutoFit, cx)),
-        ))
-        .child(glass_icon_btn(
-            "tb-zin",
-            icons::ZOOM_IN,
-            icons::IconMotion::PopUp,
-            14.0,
-            "放大 (+)",
-            false,
-            has_media && !this.compare_active,
-            p,
-            p.accent,
-            this,
-            cx,
-            |t, _, cx| t.zoom_by(1.25, None, cx),
-        ))
+        .child(
+            segmented_well(p)
+                .child(seg_icon_btn(
+                    "tb-zout",
+                    icons::ZOOM_OUT,
+                    icons::IconMotion::PopDown,
+                    14.0,
+                    "缩小 (−)",
+                    false,
+                    has_media && !this.compare_active,
+                    p,
+                    p.accent,
+                    this,
+                    cx,
+                    |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
+                ))
+                .child(seg_pill_btn(
+                    "tb-fit",
+                    "适应",
+                    !this.compare_active && this.viewport.mode == ZoomMode::AutoFit,
+                    has_media && !this.compare_active,
+                    p,
+                    cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::AutoFit, cx)),
+                ))
+                .child(seg_pill_btn(
+                    "tb-100",
+                    "1:1",
+                    !this.compare_active && this.viewport.mode == ZoomMode::ActualSize,
+                    has_media && !this.compare_active,
+                    p,
+                    cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::ActualSize, cx)),
+                ))
+                .child(seg_icon_btn(
+                    "tb-zin",
+                    icons::ZOOM_IN,
+                    icons::IconMotion::PopUp,
+                    14.0,
+                    "放大 (+)",
+                    false,
+                    has_media && !this.compare_active,
+                    p,
+                    p.accent,
+                    this,
+                    cx,
+                    |t, _, cx| t.zoom_by(1.25, None, cx),
+                )),
+        )
         .child(sep(p))
         .child(glass_pill_btn_icon(
             "tb-compare",
@@ -436,7 +357,8 @@ pub(super) fn render_toolbar(
         } else {
             icons::CHEVRONS_RIGHT
         };
-        let fg = if ov_active { p.accent } else { p.text };
+        let fg = if ov_active { p.accent } else { p.text_muted };
+        let hover_fg = if ov_active { p.accent } else { p.text };
         let bg = if ov_active {
             Rgba {
                 r: p.accent.r,
@@ -447,12 +369,22 @@ pub(super) fn render_toolbar(
         } else {
             rgba(0x00000000)
         };
+        let border_col = if ov_active {
+            Rgba {
+                r: p.accent.r,
+                g: p.accent.g,
+                b: p.accent.b,
+                a: 0.42,
+            }
+        } else {
+            rgba(0x00000000)
+        };
         let hover_bg = if ov_active {
             Rgba {
                 r: p.accent.r,
                 g: p.accent.g,
                 b: p.accent.b,
-                a: 0.25,
+                a: 0.24,
             }
         } else {
             p.surface_hover
@@ -461,9 +393,12 @@ pub(super) fn render_toolbar(
             div()
                 .id("tb-overflow-btn")
                 .flex_none()
-                .h(px(26.0))
-                .px(px(6.0))
-                .rounded(px(6.0))
+                .h(px(28.0))
+                .px(px(7.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(border_col)
+                .when(ov_active, |el| el.shadow(p.top_rim_shadow()))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -476,10 +411,24 @@ pub(super) fn render_toolbar(
                 .tooltip(icons::build_tooltip(
                     "更多操作",
                     p.panel_bg,
-                    p.border,
+                    p.border_strong,
                     p.text,
                 ))
-                .hover(move |s| s.bg(hover_bg))
+                .hover(move |s| {
+                    s.bg(hover_bg)
+                        .text_color(hover_fg)
+                        .border_color(if ov_active {
+                            border_col
+                        } else {
+                            p.border_subtle
+                        })
+                        .shadow(p.top_rim_shadow())
+                })
+                .active(move |s| {
+                    s.bg(p.surface_pressed)
+                        .border_color(p.border_subtle)
+                        .shadow(p.recessed_shadow())
+                })
                 .on_hover(cx.listener(|t, hovered, w, cx| {
                     if *hovered {
                         t.trigger_icon_anim("tb-overflow-btn", w, cx);
@@ -602,7 +551,7 @@ pub(super) fn render_toolbar(
 
     div()
         .id("toolbar-wrap")
-        .h(px(40.0))
+        .h(px(42.0))
         .w_full()
         .flex_none()
         .px(px(10.0))
@@ -612,7 +561,7 @@ pub(super) fn render_toolbar(
         .gap(px(4.0))
         .bg(p.chrome_bg)
         .border_b_1()
-        .border_color(p.border)
+        .border_color(p.border_subtle)
         .overflow_hidden()
         .child(left_group)
         .child(sep(p))
@@ -636,7 +585,7 @@ pub(super) fn render_toolbar_overflow_menu(
                     .h(px(1.0))
                     .my(px(3.0))
                     .mx(px(4.0))
-                    .bg(p.border)
+                    .bg(p.border_subtle)
                     .into_any_element(),
             );
         }
@@ -688,6 +637,7 @@ pub(super) fn render_toolbar_overflow_menu(
                                     p.surface_hover
                                 })
                             })
+                            .active(move |s| s.bg(p.surface_pressed))
                             .on_click(move |_, w, cx| {
                                 cx.stop_propagation();
                                 view.update(cx, |t, cx| {
@@ -714,19 +664,15 @@ pub(super) fn render_toolbar_overflow_menu(
             cx.notify();
         }))
         .child(
-            div()
+            glass_panel_surface(div(), p, false, 10.0, false, true)
                 .id("tb-overflow-card")
                 .absolute()
-                .top(px(76.0))
+                .top(px(78.0))
                 .left(px(left_offset))
                 .w(px(148.0))
-                .max_h(px((win_h - 92.0).max(120.0)))
+                .max_h(px((win_h - 94.0).max(120.0)))
                 .overflow_y_scroll()
                 .p(px(6.0))
-                .rounded(px(8.0))
-                .bg(p.panel_bg)
-                .border_1()
-                .border_color(p.border)
                 .flex()
                 .flex_col()
                 .gap(px(1.0))

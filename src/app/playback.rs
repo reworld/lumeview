@@ -234,6 +234,8 @@ impl LumeView {
                 // without triggering batch filmstrip generation.
                 if self.minimal_mode || !self.config.show_gallery {
                     self.cache.request_cached_thumb_only(&target_path);
+                } else {
+                    self.cache.request_thumb_priority(&target_path);
                 }
                 if rapid_burst {
                     // During rapid arrow-key sweeps, coalesce uncached image decodes briefly so
@@ -280,7 +282,7 @@ impl LumeView {
             self.schedule_prefetch(index, gen_id);
             self.request_visible_thumbs(index);
         }
-        self.center_gallery_on(index);
+        self.smooth_center_gallery_on(index, window, cx);
         self.ensure_poll_loop(window, cx);
         self.update_window_title(window);
         cx.notify();
@@ -364,7 +366,33 @@ impl LumeView {
             + crate::ui::GALLERY_ITEM_PITCH * 0.5)
             - view_w * 0.5;
         let max_scroll = (total_w - view_w).max(0.0);
+        self.gallery_scroll_target = None;
         self.gallery_scroll_offset = desired.clamp(0.0, max_scroll);
+    }
+
+    pub(super) fn smooth_center_gallery_on(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view_w = self.last_window_width.max(400.0);
+        let total_w = self.entries.len() as f32 * crate::ui::GALLERY_ITEM_PITCH;
+        let desired = (index as f32 * crate::ui::GALLERY_ITEM_PITCH
+            + crate::ui::GALLERY_ITEM_PITCH * 0.5)
+            - view_w * 0.5;
+        let max_scroll = (total_w - view_w).max(0.0);
+        let target = desired.clamp(0.0, max_scroll);
+        let dist = (target - self.gallery_scroll_offset).abs();
+        // Snap immediately when animations are disabled, during active full-res decodes, or on large jumps
+        // so rapid browsing never triggers 60fps UI redraw storms or intermediate thumbnail contention.
+        if !self.config.ui_animations || self.loading_active || dist < 2.0 || dist > 360.0 {
+            self.gallery_scroll_target = None;
+            self.gallery_scroll_offset = target;
+        } else {
+            self.gallery_scroll_target = Some(target);
+            self.ensure_icon_anim_loop(window, cx);
+        }
     }
 
     pub(super) fn ensure_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {

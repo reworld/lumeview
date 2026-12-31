@@ -259,8 +259,7 @@ pub fn render_root(
                             render_empty_folder_state(this, msg, p, liquid_glass, cx)
                                 .into_any_element()
                         } else {
-                            render_empty_state(this.app_icon.clone(), p, liquid_glass, cx)
-                                .into_any_element()
+                            render_empty_state(this, p, liquid_glass, cx).into_any_element()
                         })
                         .when(show_minimal_image_bar, |el| {
                             el.child(render_minimal_image_bar(this, p, cx))
@@ -282,6 +281,9 @@ pub fn render_root(
                         })
                         .when(!this.compare_active && this.color_picker_active, |el| {
                             el.child(render_color_picker_hud(this, p, liquid_glass))
+                        })
+                        .when_some(this.zoom_hud.clone(), |el, (msg, _, _)| {
+                            el.child(render_zoom_hud(msg, p, liquid_glass))
                         })
                         .when_some(this.toast.clone(), |el, (msg, _, _)| {
                             el.child(render_toast(msg, toast_bottom, p, liquid_glass))

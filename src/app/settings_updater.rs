@@ -691,16 +691,17 @@ impl LumeView {
             return;
         };
         match staged {
-            StagedAppUpdate::ReadyToRestart { script_path } => {
-                match launch_update_script(&script_path) {
-                    Ok(()) => {
-                        cx.quit();
-                    }
-                    Err(e) => {
-                        self.show_toast(format!("启动替换脚本失败: {e:#}"), cx);
-                    }
+            StagedAppUpdate::ReadyToRestart {
+                staged_exe,
+                target_exe,
+            } => match launch_staged_update(&staged_exe, &target_exe) {
+                Ok(()) => {
+                    cx.quit();
                 }
-            }
+                Err(e) => {
+                    self.show_toast(format!("启动更新替换程序失败: {e:#}"), cx);
+                }
+            },
             StagedAppUpdate::ManualFolder { folder_path } => {
                 let target = folder_path.to_string_lossy().into_owned();
                 let task = cx
@@ -1150,7 +1151,9 @@ impl LumeView {
     }
 
     pub(super) fn ensure_icon_anim_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.icon_anim_loop_running || self.icon_anims.is_empty() {
+        if self.icon_anim_loop_running
+            || (self.icon_anims.is_empty() && self.gallery_scroll_target.is_none())
+        {
             return;
         }
         self.icon_anim_loop_running = true;
@@ -1159,7 +1162,7 @@ impl LumeView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(21))
+                    .timer(Duration::from_millis(16))
                     .await;
 
                 let mut keep_going = false;
@@ -1168,7 +1171,18 @@ impl LumeView {
                         let now = Instant::now();
                         this.icon_anims
                             .retain(|_, started| now.saturating_duration_since(*started) < dur);
-                        keep_going = this.config.ui_animations && !this.icon_anims.is_empty();
+                        if let Some(target) = this.gallery_scroll_target {
+                            let diff = target - this.gallery_scroll_offset;
+                            if diff.abs() <= 0.8 || !this.config.ui_animations {
+                                this.gallery_scroll_offset = target;
+                                this.gallery_scroll_target = None;
+                            } else {
+                                this.gallery_scroll_offset += diff * 0.28;
+                            }
+                        }
+                        keep_going = this.config.ui_animations
+                            && (!this.icon_anims.is_empty()
+                                || this.gallery_scroll_target.is_some());
                         if !keep_going {
                             this.icon_anim_loop_running = false;
                         }

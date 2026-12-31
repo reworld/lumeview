@@ -555,6 +555,7 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.gallery_scroll_target = None;
         let delta = match event.delta {
             ScrollDelta::Lines(p) => {
                 if p.x.abs() > p.y.abs() {

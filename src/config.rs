@@ -161,6 +161,7 @@ pub struct AppConfig {
     pub file_assoc_scope: crate::file_assoc::FileAssocScope,
     pub quick_archive_dirs: Vec<String>,
     pub quick_archive_move: bool,
+    pub recent_dirs: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -210,6 +211,7 @@ impl Default for AppConfig {
             file_assoc_scope: crate::file_assoc::FileAssocScope::Common,
             quick_archive_dirs: Vec::new(),
             quick_archive_move: false,
+            recent_dirs: Vec::new(),
         }
     }
 }
@@ -242,6 +244,27 @@ impl AppConfig {
             sanitize_f32(self.folder_tree_width, 160.0, 520.0, d.folder_tree_width);
         self.quick_archive_dirs.retain(|s| !s.trim().is_empty());
         self.quick_archive_dirs.truncate(9);
+        self.recent_dirs.retain(|s| !s.trim().is_empty());
+        self.recent_dirs.truncate(5);
+    }
+
+    /// Records a recently opened directory at the front of the local history list (max 5).
+    pub fn record_recent_dir(&mut self, dir: &Path) -> bool {
+        let s = dir.to_string_lossy().into_owned();
+        if s.trim().is_empty() {
+            return false;
+        }
+        if self
+            .recent_dirs
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(&s))
+        {
+            return false;
+        }
+        self.recent_dirs.retain(|d| !d.eq_ignore_ascii_case(&s));
+        self.recent_dirs.insert(0, s);
+        self.recent_dirs.truncate(5);
+        true
     }
 
     pub fn load() -> Self {
@@ -452,6 +475,22 @@ mod tests {
             serde_json::from_str::<AppConfig>(&serde_json::to_string(&enhanced_cfg).unwrap())
                 .unwrap();
         assert!(!round.start_minimal);
+    }
+
+    #[test]
+    fn recent_dirs_deduplicates_and_caps_at_five() {
+        let mut cfg = AppConfig::default();
+        for i in 1..=6 {
+            assert!(cfg.record_recent_dir(Path::new(&format!(r"C:\photos\dir{i}"))));
+        }
+        assert_eq!(cfg.recent_dirs.len(), 5);
+        assert_eq!(cfg.recent_dirs[0], r"C:\photos\dir6");
+        // Re-opening current top is a no-op.
+        assert!(!cfg.record_recent_dir(Path::new(r"c:\photos\dir6")));
+        // Re-opening an older entry promotes it to front without duplicating.
+        assert!(cfg.record_recent_dir(Path::new(r"C:\photos\dir3")));
+        assert_eq!(cfg.recent_dirs[0], r"C:\photos\dir3");
+        assert_eq!(cfg.recent_dirs.len(), 5);
     }
 
     #[test]

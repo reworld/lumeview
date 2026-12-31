@@ -35,7 +35,11 @@ pub(super) fn render_gallery_strip(
         let is_batch_selected = !in_compare && this.gallery_selection.contains(&entry.path);
         let show_compare_badge = in_compare || is_compared;
         let thumb: Option<Arc<RenderImage>> = this.cache.get_thumb(&entry.path);
-        if thumb.is_none() && !this.dragging && !this.compare_dragging {
+        if thumb.is_none()
+            && !this.dragging
+            && !this.compare_dragging
+            && this.gallery_scroll_target.is_none()
+        {
             this.cache.request_thumb_async_only(&entry.path);
         }
         let ext_label = if thumb.is_none() {
@@ -43,10 +47,7 @@ pub(super) fn render_gallery_strip(
         } else {
             String::new()
         };
-        let badge_path = entry.path.clone();
-        let rc_path = entry.path.clone();
-        let rc_cmp_path = entry.path.clone();
-        let rc_fav_path = entry.path.clone();
+
         let left_px = i as f32 * ITEM_PITCH - scroll + 8.0;
         let border_col = if is_compared {
             p.badge_compare
@@ -91,11 +92,13 @@ pub(super) fn render_gallery_strip(
                     MouseButton::Right,
                     cx.listener(move |t, e: &gpui::MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        t.open_context_menu_for_path(
-                            rc_path.clone(),
-                            (f32::from(e.position.x), f32::from(e.position.y)),
-                            cx,
-                        );
+                        if let Some(path) = t.entries.get(i).map(|ent| ent.path.clone()) {
+                            t.open_context_menu_for_path(
+                                path,
+                                (f32::from(e.position.x), f32::from(e.position.y)),
+                                cx,
+                            );
+                        }
                     }),
                 )
                 .on_click(cx.listener(move |t, event: &gpui::ClickEvent, w, cx| {
@@ -210,11 +213,13 @@ pub(super) fn render_gallery_strip(
                             MouseButton::Right,
                             cx.listener(move |t, e: &gpui::MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                t.open_context_menu_for_path(
-                                    rc_cmp_path.clone(),
-                                    (f32::from(e.position.x), f32::from(e.position.y)),
-                                    cx,
-                                );
+                                if let Some(path) = t.entries.get(i).map(|ent| ent.path.clone()) {
+                                    t.open_context_menu_for_path(
+                                        path,
+                                        (f32::from(e.position.x), f32::from(e.position.y)),
+                                        cx,
+                                    );
+                                }
                             }),
                         )
                         .hover(move |s| {
@@ -224,7 +229,9 @@ pub(super) fn render_gallery_strip(
                         })
                         .on_click(cx.listener(move |t, _, w, cx| {
                             cx.stop_propagation();
-                            t.compare_toggle_path(&badge_path, w, cx);
+                            if let Some(path) = t.entries.get(i).map(|ent| ent.path.clone()) {
+                                t.compare_toggle_path(&path, w, cx);
+                            }
                         }))
                         .child(if let Some(pos) = compare_idx {
                             format!("#{}", pos + 1)
@@ -269,11 +276,13 @@ pub(super) fn render_gallery_strip(
                             MouseButton::Right,
                             cx.listener(move |t, e: &gpui::MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                t.open_context_menu_for_path(
-                                    rc_fav_path.clone(),
-                                    (f32::from(e.position.x), f32::from(e.position.y)),
-                                    cx,
-                                );
+                                if let Some(path) = t.entries.get(i).map(|ent| ent.path.clone()) {
+                                    t.open_context_menu_for_path(
+                                        path,
+                                        (f32::from(e.position.x), f32::from(e.position.y)),
+                                        cx,
+                                    );
+                                }
                             }),
                         )
                         .hover(move |s| {
@@ -283,7 +292,9 @@ pub(super) fn render_gallery_strip(
                         })
                         .on_click(cx.listener(move |t, _, w, cx| {
                             cx.stop_propagation();
-                            t.toggle_favorite_path(&badge_path, w, cx);
+                            if let Some(path) = t.entries.get(i).map(|ent| ent.path.clone()) {
+                                t.toggle_favorite_path(&path, w, cx);
+                            }
                         }))
                         .child(if is_fav { "★" } else { "☆" })
                         .into_any_element()

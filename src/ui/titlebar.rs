@@ -50,7 +50,7 @@ pub(super) fn render_titlebar(
         .items_center()
         .bg(p.chrome_bg)
         .border_b_1()
-        .border_color(p.border)
+        .border_color(p.border_subtle)
         .child(
             div()
                 .flex_1()
@@ -125,46 +125,91 @@ pub(super) fn render_titlebar(
                 .gap(px(4.0))
                 .items_center()
                 .child(
-                    div()
-                        .id("titlebar-mode-toggle")
-                        .h(px(24.0))
-                        .px(px(9.0))
-                        .rounded(px(6.0))
-                        .bg(if minimal { p.surface } else { rgba(0x00000000) })
-                        .border_1()
-                        .border_color(if minimal { p.border } else { rgba(0x00000000) })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(if minimal {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if minimal { p.text } else { p.text_muted })
-                        .cursor_pointer()
-                        .tooltip(icons::build_tooltip(
-                            if minimal {
-                                "切换到专业模式：展开工具栏、目录树、缩略图与对比 (E)"
-                            } else {
-                                "切换到极简模式：隐藏工具栏与侧边栏 (E)"
-                            },
-                            p.panel_bg,
-                            p.border,
-                            p.text,
-                        ))
-                        .hover(move |s| {
-                            if minimal {
-                                s.bg(p.surface_active)
-                                    .border_color(p.accent)
-                                    .text_color(p.accent)
-                            } else {
-                                s.bg(p.surface_hover).text_color(p.text)
-                            }
-                        })
-                        .on_click(cx.listener(|t, _, w, cx| t.toggle_minimal_mode(w, cx)))
-                        .child(if minimal { "专业模式" } else { "极简" }),
+                    segmented_well(p)
+                        .child(
+                            div()
+                                .id("titlebar-mode-minimal")
+                                .h(px(21.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(if minimal { p.surface } else { rgba(0x00000000) })
+                                .border_1()
+                                .border_color(if minimal {
+                                    p.border_strong
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .when(minimal, |s| s.shadow(p.top_rim_shadow()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(if minimal {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if minimal { p.text } else { p.text_muted })
+                                .cursor_pointer()
+                                .tooltip(icons::build_tooltip(
+                                    "极简模式：隐藏工具栏与侧边栏 (E)",
+                                    p.panel_bg,
+                                    p.border_strong,
+                                    p.text,
+                                ))
+                                .when(!minimal, |el| {
+                                    el.hover(move |s| s.text_color(p.text))
+                                        .active(move |s| s.bg(p.surface_pressed))
+                                        .on_click(
+                                            cx.listener(|t, _, w, cx| t.toggle_minimal_mode(w, cx)),
+                                        )
+                                })
+                                .child("极简"),
+                        )
+                        .child(
+                            div()
+                                .id("titlebar-mode-pro")
+                                .h(px(21.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(if !minimal {
+                                    p.surface
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .border_1()
+                                .border_color(if !minimal {
+                                    p.border_strong
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .when(!minimal, |s| s.shadow(p.top_rim_shadow()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(if !minimal {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if !minimal { p.text } else { p.text_muted })
+                                .cursor_pointer()
+                                .tooltip(icons::build_tooltip(
+                                    "专业模式：展开工具栏、目录树、缩略图与对比 (E)",
+                                    p.panel_bg,
+                                    p.border_strong,
+                                    p.text,
+                                ))
+                                .when(minimal, |el| {
+                                    el.hover(move |s| s.text_color(p.text))
+                                        .active(move |s| s.bg(p.surface_pressed))
+                                        .on_click(
+                                            cx.listener(|t, _, w, cx| t.toggle_minimal_mode(w, cx)),
+                                        )
+                                })
+                                .child("专业"),
+                        ),
                 )
                 .when(minimal, |el| {
                     let prog = this.icon_anim_progress("titlebar-settings");
@@ -172,14 +217,26 @@ pub(super) fn render_titlebar(
                         div()
                             .id("titlebar-settings")
                             .w(px(26.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
+                            .h(px(26.0))
+                            .rounded(px(6.5))
+                            .border_1()
+                            .border_color(rgba(0x00000000))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .tooltip(icons::build_tooltip("设置", p.panel_bg, p.border, p.text))
-                            .hover(move |s| s.bg(p.surface_hover))
+                            .tooltip(icons::build_tooltip(
+                                "设置",
+                                p.panel_bg,
+                                p.border_strong,
+                                p.text,
+                            ))
+                            .hover(move |s| {
+                                s.bg(p.surface_hover)
+                                    .border_color(p.border_subtle)
+                                    .shadow(p.top_rim_shadow())
+                            })
+                            .active(move |s| s.bg(p.surface_pressed).shadow(p.recessed_shadow()))
                             .on_hover(cx.listener(|t, hovered, w, cx| {
                                 if *hovered {
                                     t.trigger_icon_anim("titlebar-settings", w, cx);
@@ -195,7 +252,7 @@ pub(super) fn render_titlebar(
                             )),
                     )
                 })
-                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border))
+                .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(p.border_subtle))
                 .child(win_ctrl_btn(
                     "win-min",
                     icons::WIN_MIN,
@@ -281,6 +338,13 @@ fn win_ctrl_btn(
                 s.bg(p.danger_hover)
             } else {
                 s.bg(p.glass_control_hover)
+            }
+        })
+        .active(move |s| {
+            if is_close {
+                s.bg(rgb(0xbe123c))
+            } else {
+                s.bg(p.surface_pressed)
             }
         })
         .on_hover(cx.listener(move |t, hovered, w, cx| {

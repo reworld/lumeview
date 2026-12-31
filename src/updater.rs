@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_REPO: &str = "reworld/lumeview";
@@ -184,8 +185,12 @@ impl TransferProgress {
 /// Result of staging a LumeView self-update package.
 #[derive(Debug, Clone)]
 pub enum StagedAppUpdate {
-    /// Current exe directory is writable; invoking `launch_update_script` swaps and restarts.
-    ReadyToRestart { script_path: PathBuf },
+    /// Current exe directory is writable; invoking `launch_staged_update` swaps and restarts
+    /// natively via the staged GUI binary without spawning any console window.
+    ReadyToRestart {
+        staged_exe: PathBuf,
+        target_exe: PathBuf,
+    },
     /// Current exe directory is read-only; extracted files are ready for manual copy.
     ManualFolder { folder_path: PathBuf },
 }
@@ -740,56 +745,153 @@ pub fn download_and_stage_app_update(
 
     let staged_exe = exe_dir.join("lumeview.update.exe");
     fs::copy(&new_exe, &staged_exe).context("写入临时更新程序失败")?;
-
-    let script_path =
-        std::env::temp_dir().join(format!("lumeview_apply_update_{}.cmd", std::process::id()));
-    let cur_str = current_exe.to_string_lossy();
-    let staged_str = staged_exe.to_string_lossy();
-    let pid = std::process::id();
-    let script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         set \"TARGET={cur_str}\"\r\n\
-         set \"STAGED={staged_str}\"\r\n\
-         for /L %%i in (1,1,40) do (\r\n\
-           tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
-           if errorlevel 1 goto swap\r\n\
-           ping -n 1 -w 250 127.0.0.1 >NUL\r\n\
-         )\r\n\
-         :swap\r\n\
-         move /Y \"%STAGED%\" \"%TARGET%\" >NUL\r\n\
-         if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n\
-         del \"%~f0\" >NUL 2>&1\r\n"
-    );
-    fs::write(&script_path, script.as_bytes()).context("创建更新替换脚本失败")?;
     let _ = fs::remove_dir_all(&stage_dir);
 
-    Ok(StagedAppUpdate::ReadyToRestart { script_path })
+    Ok(StagedAppUpdate::ReadyToRestart {
+        staged_exe,
+        target_exe: current_exe,
+    })
 }
 
-/// Launches the detached Windows update-swap script right before LumeView exits.
-pub fn launch_update_script(script_path: &Path) -> Result<()> {
+const ARG_INTERNAL_APPLY_UPDATE: &str = "--internal-apply-update";
+const ARG_INTERNAL_CLEANUP_UPDATE: &str = "--internal-cleanup-update";
+
+/// Launches the staged `lumeview.update.exe` GUI binary in self-swap mode right before the
+/// current process exits. Because the staged binary uses the Windows GUI subsystem, this never
+/// flashes or hangs a CMD / Windows Terminal window and handles arbitrary Unicode paths cleanly.
+pub fn launch_staged_update(staged_exe: &Path, target_exe: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        Command::new("cmd.exe")
-            .args(["/C", &script_path.to_string_lossy()])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        let pid = std::process::id().to_string();
+        Command::new(staged_exe)
+            .arg(ARG_INTERNAL_APPLY_UPDATE)
+            .arg(pid)
+            .arg(target_exe)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("启动更新替换脚本失败")?;
+            .context("启动更新替换程序失败")?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = script_path;
+        let _ = (staged_exe, target_exe);
         Err(anyhow!("自动替换重启仅支持 Windows"))
     }
 }
+
+/// Handles internal self-update CLI modes invoked during an in-place portable upgrade.
+///
+/// Returns `Some(exit_code)` when the process ran as the update helper and should exit
+/// immediately; returns `None` for normal app startup (after spawning background cleanup if
+/// `--internal-cleanup-update` was passed).
+pub fn handle_internal_update_args() -> Option<i32> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().and_then(|s| s.to_str()) == Some(ARG_INTERNAL_APPLY_UPDATE) {
+        let old_pid = args
+            .get(1)
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let Some(target_exe) = args.get(2).map(PathBuf::from) else {
+            return Some(1);
+        };
+        let ok = apply_self_update_helper(old_pid, &target_exe).is_ok();
+        return Some(if ok { 0 } else { 1 });
+    }
+
+    if args.first().and_then(|s| s.to_str()) == Some(ARG_INTERNAL_CLEANUP_UPDATE)
+        && let Some(staged_exe) = args.get(1).map(PathBuf::from)
+    {
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                if !staged_exe.exists() || fs::remove_file(&staged_exe).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+    }
+
+    None
+}
+
+/// Strips internal update flags from `std::env::args_os()` so they are never treated as media paths.
+pub fn filter_startup_paths(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg.to_str() == Some(ARG_INTERNAL_CLEANUP_UPDATE) {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.to_str() == Some(ARG_INTERNAL_APPLY_UPDATE) {
+            let _ = iter.next();
+            let _ = iter.next();
+            continue;
+        }
+        out.push(PathBuf::from(arg));
+    }
+    out
+}
+
+fn apply_self_update_helper(old_pid: u32, target_exe: &Path) -> Result<()> {
+    let self_exe = std::env::current_exe().context("无法获取更新程序路径")?;
+    wait_for_pid_exit(old_pid, Duration::from_secs(15));
+    copy_with_retry(&self_exe, target_exe, 60, Duration::from_millis(100))?;
+
+    Command::new(target_exe)
+        .arg(ARG_INTERNAL_CLEANUP_UPDATE)
+        .arg(&self_exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("重启新版 LumeView 失败")?;
+    Ok(())
+}
+
+fn copy_with_retry(src: &Path, dst: &Path, attempts: usize, delay: Duration) -> Result<()> {
+    let mut last_err = None;
+    for _ in 0..attempts.max(1) {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(delay);
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("覆盖目标可执行文件失败")))
+}
+
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    if pid == 0 {
+        return;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle != 0 {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let _ = WaitForSingleObject(handle, ms);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {}
 
 /// Opens a URL or folder path using the native Windows Shell (`ShellExecuteW`).
 /// Initializes STA COM if needed so it is safe to call from background worker threads
@@ -1889,5 +1991,25 @@ mod tests {
             "FFMPEG: {} -> {} ({} B)",
             ff.tag_name, ff.asset_name, ff.asset_size
         );
+    }
+
+    #[test]
+    fn filter_startup_paths_strips_internal_update_flags() {
+        let args = vec![
+            std::ffi::OsString::from(ARG_INTERNAL_CLEANUP_UPDATE),
+            std::ffi::OsString::from(r"C:\apps\lumeview.update.exe"),
+            std::ffi::OsString::from(r"D:\photos\img.jpg"),
+        ];
+        assert_eq!(
+            filter_startup_paths(args),
+            vec![PathBuf::from(r"D:\photos\img.jpg")]
+        );
+
+        let args2 = vec![
+            std::ffi::OsString::from(ARG_INTERNAL_APPLY_UPDATE),
+            std::ffi::OsString::from("12345"),
+            std::ffi::OsString::from(r"C:\apps\lumeview.exe"),
+        ];
+        assert!(filter_startup_paths(args2).is_empty());
     }
 }

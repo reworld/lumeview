@@ -611,6 +611,7 @@ pub(super) fn render_minimal_image_bar(
         .bg(p.panel_bg)
         .border_1()
         .border_color(p.border)
+        .shadow(p.elevation_shadow(false))
         .flex()
         .flex_row()
         .items_center()
@@ -1089,11 +1090,22 @@ pub(super) fn render_empty_folder_state(
 }
 
 pub(super) fn render_empty_state(
-    app_icon: Option<Arc<RenderImage>>,
+    this: &LumeView,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
+    let app_icon = this.app_icon.clone();
+    let recent_dirs: Vec<std::path::PathBuf> = this
+        .config
+        .recent_dirs
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter(|d| d.is_dir())
+        .take(4)
+        .collect();
+    let format_badges = ["RAW 相机", "HEIC / AVIF", "JXL / SVG", "HDR 视频"];
+
     div()
         .size_full()
         .relative()
@@ -1102,21 +1114,18 @@ pub(super) fn render_empty_state(
         .justify_center()
         .p(px(20.0))
         .child(
-            glass_panel_surface(div(), p, liquid_glass, 20.0, false, true)
+            glass_panel_surface(div(), p, liquid_glass, 14.0, false, true)
                 .relative()
-                .max_w(px(490.0))
+                .max_w(px(500.0))
                 .w_full()
-                .p(px(34.0))
+                .p(px(32.0))
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(14.0))
                 .child(glass_highlight_strip(p, liquid_glass))
                 .child(if let Some(icon) = app_icon {
-                    img(icon)
-                        .w(px(64.0))
-                        .h(px(64.0))
-                        .into_any_element()
+                    img(icon).w(px(64.0)).h(px(64.0)).into_any_element()
                 } else {
                     div()
                         .w(px(56.0))
@@ -1144,7 +1153,29 @@ pub(super) fn render_empty_state(
                         .text_xs()
                         .text_color(p.text_muted)
                         .text_center()
-                        .child("拖拽图片、RAW 照片、视频或文件夹到此处；支持 JPG / PNG / WebP / GIF / SVG / JXL / ARW / CR2 / CR3 / NEF / RAF / DNG 及 MP4 / MOV / MKV / WebM（视频需 FFmpeg）"),
+                        .child(
+                            "拖入图片、相机 RAW、视频或文件夹即可秒开；支持多图同步对比与极速选片",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .children(format_badges.into_iter().map(|tag| {
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(crate::theme::RADIUS_XS))
+                                .bg(p.surface_well)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .text_size(px(11.0))
+                                .text_color(p.text_dim)
+                                .child(tag)
+                        })),
                 )
                 .child(
                     div()
@@ -1161,10 +1192,13 @@ pub(super) fn render_empty_state(
                                 .py(px(8.0))
                                 .rounded(px(999.0))
                                 .bg(p.accent)
+                                .shadow(p.primary_btn_shadow())
                                 .text_color(p.accent_text)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_xs()
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(p.accent).opacity(0.92))
+                                .active(move |s| s.opacity(0.84))
                                 .on_click(cx.listener(|t, _, w, cx| t.open_file_dialog(w, cx)))
                                 .child("打开图片/视频 (Ctrl+O)"),
                         )
@@ -1174,14 +1208,23 @@ pub(super) fn render_empty_state(
                                 .px(px(16.0))
                                 .py(px(8.0))
                                 .rounded(px(999.0))
-                                .bg(p.glass_control)
+                                .bg(p.surface)
                                 .border_1()
-                                .border_color(p.badge_compare)
+                                .border_color(Rgba {
+                                    r: p.badge_compare.r,
+                                    g: p.badge_compare.g,
+                                    b: p.badge_compare.b,
+                                    a: 0.48,
+                                })
+                                .shadow(p.top_rim_shadow())
                                 .text_color(p.badge_compare)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_xs()
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(p.glass_control_hover))
+                                .hover(move |s| s.bg(p.surface_hover).border_color(p.badge_compare))
+                                .active(move |s| {
+                                    s.bg(p.surface_pressed).shadow(p.recessed_shadow())
+                                })
                                 .on_click(
                                     cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
                                 )
@@ -1193,17 +1236,84 @@ pub(super) fn render_empty_state(
                                 .px(px(16.0))
                                 .py(px(8.0))
                                 .rounded(px(999.0))
-                                .bg(p.glass_control)
+                                .bg(p.surface)
                                 .border_1()
-                                .border_color(p.glass_border_outer)
+                                .border_color(p.border_strong)
+                                .shadow(p.top_rim_shadow())
                                 .text_color(p.text)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_xs()
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(p.glass_control_hover))
+                                .hover(move |s| s.bg(p.surface_hover))
+                                .active(move |s| {
+                                    s.bg(p.surface_pressed).shadow(p.recessed_shadow())
+                                })
                                 .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
                                 .child("打开文件夹"),
                         ),
-                ),
+                )
+                .when(!recent_dirs.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .mt(px(8.0))
+                            .pt(px(12.0))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_dim)
+                                    .child("最近打开"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .children(recent_dirs.into_iter().enumerate().map(
+                                        |(idx, dir)| {
+                                            let name = dir
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| {
+                                                    dir.to_string_lossy().into_owned()
+                                                });
+                                            let full_tip = dir.to_string_lossy().into_owned();
+                                            div()
+                                                .id(ElementId::named_usize("empty-recent-dir", idx))
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(crate::theme::RADIUS_SM))
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(p.surface_hover)
+                                                        .border_color(p.accent)
+                                                        .text_color(p.text)
+                                                })
+                                                .tooltip(icons::build_tooltip(
+                                                    full_tip, p.panel_bg, p.border, p.text,
+                                                ))
+                                                .on_click(cx.listener(move |t, _, w, cx| {
+                                                    t.open_path(dir.clone(), w, cx);
+                                                }))
+                                                .child(name)
+                                        },
+                                    )),
+                            ),
+                    )
+                }),
         )
 }

@@ -379,12 +379,14 @@ pub fn icon_animated(
 }
 
 pub fn build_tooltip(
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     bg: Rgba,
     border: Rgba,
     fg: Rgba,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
     move |_, cx| {
+        let label = label.clone();
         cx.new(move |_| SimpleTooltip {
             label,
             bg,
@@ -396,7 +398,7 @@ pub fn build_tooltip(
 }
 
 struct SimpleTooltip {
-    label: &'static str,
+    label: gpui::SharedString,
     bg: Rgba,
     border: Rgba,
     fg: Rgba,
@@ -413,7 +415,7 @@ impl gpui::Render for SimpleTooltip {
             .border_color(self.border)
             .text_xs()
             .text_color(self.fg)
-            .child(self.label)
+            .child(self.label.clone())
     }
 }
 
