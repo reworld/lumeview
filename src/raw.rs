@@ -51,21 +51,28 @@ fn finalize_raw_dynamic(
     max_dim: u32,
 ) -> (RgbaImage, u32, u32, u32, u32, bool) {
     let (raw_w, raw_h) = (img.width(), img.height());
-    let (orig_w, orig_h) = if matches!(orient, 5 | 6 | 7 | 8) {
+    let (orig_w, orig_h) = if matches!(orient, 5..=8) {
         (raw_h, raw_w)
     } else {
         (raw_w, raw_h)
     };
-    if let DynamicImage::ImageRgb8(ref rgb) = img {
-        if let Some(bgra) = rgb8_downsample_oriented_to_bgra8(rgb, orient, max_dim) {
-            let (dw, dh) = bgra.dimensions();
-            let downscaled = dw < orig_w || dh < orig_h;
-            return (bgra, dw, dh, orig_w, orig_h, downscaled);
-        }
+    if let DynamicImage::ImageRgb8(ref rgb) = img
+        && let Some(bgra) = rgb8_downsample_oriented_to_bgra8(rgb, orient, max_dim)
+    {
+        let (dw, dh) = bgra.dimensions();
+        let downscaled = dw < orig_w || dh < orig_h;
+        return (bgra, dw, dh, orig_w, orig_h, downscaled);
     }
     let oriented = apply_orientation(img, orient);
     let (bgra, w, h, _, downscaled) = dynamic_to_bgra_capped(oriented, max_dim);
-    (bgra, w, h, orig_w, orig_h, downscaled || w < orig_w || h < orig_h)
+    (
+        bgra,
+        w,
+        h,
+        orig_w,
+        orig_h,
+        downscaled || w < orig_w || h < orig_h,
+    )
 }
 
 /// Decodes a RAW file to BGRA8 for full viewport viewing (picks the largest embedded preview).
@@ -92,15 +99,54 @@ pub fn decode_raw_full_with_orientation(
 
     let header_orient = known_orientation
         .filter(|&v| (1..=8).contains(&v) && v != 1)
-        .or_else(|| parse_tiff_orientation_file(&mut file, file_len).filter(|&v| (1..=8).contains(&v)))
+        .or_else(|| {
+            parse_tiff_orientation_file(&mut file, file_len).filter(|&v| (1..=8).contains(&v))
+        })
         .unwrap_or_else(|| known_orientation.unwrap_or_else(|| read_exif_orientation(path)));
 
     let mut candidates = collect_jpeg_candidates_file(&mut file, file_len, &ext);
-    candidates.sort_by(|a, b| b.pixels().cmp(&a.pixels()).then_with(|| b.length.cmp(&a.length)));
+    candidates.sort_by(|a, b| {
+        b.pixels()
+            .cmp(&a.pixels())
+            .then_with(|| b.length.cmp(&a.length))
+    });
     for cand in candidates {
         if let Some(slice) = read_slice(&mut file, file_len, cand.offset as u64, cand.length as u64)
+            && let Ok(img) = image::load_from_memory_with_format(&slice, ImageFormat::Jpeg)
         {
-            if let Ok(img) = image::load_from_memory_with_format(&slice, ImageFormat::Jpeg) {
+            let orient = if header_orient != 1 {
+                header_orient
+            } else {
+                cand.orientation
+            };
+            let (bgra, w, h, orig_w, orig_h, downscaled) =
+                finalize_raw_dynamic(img, orient, max_dim);
+            return Ok(DecodedRaw {
+                bgra,
+                width: w,
+                height: h,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                downscaled,
+                format_name: format!("RAW ({ext}) · 机内预览"),
+                is_embedded_preview: true,
+            });
+        }
+    }
+
+    // Bounded signature-scan fallback if structured headers yielded no usable preview.
+    let scan_len = file_len.min(MAX_FALLBACK_SCAN_BYTES);
+    if let Some(prefix) = read_slice(&mut file, file_len, 0, scan_len) {
+        let mut fallback = scan_embedded_jpegs(&prefix);
+        fallback.sort_by(|a, b| {
+            b.pixels()
+                .cmp(&a.pixels())
+                .then_with(|| b.length.cmp(&a.length))
+        });
+        for cand in fallback {
+            if let Some(slice) = prefix.get(cand.offset..cand.offset.saturating_add(cand.length))
+                && let Ok(img) = image::load_from_memory_with_format(slice, ImageFormat::Jpeg)
+            {
                 let orient = if header_orient != 1 {
                     header_orient
                 } else {
@@ -118,36 +164,6 @@ pub fn decode_raw_full_with_orientation(
                     format_name: format!("RAW ({ext}) · 机内预览"),
                     is_embedded_preview: true,
                 });
-            }
-        }
-    }
-
-    // Bounded signature-scan fallback if structured headers yielded no usable preview.
-    let scan_len = file_len.min(MAX_FALLBACK_SCAN_BYTES);
-    if let Some(prefix) = read_slice(&mut file, file_len, 0, scan_len) {
-        let mut fallback = scan_embedded_jpegs(&prefix);
-        fallback.sort_by(|a, b| b.pixels().cmp(&a.pixels()).then_with(|| b.length.cmp(&a.length)));
-        for cand in fallback {
-            if let Some(slice) = prefix.get(cand.offset..cand.offset.saturating_add(cand.length)) {
-                if let Ok(img) = image::load_from_memory_with_format(slice, ImageFormat::Jpeg) {
-                    let orient = if header_orient != 1 {
-                        header_orient
-                    } else {
-                        cand.orientation
-                    };
-                    let (bgra, w, h, orig_w, orig_h, downscaled) =
-                        finalize_raw_dynamic(img, orient, max_dim);
-                    return Ok(DecodedRaw {
-                        bgra,
-                        width: w,
-                        height: h,
-                        orig_width: orig_w,
-                        orig_height: orig_h,
-                        downscaled,
-                        format_name: format!("RAW ({ext}) · 机内预览"),
-                        is_embedded_preview: true,
-                    });
-                }
             }
         }
     }
@@ -206,8 +222,30 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
 
     for cand in candidates {
         if let Some(slice) = read_slice(&mut file, file_len, cand.offset as u64, cand.length as u64)
+            && let Ok(img) = image::load_from_memory_with_format(&slice, ImageFormat::Jpeg)
         {
-            if let Ok(img) = image::load_from_memory_with_format(&slice, ImageFormat::Jpeg) {
+            let orient = if header_orient != 1 {
+                header_orient
+            } else {
+                cand.orientation
+            };
+            let small = resize_thumb_fast(img, max_dim);
+            return Ok(if orient != 1 {
+                apply_orientation(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+            } else {
+                small
+            });
+        }
+    }
+
+    let scan_len = file_len.min(MAX_FALLBACK_SCAN_BYTES);
+    if let Some(prefix) = read_slice(&mut file, file_len, 0, scan_len) {
+        let mut fallback = scan_embedded_jpegs(&prefix);
+        fallback.sort_by_key(|a| a.pixels());
+        for cand in fallback {
+            if let Some(slice) = prefix.get(cand.offset..cand.offset.saturating_add(cand.length))
+                && let Ok(img) = image::load_from_memory_with_format(slice, ImageFormat::Jpeg)
+            {
                 let orient = if header_orient != 1 {
                     header_orient
                 } else {
@@ -219,29 +257,6 @@ pub fn decode_raw_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
                 } else {
                     small
                 });
-            }
-        }
-    }
-
-    let scan_len = file_len.min(MAX_FALLBACK_SCAN_BYTES);
-    if let Some(prefix) = read_slice(&mut file, file_len, 0, scan_len) {
-        let mut fallback = scan_embedded_jpegs(&prefix);
-        fallback.sort_by(|a, b| a.pixels().cmp(&b.pixels()));
-        for cand in fallback {
-            if let Some(slice) = prefix.get(cand.offset..cand.offset.saturating_add(cand.length)) {
-                if let Ok(img) = image::load_from_memory_with_format(slice, ImageFormat::Jpeg) {
-                    let orient = if header_orient != 1 {
-                        header_orient
-                    } else {
-                        cand.orientation
-                    };
-                    let small = resize_thumb_fast(img, max_dim);
-                    return Ok(if orient != 1 {
-                        apply_orientation(DynamicImage::ImageRgba8(small), orient).into_rgba8()
-                    } else {
-                        small
-                    });
-                }
             }
         }
     }
@@ -293,14 +308,13 @@ fn collect_jpeg_candidates_file(file: &mut File, file_len: u64, ext: &str) -> Ve
     };
 
     // 1. Fuji RAF dedicated header (`FUJIFILMCCD-RAW`).
-    if (ext == "RAF" || head.starts_with(b"FUJIFILMCCD-RAW")) && head.len() >= 0x5C {
-        if let (Some(offset), Some(length)) = (read_u32_be(&head, 0x54), read_u32_be(&head, 0x58)) {
-            if let Some(cand) = build_candidate_file(file, file_len, offset as u64, length as u64) {
-                if seen_offsets.insert(cand.offset) {
-                    out.push(cand);
-                }
-            }
-        }
+    if (ext == "RAF" || head.starts_with(b"FUJIFILMCCD-RAW"))
+        && head.len() >= 0x5C
+        && let (Some(offset), Some(length)) = (read_u32_be(&head, 0x54), read_u32_be(&head, 0x58))
+        && let Some(cand) = build_candidate_file(file, file_len, offset as u64, length as u64)
+        && seen_offsets.insert(cand.offset)
+    {
+        out.push(cand);
     }
 
     // 2. Canon CR3 ISOBMFF box parser (`PRVW` / `THMB`).
@@ -330,7 +344,7 @@ fn build_candidate_file(
     offset: u64,
     length: u64,
 ) -> Option<JpegCandidate> {
-    if length < 512 || length > MAX_PREVIEW_SLICE_BYTES {
+    if !(512..=MAX_PREVIEW_SLICE_BYTES).contains(&length) {
         return None;
     }
     let end = offset.checked_add(length)?;
@@ -412,22 +426,29 @@ fn walk_isobmff_boxes_file(
             });
             if let Some(c) = cand {
                 out.push(c);
-            } else if let Some(body) =
-                read_slice(file, file_len, body_start, (box_end - body_start).min(MAX_PREVIEW_SLICE_BYTES))
-            {
+            } else if let Some(body) = read_slice(
+                file,
+                file_len,
+                body_start,
+                (box_end - body_start).min(MAX_PREVIEW_SLICE_BYTES),
+            ) {
                 for mut c in scan_embedded_jpegs(&body) {
                     c.offset = c.offset.saturating_add(body_start as usize);
                     out.push(c);
                 }
             }
-        } else if &box_type == b"THMB" && body_start.saturating_add(12) <= box_end {
-            if let Some(body) =
-                read_slice(file, file_len, body_start, (box_end - body_start).min(8 * 1024 * 1024))
-            {
-                for mut c in scan_embedded_jpegs(&body) {
-                    c.offset = c.offset.saturating_add(body_start as usize);
-                    out.push(c);
-                }
+        } else if &box_type == b"THMB"
+            && body_start.saturating_add(12) <= box_end
+            && let Some(body) = read_slice(
+                file,
+                file_len,
+                body_start,
+                (box_end - body_start).min(8 * 1024 * 1024),
+            )
+        {
+            for mut c in scan_embedded_jpegs(&body) {
+                c.offset = c.offset.saturating_add(body_start as usize);
+                out.push(c);
             }
         }
 
@@ -512,24 +533,20 @@ fn parse_tiff_jpegs_file(file: &mut File, file_len: u64, head: &[u8]) -> Vec<Jpe
 
             match tag {
                 0x0201 => {
-                    jpeg_off =
-                        read_scalar_usize(&table_and_next, field_type, count, val_field, le)
-                            .map(|v| v as u64)
+                    jpeg_off = read_scalar_usize(&table_and_next, field_type, count, val_field, le)
+                        .map(|v| v as u64)
                 }
                 0x0202 => {
-                    jpeg_len =
-                        read_scalar_usize(&table_and_next, field_type, count, val_field, le)
-                            .map(|v| v as u64)
+                    jpeg_len = read_scalar_usize(&table_and_next, field_type, count, val_field, le)
+                        .map(|v| v as u64)
                 }
                 0x0111 if count == 1 => {
-                    strip_off =
-                        read_scalar_usize(&table_and_next, field_type, count, val_field, le)
-                            .map(|v| v as u64)
+                    strip_off = read_scalar_usize(&table_and_next, field_type, count, val_field, le)
+                        .map(|v| v as u64)
                 }
                 0x0117 if count == 1 => {
-                    strip_len =
-                        read_scalar_usize(&table_and_next, field_type, count, val_field, le)
-                            .map(|v| v as u64)
+                    strip_len = read_scalar_usize(&table_and_next, field_type, count, val_field, le)
+                        .map(|v| v as u64)
                 }
                 0x0103 => {
                     compression =
@@ -537,9 +554,16 @@ fn parse_tiff_jpegs_file(file: &mut File, file_len: u64, head: &[u8]) -> Vec<Jpe
                             .map(|v| v as u32)
                 }
                 0x014A => {
-                    for sub in
-                        read_u32_array_file(file, file_len, &table_and_next, field_type, count, val_field, le, 32)
-                    {
+                    for sub in read_u32_array_file(
+                        file,
+                        file_len,
+                        &table_and_next,
+                        field_type,
+                        count,
+                        val_field,
+                        le,
+                        32,
+                    ) {
                         queue.push(sub as u64);
                     }
                 }
@@ -554,31 +578,31 @@ fn parse_tiff_jpegs_file(file: &mut File, file_len: u64, head: &[u8]) -> Vec<Jpe
             }
         }
 
-        if let (Some(o), Some(l)) = (jpeg_off, jpeg_len) {
-            if let Some(cand) = build_candidate_file(file, file_len, o, l) {
-                out.push(cand);
-            }
+        if let (Some(o), Some(l)) = (jpeg_off, jpeg_len)
+            && let Some(cand) = build_candidate_file(file, file_len, o, l)
+        {
+            out.push(cand);
         }
         if let (Some(o), Some(l)) = (strip_off, strip_len) {
             let looks_jpeg = matches!(compression, Some(6 | 7))
                 || read_exact_at(file, file_len, o, 3).as_deref() == Some(&[0xFF, 0xD8, 0xFF]);
-            if looks_jpeg {
-                if let Some(cand) = build_candidate_file(file, file_len, o, l) {
-                    out.push(cand);
-                }
+            if looks_jpeg && let Some(cand) = build_candidate_file(file, file_len, o, l) {
+                out.push(cand);
             }
         }
 
-        if let Some(next_ifd) = read_u32(&table_and_next, table_len, le).map(|v| v as u64) {
-            if next_ifd != 0 && next_ifd < file_len {
-                queue.push(next_ifd);
-            }
+        if let Some(next_ifd) = read_u32(&table_and_next, table_len, le).map(|v| v as u64)
+            && next_ifd != 0
+            && next_ifd < file_len
+        {
+            queue.push(next_ifd);
         }
     }
 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_u32_array_file(
     file: &mut File,
     file_len: u64,
@@ -607,10 +631,10 @@ fn read_u32_array_file(
     };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        if let Some(off) = i.checked_mul(4) {
-            if let Some(v) = read_u32(&arr, off, le) {
-                out.push(v);
-            }
+        if let Some(off) = i.checked_mul(4)
+            && let Some(v) = read_u32(&arr, off, le)
+        {
+            out.push(v);
         }
     }
     out
@@ -622,12 +646,11 @@ fn collect_jpeg_candidates(data: &[u8], ext: &str) -> Vec<JpegCandidate> {
     let mut seen_offsets = HashSet::new();
 
     // 1. Fuji RAF dedicated header (`FUJIFILMCCD-RAW`).
-    if ext == "RAF" || data.starts_with(b"FUJIFILMCCD-RAW") {
-        if let Some(cand) = parse_fuji_raf_jpeg(data) {
-            if seen_offsets.insert(cand.offset) {
-                out.push(cand);
-            }
-        }
+    if (ext == "RAF" || data.starts_with(b"FUJIFILMCCD-RAW"))
+        && let Some(cand) = parse_fuji_raf_jpeg(data)
+        && seen_offsets.insert(cand.offset)
+    {
+        out.push(cand);
     }
 
     // 2. Canon CR3 ISOBMFF box parser (`PRVW` / `THMB`).
@@ -838,28 +861,25 @@ fn parse_tiff_jpegs(data: &[u8]) -> Vec<JpegCandidate> {
             }
         }
 
-        if let (Some(o), Some(l)) = (jpeg_off, jpeg_len) {
-            if let Some(cand) = build_candidate(data, o, l) {
-                out.push(cand);
-            }
+        if let (Some(o), Some(l)) = (jpeg_off, jpeg_len)
+            && let Some(cand) = build_candidate(data, o, l)
+        {
+            out.push(cand);
         }
         if let (Some(o), Some(l)) = (strip_off, strip_len) {
             let looks_jpeg = matches!(compression, Some(6 | 7))
-                || o.checked_add(3)
-                    .and_then(|end| data.get(o..end))
-                    == Some(&[0xFF, 0xD8, 0xFF]);
-            if looks_jpeg {
-                if let Some(cand) = build_candidate(data, o, l) {
-                    out.push(cand);
-                }
+                || o.checked_add(3).and_then(|end| data.get(o..end)) == Some(&[0xFF, 0xD8, 0xFF]);
+            if looks_jpeg && let Some(cand) = build_candidate(data, o, l) {
+                out.push(cand);
             }
         }
 
         let next_ptr_off = ifd_off + 2 + entry_count * 12;
-        if let Some(next_ifd) = read_u32(data, next_ptr_off, le).map(|v| v as usize) {
-            if next_ifd != 0 && next_ifd < data.len() {
-                queue.push(next_ifd);
-            }
+        if let Some(next_ifd) = read_u32(data, next_ptr_off, le).map(|v| v as usize)
+            && next_ifd != 0
+            && next_ifd < data.len()
+        {
+            queue.push(next_ifd);
         }
     }
 
@@ -880,18 +900,20 @@ fn scan_embedded_jpegs_range(data: &[u8], start: usize, end: usize) -> Vec<JpegC
             break;
         };
         let soi = pos + rel;
-        if let Some((w, h, orient, approx_end)) = probe_jpeg_stream(data, soi, limit) {
-            if w >= 128 && h >= 96 && approx_end > soi + 512 {
-                out.push(JpegCandidate {
-                    offset: soi,
-                    length: approx_end - soi,
-                    width: w,
-                    height: h,
-                    orientation: orient,
-                });
-                pos = approx_end;
-                continue;
-            }
+        if let Some((w, h, orient, approx_end)) = probe_jpeg_stream(data, soi, limit)
+            && w >= 128
+            && h >= 96
+            && approx_end > soi + 512
+        {
+            out.push(JpegCandidate {
+                offset: soi,
+                length: approx_end - soi,
+                width: w,
+                height: h,
+                orientation: orient,
+            });
+            pos = approx_end;
+            continue;
         }
         pos = soi + 3;
     }
@@ -1033,7 +1055,7 @@ fn parse_jpeg_dimensions(slice: &[u8]) -> Option<(u32, u32)> {
         if seg_len < 2 || pos + seg_len > slice.len() {
             return None;
         }
-        if matches!(marker, 0xC0 | 0xC1 | 0xC2) && seg_len >= 7 {
+        if matches!(marker, 0xC0..=0xC2) && seg_len >= 7 {
             let h = u16::from_be_bytes([slice[pos + 3], slice[pos + 4]]) as u32;
             let w = u16::from_be_bytes([slice[pos + 5], slice[pos + 6]]) as u32;
             return Some((w, h));
@@ -1148,10 +1170,10 @@ fn read_u32_array(
     };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        if let Some(off) = i.checked_mul(4).and_then(|d| ptr.checked_add(d)) {
-            if let Some(v) = read_u32(data, off, le) {
-                out.push(v);
-            }
+        if let Some(off) = i.checked_mul(4).and_then(|d| ptr.checked_add(d))
+            && let Some(v) = read_u32(data, off, le)
+        {
+            out.push(v);
         }
     }
     out

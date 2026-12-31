@@ -6,7 +6,9 @@
 //! `tar.exe` (`libarchive`) so `lumeview.exe` incurs zero heavy HTTP/TLS crate bloat.
 
 use crate::config::managed_components_dir;
-use crate::mpv::{invalidate_libmpv_api_cache, locate_libmpv_with_source, probe_libmpv_api_version};
+use crate::mpv::{
+    invalidate_libmpv_api_cache, locate_libmpv_with_source, probe_libmpv_api_version,
+};
 use crate::video::{
     FfmpegCapabilities, ToolSource, VideoTools, invalidate_ffmpeg_caps_cache,
     locate_video_tools_with_source, probe_ffmpeg_capabilities,
@@ -367,11 +369,12 @@ pub fn check_ffmpeg_release() -> Result<ComponentReleaseInfo> {
         .find(|a| a.name.eq_ignore_ascii_case("checksums.sha256") || a.name.ends_with(".sha256"))
         .map(|a| a.browser_download_url.clone());
 
-    let effective_tag = if rel.tag_name.eq_ignore_ascii_case("latest") && !rel.published_at.is_empty() {
-        short_date(&rel.published_at)
-    } else {
-        rel.tag_name
-    };
+    let effective_tag =
+        if rel.tag_name.eq_ignore_ascii_case("latest") && !rel.published_at.is_empty() {
+            short_date(&rel.published_at)
+        } else {
+            rel.tag_name
+        };
 
     Ok(ComponentReleaseInfo {
         kind: ComponentKind::Ffmpeg,
@@ -421,7 +424,10 @@ fn pick_ffmpeg_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     // Prefer compact LGPL shared ZIP (~85 MB, native Win10/11 zip support, MIT-compatible).
     assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("ffmpeg-master-latest-win64-lgpl-shared.zip"))
+        .find(|a| {
+            a.name
+                .eq_ignore_ascii_case("ffmpeg-master-latest-win64-lgpl-shared.zip")
+        })
         .or_else(|| {
             assets.iter().find(|a| {
                 let n = a.name.to_ascii_lowercase();
@@ -480,17 +486,22 @@ pub fn install_component(
         );
         let actual_sha = sha256_file(&archive_path)?;
         if let Some(cs_url) = &release.checksum_url {
-            if let Ok(cs_text) = http_get_text(cs_url) {
-                if let Some(expected) = extract_sha256_from_text(&cs_text, Some(&release.asset_name))
-                {
-                    if !actual_sha.eq_ignore_ascii_case(&expected) {
-                        return Err(anyhow!(
-                            "SHA-256 校验失败（期望 {}…，实际 {}…）",
-                            &expected[..12.min(expected.len())],
-                            &actual_sha[..12.min(actual_sha.len())]
-                        ));
-                    }
-                }
+            let cs_text = http_get_text(cs_url).context(
+                "拉取官方 SHA-256 校验文件失败，为保障安全已中止安装（请检查网络后重试）",
+            )?;
+            let expected = extract_sha256_from_text(&cs_text, Some(&release.asset_name))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "校验文件中未找到 {} 对应的 SHA-256 摘要，已中止安装",
+                        release.asset_name
+                    )
+                })?;
+            if !actual_sha.eq_ignore_ascii_case(&expected) {
+                return Err(anyhow!(
+                    "SHA-256 校验失败（期望 {}…，实际 {}…）",
+                    &expected[..12.min(expected.len())],
+                    &actual_sha[..12.min(actual_sha.len())]
+                ));
             }
         }
 
@@ -513,17 +524,14 @@ pub fn install_component(
             0,
         );
         let dest_dir = component_dir(release.kind)?;
+        let staged_install_dir = dest_dir.with_extension("new");
+        let _ = fs::remove_dir_all(&staged_install_dir);
         let installed_target = match release.kind {
             ComponentKind::Mpv => {
                 let dll_src = find_file_recursive(&extract_dir, &["libmpv-2.dll", "mpv-2.dll"])
                     .ok_or_else(|| anyhow!("压缩包中未找到 libmpv-2.dll"))?;
                 let src_parent = dll_src.parent().unwrap_or(&extract_dir);
-                if dest_dir.exists() {
-                    fs::remove_dir_all(&dest_dir).context(
-                        "无法覆盖旧版 libmpv（请先停止当前视频播放再重试）",
-                    )?;
-                }
-                fs::create_dir_all(&dest_dir)?;
+                fs::create_dir_all(&staged_install_dir)?;
                 // Copy libmpv-2.dll plus any companion runtime DLLs in the same directory.
                 for entry in fs::read_dir(src_parent)?.flatten() {
                     let p = entry.path();
@@ -531,21 +539,24 @@ pub fn install_component(
                         && p.extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                        && let Some(name) = p.file_name()
                     {
-                        if let Some(name) = p.file_name() {
-                            fs::copy(&p, dest_dir.join(name))?;
-                        }
+                        fs::copy(&p, staged_install_dir.join(name))?;
                     }
                 }
-                let final_dll = dest_dir.join(
-                    dll_src
-                        .file_name()
-                        .unwrap_or_else(|| std::ffi::OsStr::new("libmpv-2.dll")),
-                );
-                if !final_dll.is_file() {
+                let dll_name = dll_src
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("libmpv-2.dll"));
+                if !staged_install_dir.join(dll_name).is_file() {
+                    let _ = fs::remove_dir_all(&staged_install_dir);
                     return Err(anyhow!("安装 libmpv-2.dll 失败"));
                 }
-                final_dll
+                swap_dir_atomically(
+                    &staged_install_dir,
+                    &dest_dir,
+                    "无法覆盖旧版 libmpv（请先停止当前视频播放再重试）",
+                )?;
+                dest_dir.join(dll_name)
             }
             ComponentKind::Ffmpeg => {
                 let ff_src = find_file_recursive(&extract_dir, &["ffmpeg.exe"])
@@ -555,13 +566,8 @@ pub fn install_component(
                 if !fp_src.is_file() {
                     return Err(anyhow!("压缩包中未找到同级 ffprobe.exe"));
                 }
-                if dest_dir.exists() {
-                    fs::remove_dir_all(&dest_dir).context(
-                        "无法覆盖旧版 FFmpeg（请先停止当前视频播放再重试）",
-                    )?;
-                }
-                let dest_bin = dest_dir.join("bin");
-                fs::create_dir_all(&dest_bin)?;
+                let staged_bin = staged_install_dir.join("bin");
+                fs::create_dir_all(&staged_bin)?;
                 for entry in fs::read_dir(src_bin)?.flatten() {
                     let p = entry.path();
                     if p.is_file() {
@@ -573,15 +579,24 @@ pub fn install_component(
                                 n.eq_ignore_ascii_case("ffmpeg.exe")
                                     || n.eq_ignore_ascii_case("ffprobe.exe")
                             });
-                        if keep {
-                            if let Some(name) = p.file_name() {
-                                fs::copy(&p, dest_bin.join(name))?;
-                            }
+                        if keep && let Some(name) = p.file_name() {
+                            fs::copy(&p, staged_bin.join(name))?;
                         }
                     }
                 }
+                if !staged_bin.join("ffmpeg.exe").is_file()
+                    || !staged_bin.join("ffprobe.exe").is_file()
+                {
+                    let _ = fs::remove_dir_all(&staged_install_dir);
+                    return Err(anyhow!("安装 FFmpeg 可执行文件失败"));
+                }
+                swap_dir_atomically(
+                    &staged_install_dir,
+                    &dest_dir,
+                    "无法覆盖旧版 FFmpeg（请先停止当前视频播放再重试）",
+                )?;
                 invalidate_ffmpeg_caps_cache();
-                dest_bin.join("ffmpeg.exe")
+                dest_dir.join("bin").join("ffmpeg.exe")
             }
         };
 
@@ -598,6 +613,30 @@ pub fn install_component(
 
     let _ = fs::remove_dir_all(&staging);
     res
+}
+
+/// Replaces `dest_dir` with `staged_dir` using a rollback-safe rename dance so an interrupted
+/// upgrade never leaves an existing component installation broken.
+fn swap_dir_atomically(staged_dir: &Path, dest_dir: &Path, busy_msg: &str) -> Result<()> {
+    let backup_dir = dest_dir.with_extension("old");
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    let had_existing = dest_dir.exists();
+    if had_existing {
+        fs::rename(dest_dir, &backup_dir).with_context(|| busy_msg.to_string())?;
+    }
+    if let Err(err) = fs::rename(staged_dir, dest_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, dest_dir);
+        }
+        let _ = fs::remove_dir_all(staged_dir);
+        return Err(err).with_context(|| busy_msg.to_string());
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(())
 }
 
 /// Downloads, verifies, and stages a LumeView portable update for safe swap-and-restart.
@@ -630,7 +669,13 @@ pub fn download_and_stage_app_update(
         0,
         release.asset_size,
     );
-    http_download_file(asset_url, &archive_path, release.asset_size, progress, cancel)?;
+    http_download_file(
+        asset_url,
+        &archive_path,
+        release.asset_size,
+        progress,
+        cancel,
+    )?;
     if cancel.load(AtomicOrdering::Relaxed) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(anyhow!("下载已取消"));
@@ -644,15 +689,15 @@ pub fn download_and_stage_app_update(
         0,
     );
     let actual_sha = sha256_file(&archive_path)?;
-    if let Some(expected) = &release.expected_sha256 {
-        if !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(anyhow!(
-                "安装包 SHA-256 校验失败（期望 {}…，实际 {}…）",
-                &expected[..12.min(expected.len())],
-                &actual_sha[..12.min(actual_sha.len())]
-            ));
-        }
+    if let Some(expected) = &release.expected_sha256
+        && !actual_sha.eq_ignore_ascii_case(expected)
+    {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(anyhow!(
+            "安装包 SHA-256 校验失败（期望 {}…，实际 {}…）",
+            &expected[..12.min(expected.len())],
+            &actual_sha[..12.min(actual_sha.len())]
+        ));
     }
 
     set_stage(
@@ -696,10 +741,8 @@ pub fn download_and_stage_app_update(
     let staged_exe = exe_dir.join("lumeview.update.exe");
     fs::copy(&new_exe, &staged_exe).context("写入临时更新程序失败")?;
 
-    let script_path = std::env::temp_dir().join(format!(
-        "lumeview_apply_update_{}.cmd",
-        std::process::id()
-    ));
+    let script_path =
+        std::env::temp_dir().join(format!("lumeview_apply_update_{}.cmd", std::process::id()));
     let cur_str = current_exe.to_string_lossy();
     let staged_str = staged_exe.to_string_lossy();
     let pid = std::process::id();
@@ -778,7 +821,10 @@ pub fn open_external_target(target: &str) -> Result<()> {
             ) -> isize;
         }
         let co_hr = unsafe {
-            CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            CoInitializeEx(
+                null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
         };
         let need_uninit = co_hr == 0 || co_hr == 1;
         let op: Vec<u16> = OsStr::new("open")
@@ -845,10 +891,10 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if let Ok(zo) = z.output() {
-                if zo.status.success() {
-                    return Ok(());
-                }
+            if let Ok(zo) = z.output()
+                && zo.status.success()
+            {
+                return Ok(());
             }
             return Err(anyhow!(
                 "系统内置 tar.exe 无法解压 .7z（Windows 11 / 新版 Windows 10 原生支持），请安装 7-Zip 或前往发布页手动解压 libmpv-2.dll"
@@ -888,12 +934,11 @@ fn find_file_recursive(root: &Path, names: &[&str]) -> Option<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if names.iter().any(|n| fname.eq_ignore_ascii_case(n)) {
-                        return Some(p);
-                    }
-                }
+            } else if p.is_file()
+                && let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                && names.iter().any(|n| fname.eq_ignore_ascii_case(n))
+            {
+                return Some(p);
             }
         }
     }
@@ -971,7 +1016,10 @@ pub fn parse_release_notes_markdown(body: &str) -> Vec<ReleaseNoteBlock> {
         }
 
         // Bullet / numbered list items (supporting nested indentation).
-        let leading_spaces = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let leading_spaces = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
         let after_indent = &line[leading_spaces..];
         let bullet_rest = if let Some(r) = after_indent
             .strip_prefix("- ")
@@ -1015,22 +1063,22 @@ pub fn parse_release_notes_markdown(body: &str) -> Vec<ReleaseNoteBlock> {
 }
 
 fn split_bold_lead(raw: &str) -> (Option<String>, String) {
-    if let Some(after_open) = raw.strip_prefix("**") {
-        if let Some(end_idx) = after_open.find("**") {
-            let lead_raw = &after_open[..end_idx];
-            let tail_raw = after_open[end_idx + 2..].trim_start();
-            let lead_clean = clean_inline_markdown(lead_raw);
-            if !lead_clean.is_empty() {
-                let tail_trimmed = tail_raw
-                    .strip_prefix('：')
-                    .or_else(|| tail_raw.strip_prefix(':'))
-                    .or_else(|| tail_raw.strip_prefix("—"))
-                    .or_else(|| tail_raw.strip_prefix('-'))
-                    .map(str::trim_start)
-                    .unwrap_or(tail_raw);
-                let tail_clean = clean_inline_markdown(tail_trimmed);
-                return (Some(lead_clean), tail_clean);
-            }
+    if let Some(after_open) = raw.strip_prefix("**")
+        && let Some(end_idx) = after_open.find("**")
+    {
+        let lead_raw = &after_open[..end_idx];
+        let tail_raw = after_open[end_idx + 2..].trim_start();
+        let lead_clean = clean_inline_markdown(lead_raw);
+        if !lead_clean.is_empty() {
+            let tail_trimmed = tail_raw
+                .strip_prefix('：')
+                .or_else(|| tail_raw.strip_prefix(':'))
+                .or_else(|| tail_raw.strip_prefix("—"))
+                .or_else(|| tail_raw.strip_prefix('-'))
+                .map(str::trim_start)
+                .unwrap_or(tail_raw);
+            let tail_clean = clean_inline_markdown(tail_trimmed);
+            return (Some(lead_clean), tail_clean);
         }
     }
     (None, clean_inline_markdown(raw))
@@ -1104,19 +1152,19 @@ pub fn extract_sha256_from_text(text: &str, target_filename: Option<&str>) -> Op
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.to_ascii_lowercase().contains(&target_lower) {
-                if let Some(hex) = find_64_hex_token(trimmed) {
-                    return Some(hex);
-                }
+            if trimmed.to_ascii_lowercase().contains(&target_lower)
+                && let Some(hex) = find_64_hex_token(trimmed)
+            {
+                return Some(hex);
             }
         }
     }
     if target_filename.is_none() {
         for line in text.lines() {
-            if line.to_ascii_lowercase().contains("sha256") {
-                if let Some(hex) = find_64_hex_token(line) {
-                    return Some(hex);
-                }
+            if line.to_ascii_lowercase().contains("sha256")
+                && let Some(hex) = find_64_hex_token(line)
+            {
+                return Some(hex);
             }
         }
     }
@@ -1183,7 +1231,8 @@ fn http_download_file(
     progress: &Arc<Mutex<TransferProgress>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut file = File::create(dest).with_context(|| format!("无法创建文件: {}", dest.display()))?;
+    let mut file =
+        File::create(dest).with_context(|| format!("无法创建文件: {}", dest.display()))?;
     let mut written: u64 = 0;
     win_net::winhttp_request(url, Some(cancel), &mut |chunk, _dl, total| {
         if cancel.load(AtomicOrdering::Relaxed) {
@@ -1218,7 +1267,8 @@ fn http_download_file(
 
 /// Computes lowercase hex SHA-256 of a file using Windows CNG (`bcrypt.dll`).
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("无法打开待校验文件: {}", path.display()))?;
+    let mut file =
+        File::open(path).with_context(|| format!("无法打开待校验文件: {}", path.display()))?;
     #[cfg(windows)]
     {
         win_cng::sha256_reader(&mut file)
@@ -1237,8 +1287,11 @@ mod win_net {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
 
+    #[allow(clippy::upper_case_acronyms)]
     type HINTERNET = *mut c_void;
+    #[allow(clippy::upper_case_acronyms)]
     type BOOL = i32;
+    pub type ChunkCallback<'a> = &'a mut dyn FnMut(&[u8], u64, u64) -> Result<()>;
 
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -1337,7 +1390,7 @@ mod win_net {
     pub fn winhttp_request(
         url: &str,
         cancel: Option<&Arc<AtomicBool>>,
-        on_chunk: &mut dyn FnMut(&[u8], u64, u64) -> Result<()>,
+        on_chunk: ChunkCallback<'_>,
     ) -> Result<()> {
         let (is_https, host, port, path) = parse_http_url(url)?;
         let ua = to_wide(&format!("LumeView/{APP_VERSION}"));
@@ -1425,7 +1478,9 @@ mod win_net {
         };
         if sent == 0 {
             let err = unsafe { GetLastError() };
-            return Err(anyhow!("网络请求发送失败 (WinHTTP {err})，请检查网络或系统代理"));
+            return Err(anyhow!(
+                "网络请求发送失败 (WinHTTP {err})，请检查网络或系统代理"
+            ));
         }
 
         if unsafe { WinHttpReceiveResponse(req, null_mut()) } == 0 {
@@ -1622,7 +1677,8 @@ mod tests {
     #[test]
     fn parse_http_url_extracts_scheme_host_port_and_path() {
         let (https, host, port, path) =
-            parse_http_url("https://api.github.com/repos/reworld/lumeview/releases/latest").unwrap();
+            parse_http_url("https://api.github.com/repos/reworld/lumeview/releases/latest")
+                .unwrap();
         assert!(https);
         assert_eq!(host, "api.github.com");
         assert_eq!(port, 443);
@@ -1640,8 +1696,11 @@ mod tests {
     fn extract_sha256_matches_checksum_files_and_release_notes() {
         let sha_txt = "82862d7fe56656b42ee7fcb1645424a489803aef7e033ac8c7a40c4bfe8ecfa0 mpv-dev-lgpl-x86_64-20261229-git-58b912f0c0.7z\n";
         assert_eq!(
-            extract_sha256_from_text(sha_txt, Some("mpv-dev-lgpl-x86_64-20261229-git-58b912f0c0.7z"))
-                .as_deref(),
+            extract_sha256_from_text(
+                sha_txt,
+                Some("mpv-dev-lgpl-x86_64-20261229-git-58b912f0c0.7z")
+            )
+            .as_deref(),
             Some("82862d7fe56656b42ee7fcb1645424a489803aef7e033ac8c7a40c4bfe8ecfa0")
         );
 
@@ -1757,8 +1816,10 @@ mod tests {
 
     #[test]
     fn transfer_progress_ratios_are_bounded_and_monotonic() {
-        let mut p = TransferProgress::default();
-        p.phase = TransferPhase::Downloading;
+        let mut p = TransferProgress {
+            phase: TransferPhase::Downloading,
+            ..TransferProgress::default()
+        };
         assert_eq!(p.download_ratio(), 0.0);
         let r0 = p.overall_ratio();
         assert!(r0.is_finite() && (0.0..=1.0).contains(&r0));
@@ -1804,17 +1865,29 @@ mod tests {
     fn live_winhttp_checks_github_releases() {
         let app = check_app_release().expect("check_app_release via WinHTTP");
         assert!(!app.tag_name.is_empty());
-        assert!(app.asset_url.is_some(), "expected Windows zip asset in release");
-        eprintln!("APP: {} ({}) sha={:?}", app.tag_name, app.published_at, app.expected_sha256);
+        assert!(
+            app.asset_url.is_some(),
+            "expected Windows zip asset in release"
+        );
+        eprintln!(
+            "APP: {} ({}) sha={:?}",
+            app.tag_name, app.published_at, app.expected_sha256
+        );
 
         let mpv = check_mpv_release().expect("check_mpv_release via WinHTTP");
         assert!(mpv.asset_name.contains("mpv-dev"));
         assert!(mpv.checksum_url.is_some());
-        eprintln!("MPV: {} -> {} ({} B)", mpv.tag_name, mpv.asset_name, mpv.asset_size);
+        eprintln!(
+            "MPV: {} -> {} ({} B)",
+            mpv.tag_name, mpv.asset_name, mpv.asset_size
+        );
 
         let ff = check_ffmpeg_release().expect("check_ffmpeg_release via WinHTTP");
         assert!(ff.asset_name.ends_with(".zip"));
         assert!(ff.checksum_url.is_some());
-        eprintln!("FFMPEG: {} -> {} ({} B)", ff.tag_name, ff.asset_name, ff.asset_size);
+        eprintln!(
+            "FFMPEG: {} -> {} ({} B)",
+            ff.tag_name, ff.asset_name, ff.asset_size
+        );
     }
 }

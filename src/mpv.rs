@@ -8,15 +8,17 @@
 use crate::config::{VideoHdrHintMode, VideoInterpMode, VideoSuperResMode};
 use crate::video::{HdrTransfer, ToolSource, VideoMeta};
 use anyhow::{Result, anyhow};
-use std::env;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-static MPV_API_CACHE: LazyLock<Mutex<HashMap<(PathBuf, u64, u64), Option<(u16, u16)>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type MpvApiCacheKey = (PathBuf, u64, u64);
+type MpvApiCacheMap = Mutex<HashMap<MpvApiCacheKey, Option<(u16, u16)>>>;
+
+static MPV_API_CACHE: LazyLock<MpvApiCacheMap> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Clears cached `libmpv` API version probe results (e.g. after installing or removing a DLL).
 pub fn invalidate_libmpv_api_cache() {
@@ -61,10 +63,10 @@ pub fn locate_libmpv_with_source(override_mpv: Option<&str>) -> Option<(PathBuf,
             candidates.push((root.clone(), ToolSource::Managed));
             candidates.push((root.join("bin"), ToolSource::Managed));
         }
-        if let Ok(exe) = env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push((dir.to_path_buf(), ToolSource::AppDir));
-            }
+        if let Ok(exe) = env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push((dir.to_path_buf(), ToolSource::AppDir));
         }
         if let Some(path_var) = env::var_os("PATH") {
             for p in env::split_paths(&path_var) {
@@ -156,7 +158,12 @@ impl MpvTrack {
         if !self.title.is_empty() {
             parts.push(&self.title);
         }
-        if !self.lang.is_empty() && !self.title.to_ascii_lowercase().contains(&self.lang.to_ascii_lowercase()) {
+        if !self.lang.is_empty()
+            && !self
+                .title
+                .to_ascii_lowercase()
+                .contains(&self.lang.to_ascii_lowercase())
+        {
             parts.push(&self.lang);
         }
         if parts.is_empty() {
@@ -212,7 +219,9 @@ pub fn build_d3d11vpp_filter(sr_mode: VideoSuperResMode, enable_true_hdr: bool) 
         (VideoSuperResMode::RtxVsr2x, false) => {
             Some("d3d11vpp=scale=2:scaling-mode=nvidia".to_string())
         }
-        (VideoSuperResMode::Off, true) => Some("d3d11vpp=format=x2bgr10:nvidia-true-hdr".to_string()),
+        (VideoSuperResMode::Off, true) => {
+            Some("d3d11vpp=format=x2bgr10:nvidia-true-hdr".to_string())
+        }
         (VideoSuperResMode::Off, false) => None,
     }
 }
@@ -423,14 +432,23 @@ mod win_mpv {
     use std::ptr::{null, null_mut};
     use std::sync::Once;
 
+    #[allow(clippy::upper_case_acronyms)]
     type HMODULE = isize;
+    #[allow(clippy::upper_case_acronyms)]
     type HWND = isize;
+    #[allow(clippy::upper_case_acronyms)]
     type HINSTANCE = isize;
+    #[allow(clippy::upper_case_acronyms)]
     type HBRUSH = isize;
+    #[allow(clippy::upper_case_acronyms)]
     type ATOM = u16;
+    #[allow(clippy::upper_case_acronyms)]
     type LRESULT = isize;
+    #[allow(clippy::upper_case_acronyms)]
     type WPARAM = usize;
+    #[allow(clippy::upper_case_acronyms)]
     type LPARAM = isize;
+    #[allow(clippy::upper_case_acronyms)]
     type BOOL = i32;
 
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
@@ -595,14 +613,12 @@ mod win_mpv {
             unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
         mpv_get_property:
             unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
-        mpv_get_property_string:
-            unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+        mpv_get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
         mpv_free: unsafe extern "C" fn(*mut c_void),
         mpv_command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
         mpv_wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *const MpvEvent,
         mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
-        mpv_request_log_messages:
-            Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
+        mpv_request_log_messages: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
     }
 
     impl MpvLibrary {
@@ -948,14 +964,12 @@ mod win_mpv {
 
             let want_d3d11_vpp = opts.sr_mode == VideoSuperResMode::RtxVsr2x || opts.rtx_hdr;
             let mut notice: Option<String> = None;
-            let mut push_notice = |msg: String| {
-                match &mut notice {
-                    Some(existing) => {
-                        existing.push('；');
-                        existing.push_str(&msg);
-                    }
-                    None => notice = Some(msg),
+            let mut push_notice = |msg: String| match &mut notice {
+                Some(existing) => {
+                    existing.push('；');
+                    existing.push_str(&msg);
                 }
+                None => notice = Some(msg),
             };
             let mut d3d11vpp_allowed = true;
             let mut interp_active = false;
@@ -976,14 +990,12 @@ mod win_mpv {
             // Defer `nvidia-true-hdr` until `refresh_metadata()` confirms an HDR monitor
             // (`video-target-params/max-luma > 203`) and SDR input so SDR screens avoid an
             // unnecessary PQ1000 <-> SDR round-trip.
-            if want_d3d11_vpp {
-                if let Some(vf) = build_d3d11vpp_filter(opts.sr_mode, false) {
-                    if set_opt("vf", &vf).is_ok() {
-                        applied_vf = vf;
-                    } else {
-                        d3d11vpp_allowed = false;
-                        push_notice("当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放".to_string());
-                    }
+            if want_d3d11_vpp && let Some(vf) = build_d3d11vpp_filter(opts.sr_mode, false) {
+                if set_opt("vf", &vf).is_ok() {
+                    applied_vf = vf;
+                } else {
+                    d3d11vpp_allowed = false;
+                    push_notice("当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放".to_string());
                 }
             }
 
@@ -1027,7 +1039,10 @@ mod win_mpv {
                 "target-colorspace-hint",
                 if opts.hdr_passthrough { "yes" } else { "no" },
             );
-            let _ = set_opt("target-colorspace-hint-mode", opts.hdr_hint_mode.mpv_value());
+            let _ = set_opt(
+                "target-colorspace-hint-mode",
+                opts.hdr_hint_mode.mpv_value(),
+            );
             let _ = set_opt("tone-mapping", "auto");
             let _ = set_opt("keep-open", "yes");
             let _ = set_opt("idle", "yes");
@@ -1299,11 +1314,11 @@ mod win_mpv {
                 } else {
                     None
                 };
-                if self.enhance.notice.is_none() || is_hdr_standby_notice {
-                    if self.enhance.notice.as_deref() != desired_notice {
-                        self.enhance.notice = desired_notice.map(str::to_string);
-                        changed = true;
-                    }
+                if (self.enhance.notice.is_none() || is_hdr_standby_notice)
+                    && self.enhance.notice.as_deref() != desired_notice
+                {
+                    self.enhance.notice = desired_notice.map(str::to_string);
+                    changed = true;
                 }
             }
             changed
@@ -1421,26 +1436,21 @@ mod win_mpv {
                             }
                         }
                     }
-                    MPV_EVENT_END_FILE => {
-                        if !ev.data.is_null() {
-                            let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
-                            if end.reason == MPV_END_FILE_REASON_ERROR {
-                                let msg = format!(
-                                    "libmpv 播放失败: {}",
-                                    self.lib.err_str(end.error)
-                                );
-                                self.playing = false;
-                                self.ended = true;
-                                self.pending_start_seek = None;
-                                upd.error = Some(msg);
-                                upd.changed = true;
-                            } else if end.reason == MPV_END_FILE_REASON_EOF && !self.looping {
-                                self.playing = false;
-                                self.ended = true;
-                                self.pending_start_seek = None;
-                                upd.eof = true;
-                                upd.changed = true;
-                            }
+                    MPV_EVENT_END_FILE if !ev.data.is_null() => {
+                        let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                        if end.reason == MPV_END_FILE_REASON_ERROR {
+                            let msg = format!("libmpv 播放失败: {}", self.lib.err_str(end.error));
+                            self.playing = false;
+                            self.ended = true;
+                            self.pending_start_seek = None;
+                            upd.error = Some(msg);
+                            upd.changed = true;
+                        } else if end.reason == MPV_END_FILE_REASON_EOF && !self.looping {
+                            self.playing = false;
+                            self.ended = true;
+                            self.pending_start_seek = None;
+                            upd.eof = true;
+                            upd.changed = true;
                         }
                     }
                     _ => {}
@@ -1579,7 +1589,10 @@ mod win_mpv {
         }
 
         pub fn list_tracks(&self) -> Vec<MpvTrack> {
-            let count = self.get_prop_i64("track-list/count").unwrap_or(0).clamp(0, 64);
+            let count = self
+                .get_prop_i64("track-list/count")
+                .unwrap_or(0)
+                .clamp(0, 64);
             let mut out = Vec::new();
             for i in 0..count {
                 let Some(kind_str) = self.get_prop_str(&format!("track-list/{i}/type")) else {
@@ -1651,7 +1664,7 @@ mod win_mpv {
             let now = self
                 .get_prop_f64("time-pos")
                 .filter(|&v| v >= 0.0)
-                .unwrap_or_else(|| self.position.as_secs_f64());
+                .unwrap_or(self.position.as_secs_f64());
             match (a, b) {
                 (None, _) => {
                     self.set_prop_f64("ab-loop-a", now);
@@ -1728,9 +1741,8 @@ mod win_mpv {
             }
 
             let display_is_hdr = self.enhance.target_max_luma.is_some_and(|l| l > 203.0);
-            let input_is_sdr = self.meta.width > 0
-                && self.meta.color_transfer.is_some()
-                && !self.meta.is_hdr();
+            let input_is_sdr =
+                self.meta.width > 0 && self.meta.color_transfer.is_some() && !self.meta.is_hdr();
             let enable_true_hdr =
                 self.d3d11vpp_allowed && rtx_hdr && display_is_hdr && input_is_sdr;
             let vf = if self.d3d11vpp_allowed {
@@ -1776,7 +1788,9 @@ mod win_mpv {
                 VideoInterpMode::PlaceboMotion => {
                     let _ = self.set_prop_str_checked("video-sync", "display-resample");
                     let _ = self.set_prop_str_checked("tscale", "oversample");
-                    if self.vo_used == "gpu-next" && self.set_prop_str_checked("interpolation", "motion") {
+                    if self.vo_used == "gpu-next"
+                        && self.set_prop_str_checked("interpolation", "motion")
+                    {
                         let _ = self.set_prop_str_checked("motion-algo", "gather");
                         self.enhance.interp_active = true;
                     } else if self.set_prop_str_checked("interpolation", "yes") {

@@ -1,0 +1,908 @@
+use super::*;
+
+impl LumeView {
+    pub(super) fn ensure_animation_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(img) = &self.active_image else {
+            return;
+        };
+        if !img.meta.is_animated || !self.anim_playing || self.anim_task_running {
+            return;
+        }
+        self.anim_task_running = true;
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (should_continue, delay_ms) = this
+                    .read_with(cx, |this, _| {
+                        if let Some(img) = &this.active_image
+                            && img.meta.is_animated
+                            && this.anim_playing
+                        {
+                            let d = img
+                                .frame_delays_ms
+                                .get(this.current_frame)
+                                .copied()
+                                .unwrap_or(100)
+                                .max(20);
+                            return (true, d);
+                        }
+                        (false, 0)
+                    })
+                    .unwrap_or((false, 0));
+
+                if !should_continue {
+                    let _ = this.update(cx, |this, _| this.anim_task_running = false);
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms as u64))
+                    .await;
+
+                let res = weak_win.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(img) = &this.active_image
+                            && img.meta.is_animated
+                            && this.anim_playing
+                        {
+                            this.current_frame =
+                                (this.current_frame + 1) % img.meta.frame_count.max(1);
+                            cx.notify();
+                        }
+                    });
+                });
+                if res.is_err() {
+                    let _ = this.update(cx, |this, _| this.anim_task_running = false);
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn navigate(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.current_index.unwrap_or(0) as isize;
+        let next = if self.config.wrap_around {
+            (cur + delta).rem_euclid(len as isize) as usize
+        } else {
+            (cur + delta).clamp(0, len as isize - 1) as usize
+        };
+        if self.current_index != Some(next) {
+            self.select_index(next, window, cx);
+        }
+    }
+
+    pub fn step_frame(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(img) = &self.active_image else {
+            return;
+        };
+        if !img.meta.is_animated {
+            return;
+        }
+        self.anim_playing = false;
+        let count = img.meta.frame_count.max(1) as isize;
+        self.current_frame = (self.current_frame as isize + delta).rem_euclid(count) as usize;
+        cx.notify();
+    }
+
+    pub fn toggle_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_anim = self
+            .active_image
+            .as_ref()
+            .is_some_and(|i| i.meta.is_animated);
+        if !is_anim {
+            return;
+        }
+        self.anim_playing = !self.anim_playing;
+        if self.anim_playing {
+            self.ensure_animation_loop(window, cx);
+            self.show_toast("播放动画", cx);
+        } else {
+            self.show_toast("已暂停动画", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_transform_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = self.active_image.clone() else {
+            return;
+        };
+        if let Some((old_ov, _, _)) = self.transformed_override.take() {
+            cx.drop_image(old_ov, Some(window));
+        }
+        if !self.transform.is_identity() {
+            let (new_img, w, h) = apply_view_transform(&base, self.transform);
+            self.transformed_override = Some((new_img, w, h));
+        }
+        self.rebuild_diag_override(window, cx);
+        self.sampled_color = None;
+        cx.notify();
+    }
+
+    pub fn active_quality_note(&mut self) -> Option<String> {
+        let path = self.current_entry()?.path.clone();
+        let active = self.active_image.as_ref()?;
+        if active.meta.is_animated {
+            return None;
+        }
+        let (w, h) = (active.width, active.height);
+        if let Some((ref cp, cw, ch, ref cached)) = self.active_quality_note
+            && cp == &path
+            && cw == w
+            && ch == h
+        {
+            return cached.clone();
+        }
+        let note = active.render_image.as_bytes(0).and_then(|bytes| {
+            crate::color::analyze_quality_note(bytes, w, h, active.meta.raw_is_preview)
+        });
+        self.active_quality_note = Some((path, w, h, note.clone()));
+        note
+    }
+
+    pub fn rebuild_diag_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((old, _, _)) = self.diag_override.take() {
+            cx.drop_image(old, Some(window));
+        }
+        if !self.diag.is_any() || self.is_active_video() {
+            return;
+        }
+        let (src_img, w, h) = if let Some((ov, w, h)) = &self.transformed_override {
+            (ov.clone(), *w, *h)
+        } else if let Some(d) = &self.active_image {
+            (d.render_image.clone(), d.width, d.height)
+        } else {
+            return;
+        };
+        if let Some(bytes) = src_img.as_bytes(0)
+            && let Some(ov) = crate::color::render_diagnostic_frame(bytes, w, h, self.diag)
+        {
+            self.diag_override = Some((ov, w, h));
+        }
+    }
+
+    pub fn toggle_diag_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diag.exposure_warning = !self.diag.exposure_warning;
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.diag.exposure_warning {
+                "已开启曝光预警（红=过曝 · 蓝=死黑）"
+            } else {
+                "已关闭曝光预警"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_diag_focus_peaking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diag.focus_peaking = !self.diag.focus_peaking;
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.diag.focus_peaking {
+                "已开启对焦峰值（绿边=清晰合焦区）"
+            } else {
+                "已关闭对焦峰值"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_diag_shadow_boost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diag.shadow_boost = !self.diag.shadow_boost;
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.diag.shadow_boost {
+                "已开启暗部临时提亮（仅预览，不改原图）"
+            } else {
+                "已关闭暗部临时提亮"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn video_tracks(&self) -> (Vec<MpvTrack>, Vec<MpvTrack>) {
+        let Some(player) = &self.active_video else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut audio = Vec::new();
+        let mut subs = Vec::new();
+        for t in player.list_tracks() {
+            match t.kind {
+                MpvTrackKind::Audio => audio.push(t),
+                MpvTrackKind::Sub => subs.push(t),
+            }
+        }
+        (audio, subs)
+    }
+
+    pub fn video_set_audio_track(&mut self, aid: i64, cx: &mut Context<Self>) {
+        if let Some(player) = self.active_video.as_mut() {
+            if player.set_audio_track(aid) {
+                self.show_toast(format!("已切换音轨 #{aid}"), cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_set_sub_track(&mut self, sid: Option<i64>, cx: &mut Context<Self>) {
+        if let Some(player) = self.active_video.as_mut() {
+            if player.set_sub_track(sid) {
+                let msg = match sid {
+                    Some(id) => format!("已切换字幕 #{id}"),
+                    None => "已关闭字幕".to_string(),
+                };
+                self.show_toast(msg, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_open_subtitle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active_mpv() {
+            self.show_toast("请先启用 libmpv 引擎以加载字幕", cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择外挂字幕文件 (.srt / .ass / .vtt)".into()),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(sub_path) = paths.into_iter().next()
+            {
+                let _ = weak_win.update(cx, |_, _window, cx| {
+                    let _ = this.update(cx, |t, cx| {
+                        if let Some(player) = t.active_video.as_mut() {
+                            match player.add_external_subtitle(&sub_path) {
+                                Ok(()) => {
+                                    let name = sub_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    t.show_toast(format!("已加载字幕: {name}"), cx);
+                                }
+                                Err(e) => t.show_toast(format!("字幕加载失败: {e}"), cx),
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn video_ab_loop_step(&mut self, cx: &mut Context<Self>) {
+        let Some(player) = self.active_video.as_mut() else {
+            return;
+        };
+        if let Some(msg) = player.ab_loop_step() {
+            self.show_toast(msg, cx);
+            cx.notify();
+        } else {
+            self.show_toast("当前处于 FFmpeg 兜底模式，A-B 循环需使用 libmpv", cx);
+        }
+    }
+
+    pub fn video_screenshot_lossless(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.current_entry() else {
+            return;
+        };
+        if !self.is_active_video() {
+            return;
+        }
+        let stem = entry
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video")
+            .to_string();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let parent_dir = entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let mut out_path = parent_dir.join(format!("{stem}_shot_{ts}.png"));
+        let mut suffix = 1u32;
+        while out_path.exists() && suffix < 100 {
+            out_path = parent_dir.join(format!("{stem}_shot_{ts}_{suffix}.png"));
+            suffix += 1;
+        }
+
+        let res = if let Some(ActiveVideoPlayer::Mpv(mpv)) = self.active_video.as_mut() {
+            mpv.screenshot_lossless(&out_path)
+        } else if let Some((frame, _, _)) = self.video_frame.clone() {
+            save_frame_to_path(&frame, 0, &out_path)
+        } else {
+            Err(anyhow::anyhow!("暂无可截取的视频画面"))
+        };
+
+        match res {
+            Ok(()) => {
+                let name = out_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.show_toast(format!("已无损截帧: {name}"), cx);
+            }
+            Err(e) => {
+                self.show_toast(format!("截帧失败: {e}"), cx);
+            }
+        }
+    }
+
+    pub fn rotate_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transform.rotate_cw();
+        self.apply_transform_update(window, cx);
+        self.show_toast(
+            format!("顺时针旋转 → {}°", self.transform.quarter_turns * 90),
+            cx,
+        );
+    }
+
+    pub fn rotate_ccw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transform.rotate_ccw();
+        self.apply_transform_update(window, cx);
+        self.show_toast(
+            format!("逆时针旋转 → {}°", self.transform.quarter_turns * 90),
+            cx,
+        );
+    }
+
+    pub fn flip_h(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transform.flip_h = !self.transform.flip_h;
+        self.apply_transform_update(window, cx);
+        self.show_toast("水平翻转", cx);
+    }
+
+    pub fn flip_v(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transform.flip_v = !self.transform.flip_v;
+        self.apply_transform_update(window, cx);
+        self.show_toast("垂直翻转", cx);
+    }
+
+    pub fn set_zoom_mode(&mut self, mode: ZoomMode, cx: &mut Context<Self>) {
+        self.viewport.reset_to_mode(mode);
+        if matches!(
+            mode,
+            ZoomMode::AutoFit
+                | ZoomMode::FitWindow
+                | ZoomMode::FitWidth
+                | ZoomMode::FitHeight
+                | ZoomMode::ActualSize
+        ) {
+            self.config.zoom_mode = mode;
+            self.config.save();
+        }
+        cx.notify();
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let Some((w, h)) = self.displayed_dims() else {
+            return;
+        };
+        let (vw, vh) = self.viewport_size;
+        let (ax, ay) = anchor.unwrap_or((vw * 0.5, vh * 0.5));
+        self.viewport.zoom_at(
+            factor,
+            ax,
+            ay,
+            vw,
+            vh,
+            w,
+            h,
+            self.device_scale,
+            self.canvas_padding(),
+        );
+        cx.notify();
+    }
+
+    pub fn canvas_padding(&self) -> f32 {
+        if self.show_clean_mode {
+            0.0
+        } else if self.minimal_mode {
+            8.0
+        } else {
+            20.0
+        }
+    }
+
+    pub fn toggle_fit_actual(&mut self, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let is_zoomed_in = self.viewport.mode == ZoomMode::ActualSize
+            || (self.viewport.mode == ZoomMode::Manual && self.viewport.scale >= 0.98);
+        if is_zoomed_in {
+            self.set_zoom_mode(ZoomMode::AutoFit, cx);
+            self.show_toast("自动适应", cx);
+            return;
+        }
+
+        let Some((w, h)) = self.displayed_dims() else {
+            return;
+        };
+        let (vw, vh) = self.viewport_size;
+        let padding = self.canvas_padding();
+        let (_, _, _, _, old_scale) =
+            self.viewport
+                .compute_rect(vw, vh, w, h, self.device_scale, padding);
+        if old_scale <= 0.0 {
+            return;
+        }
+        // Zoom to 100% (1:1 device pixels); if already at/near 100% (small image), zoom to 200%.
+        let target_scale = if old_scale < 0.98 { 1.0 } else { 2.0 };
+        let (ax, ay) = anchor.unwrap_or((vw * 0.5, vh * 0.5));
+        self.viewport.zoom_at(
+            target_scale / old_scale,
+            ax,
+            ay,
+            vw,
+            vh,
+            w,
+            h,
+            self.device_scale,
+            padding,
+        );
+        self.show_toast(
+            if (target_scale - 1.0).abs() < 0.01 {
+                "原始大小 (100%)"
+            } else {
+                "放大 (200%)"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_lock_zoom(&mut self, cx: &mut Context<Self>) {
+        self.config.lock_zoom = !self.config.lock_zoom;
+        self.config.save();
+        self.show_toast(
+            if self.config.lock_zoom {
+                "已锁定缩放比例"
+            } else {
+                "已解除缩放锁定"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.slideshow_active = !self.slideshow_active;
+        self.slideshow_epoch = self.slideshow_epoch.wrapping_add(1);
+        let epoch = self.slideshow_epoch;
+
+        if self.slideshow_active {
+            if self.entries.len() <= 1 {
+                self.slideshow_active = false;
+                self.show_toast("需要至少 2 张图片才能播放幻灯片", cx);
+                return;
+            }
+            let secs = self.config.slideshow_interval_secs.max(0.5);
+            self.show_toast(format!("幻灯片已开始 ({secs:.1}s)"), cx);
+            let weak_win = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs_f32(secs))
+                        .await;
+                    let mut keep = false;
+                    let res = weak_win.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.slideshow_active && this.slideshow_epoch == epoch {
+                                this.navigate(1, window, cx);
+                                keep = true;
+                            }
+                        });
+                    });
+                    if res.is_err() || !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        } else {
+            self.show_toast("幻灯片已停止", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_checker(&mut self, cx: &mut Context<Self>) {
+        self.config.checker = self.config.checker.next();
+        self.config.save();
+        self.show_toast(format!("背景: {}", self.config.checker.label()), cx);
+        cx.notify();
+    }
+
+    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.config.theme = self.config.theme.next();
+        self.config.save();
+        self.show_toast(format!("主题: {}", self.config.theme.label()), cx);
+        cx.notify();
+    }
+
+    pub fn cycle_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_path = self.current_entry().map(|e| e.path.clone());
+        self.config.sort_by = self.config.sort_by.next();
+        self.config.save();
+        sort_entries(
+            &mut self.entries,
+            self.config.sort_by,
+            self.config.sort_desc,
+        );
+        if let Some(p) = cur_path
+            && let Some(idx) = self.entries.iter().position(|e| e.path == p)
+        {
+            self.current_index = Some(idx);
+            self.center_gallery_on(idx);
+        }
+        self.update_window_title(window);
+        self.show_toast(
+            format!(
+                "排序: {} ({})",
+                self.config.sort_by.label(),
+                if self.config.sort_desc {
+                    "降序"
+                } else {
+                    "升序"
+                }
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_sort_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_path = self.current_entry().map(|e| e.path.clone());
+        self.config.sort_desc = !self.config.sort_desc;
+        self.config.save();
+        sort_entries(
+            &mut self.entries,
+            self.config.sort_by,
+            self.config.sort_desc,
+        );
+        if let Some(p) = cur_path
+            && let Some(idx) = self.entries.iter().position(|e| e.path == p)
+        {
+            self.current_index = Some(idx);
+            self.center_gallery_on(idx);
+        }
+        self.update_window_title(window);
+        self.show_toast(
+            if self.config.sort_desc {
+                "改为降序"
+            } else {
+                "改为升序"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_gallery(&mut self, cx: &mut Context<Self>) {
+        self.config.show_gallery = !self.config.show_gallery;
+        self.cache
+            .set_derive_thumbs(!self.minimal_mode && self.config.show_gallery);
+        self.config.save();
+        if self.config.show_gallery
+            && let Some(idx) = self.current_index
+        {
+            self.request_visible_thumbs(idx);
+            self.center_gallery_on(idx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.config.show_inspector = !self.config.show_inspector;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn toggle_grayscale(&mut self, cx: &mut Context<Self>) {
+        self.grayscale = !self.grayscale;
+        self.show_toast(
+            if self.grayscale {
+                "灰度预览: 开"
+            } else {
+                "灰度预览: 关"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_color_picker(&mut self, cx: &mut Context<Self>) {
+        self.color_picker_active = !self.color_picker_active;
+        if !self.color_picker_active {
+            self.sampled_color = None;
+        }
+        self.show_toast(
+            if self.color_picker_active {
+                "取色器已开启 (左键复制 HEX)"
+            } else {
+                "取色器已关闭"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn copy_image_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some((img, _, _)) = self.displayed_image() else {
+            self.show_toast("没有可复制的图片", cx);
+            return;
+        };
+        let src_path = self.current_entry().map(|e| e.path.clone());
+        let needs_full_decode = self.active_video.is_none()
+            && self
+                .active_image
+                .as_ref()
+                .is_some_and(|d| d.is_progressive_proxy);
+        let transform = self.transform;
+        let frame_idx = self.current_frame;
+        cx.spawn(async move |this, cx| {
+            let encoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let target_img = if needs_full_decode {
+                        if let Some(path) = src_path {
+                            let full = decode_full(&path).map_err(|e| format!("{e:#}"))?;
+                            if transform.is_identity() {
+                                full.render_image
+                            } else {
+                                apply_view_transform(&full, transform).0
+                            }
+                        } else {
+                            img
+                        }
+                    } else {
+                        img
+                    };
+                    encode_frame_to_png_bytes(&target_img, frame_idx).map_err(|e| format!("{e:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match encoded {
+                Ok(png_bytes) => {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+                        ImageFormat::Png,
+                        png_bytes,
+                    )));
+                    this.show_toast("图片已复制到剪贴板", cx);
+                }
+                Err(e) => this.show_toast(format!("复制失败: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_path_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        self.copy_path_str(&path, cx);
+    }
+
+    pub fn copy_path_str(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let text = path.to_string_lossy().into_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast("路径已复制", cx);
+    }
+
+    pub fn reveal_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.current_entry().map(|e| e.path.clone()) {
+            self.reveal_path(&path, cx);
+        }
+    }
+
+    pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        cx.reveal_path(path);
+    }
+
+    /// Launches the native Windows "Open With" dialog for the active media file on a
+    /// background STA thread so GPUI's UI thread never stalls.
+    pub fn open_with_current(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        self.open_with_path(path, cx);
+    }
+
+    pub fn open_with_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { file_assoc::open_with_dialog(&path) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |t, cx| {
+                    t.show_toast(format!("{e}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_current_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_tree.refresh();
+        if self.compare_active {
+            self.release_all_compare_resources(window, cx);
+            let sel_paths: Vec<PathBuf> = self.compare_selection.paths().to_vec();
+            for p in sel_paths {
+                let dropped = self.cache.remove_path(&p);
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+            }
+        }
+        if let Some(dir) = self.current_dir.clone() {
+            let cur_path = self.current_entry().map(|e| e.path.clone());
+            if let Some(p) = cur_path.clone() {
+                if self
+                    .active_video
+                    .as_ref()
+                    .is_some_and(|v| v.path() == p.as_path())
+                {
+                    self.clear_active_video(window, cx);
+                }
+                let dropped = self.cache.remove_path(&p);
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+            }
+            self.load_directory_async(dir, cur_path, false, window, cx);
+            self.show_toast("已刷新", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_current_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .current_index
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.path.clone())
+        else {
+            return;
+        };
+        self.delete_path_to_trash(&path, window, cx);
+    }
+
+    pub fn delete_path_to_trash(
+        &mut self,
+        target: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compare_active {
+            self.show_toast("对比模式下请先退出对比 (C) 再删除文件", cx);
+            return;
+        }
+        let Some(idx) = self.entries.iter().position(|e| e.path.as_path() == target) else {
+            return;
+        };
+        let path = self.entries[idx].path.clone();
+        let name = self.entries[idx].name.clone();
+        let companion_raw = if self.config.pair_raw_jpg {
+            self.entries[idx]
+                .companion_raw
+                .clone()
+                .filter(|p| p.is_file())
+        } else {
+            None
+        };
+
+        // Release any active ffmpeg handles before trashing so Windows does not fail with sharing violation.
+        let was_active_video = self
+            .active_video
+            .as_ref()
+            .is_some_and(|p| p.path() == path.as_path());
+        if was_active_video {
+            self.clear_active_video(window, cx);
+        }
+        if self.compare_players.contains_key(&path) || self.compare_video_frames.contains_key(&path)
+        {
+            self.release_compare_video_entry(&path, window, cx);
+        }
+
+        match trash::delete(&path) {
+            Ok(()) => {
+                let mut raw_trashed = None;
+                if let Some(raw_path) = companion_raw
+                    && trash::delete(&raw_path).is_ok()
+                {
+                    raw_trashed = Some(raw_path);
+                }
+                let raw_note = if raw_trashed.is_some() {
+                    " (+同名 RAW)"
+                } else {
+                    ""
+                };
+                self.remove_paths_from_state(&path, raw_trashed.as_deref(), Some(idx), window, cx);
+                self.show_toast(format!("已移至回收站: {name}{raw_note}"), cx);
+            }
+            Err(e) => {
+                if was_active_video {
+                    self.select_index(idx, window, cx);
+                }
+                self.show_toast(format!("删除失败: {e}"), cx);
+            }
+        }
+    }
+
+    pub fn update_color_sample(&mut self, vx: f32, vy: f32) -> bool {
+        if !self.color_picker_active {
+            return false;
+        }
+        let prev = self.sampled_color.as_ref().map(|c| (c.x, c.y, c.rgba));
+        let Some((disp_img, logical_w, logical_h)) = self.displayed_image() else {
+            let changed = self.sampled_color.is_some();
+            self.sampled_color = None;
+            return changed;
+        };
+        let (rx, ry, rw, rh, _) = self.last_rect;
+        if rw <= 0.0 || rh <= 0.0 || vx < rx || vy < ry || vx >= rx + rw || vy >= ry + rh {
+            let changed = self.sampled_color.is_some();
+            self.sampled_color = None;
+            return changed;
+        }
+        let u = ((vx - rx) / rw).clamp(0.0, 0.999999);
+        let v = ((vy - ry) / rh).clamp(0.0, 0.999999);
+        let tex_sz = disp_img.size(
+            self.current_frame
+                .min(disp_img.frame_count().saturating_sub(1)),
+        );
+        let tex_w = (tex_sz.width.0.max(1)) as u32;
+        let tex_h = (tex_sz.height.0.max(1)) as u32;
+        let sample_x = (u * tex_w as f32) as u32;
+        let sample_y = (v * tex_h as f32) as u32;
+        let px_x = (u * logical_w as f32) as u32;
+        let px_y = (v * logical_h as f32) as u32;
+        if let Some(rgba) = sample_bgra_frame(
+            &disp_img,
+            self.current_frame,
+            tex_w,
+            tex_h,
+            sample_x,
+            sample_y,
+        ) {
+            if prev == Some((px_x, px_y, rgba)) {
+                return false;
+            }
+            let hex = if rgba[3] < 255 {
+                format!(
+                    "#{:02X}{:02X}{:02X}{:02X}",
+                    rgba[0], rgba[1], rgba[2], rgba[3]
+                )
+            } else {
+                format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+            };
+            let hsl = rgb_to_hsl(rgba[0], rgba[1], rgba[2]);
+            self.sampled_color = Some(SampledColor {
+                x: px_x,
+                y: px_y,
+                rgba,
+                hex,
+                hsl,
+            });
+            true
+        } else {
+            let changed = self.sampled_color.is_some();
+            self.sampled_color = None;
+            changed
+        }
+    }
+}

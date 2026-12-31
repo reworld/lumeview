@@ -43,14 +43,11 @@ pub const COMMON_IMAGE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Mainstream camera RAW formats shown in curated registration mode.
-pub const COMMON_RAW_EXTENSIONS: &[&str] = &[
-    "arw", "cr2", "cr3", "nef", "dng", "raf", "orf", "rw2",
-];
+pub const COMMON_RAW_EXTENSIONS: &[&str] =
+    &["arw", "cr2", "cr3", "nef", "dng", "raf", "orf", "rw2"];
 
 /// Mainstream video formats shown in curated registration mode.
-pub const COMMON_VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts",
-];
+pub const COMMON_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v", "ts"];
 
 /// Controls how many extensions are registered into Windows Default Apps `FileAssociations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -141,6 +138,7 @@ mod win_reg {
     use std::path::Path;
     use std::ptr::{null, null_mut};
 
+    #[allow(clippy::upper_case_acronyms)]
     pub type HKEY = isize;
     pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as isize;
     pub const KEY_READ: u32 = 0x0002_0019;
@@ -309,9 +307,7 @@ mod win_reg {
 
         pub fn set_none(&self, value_name: &str) -> Result<()> {
             let name_w = to_wide(value_name);
-            let status = unsafe {
-                RegSetValueExW(self.0, name_w.as_ptr(), 0, REG_NONE, null(), 0)
-            };
+            let status = unsafe { RegSetValueExW(self.0, name_w.as_ptr(), 0, REG_NONE, null(), 0) };
             if status != ERROR_SUCCESS {
                 return Err(anyhow!(
                     "写入注册表标记 {value_name} 失败 (Win32 错误 {status})"
@@ -385,7 +381,9 @@ mod win_reg {
             let status = unsafe { RegDeleteValueW(self.0, name_w.as_ptr()) };
             match status {
                 ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
-                other => Err(anyhow!("删除注册表值 {value_name} 失败 (Win32 错误 {other})")),
+                other => Err(anyhow!(
+                    "删除注册表值 {value_name} 失败 (Win32 错误 {other})"
+                )),
             }
         }
     }
@@ -403,7 +401,9 @@ mod win_reg {
         let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr()) };
         match status {
             ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
-            other => Err(anyhow!("删除注册表分支 {sub_key} 失败 (Win32 错误 {other})")),
+            other => Err(anyhow!(
+                "删除注册表分支 {sub_key} 失败 (Win32 错误 {other})"
+            )),
         }
     }
 
@@ -415,13 +415,23 @@ mod win_reg {
 
     pub fn shell_open_uri(uri: &str) -> Result<()> {
         let co_hr = unsafe {
-            CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            CoInitializeEx(
+                null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
         };
         let need_uninit = co_hr == 0 || co_hr == 1;
         let op = to_wide("open");
         let target = to_wide(uri);
         let rc = unsafe {
-            ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL)
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
         };
         if need_uninit {
             unsafe { CoUninitialize() };
@@ -440,7 +450,10 @@ mod win_reg {
         const HRESULT_CANCELLED: i32 = 0x8007_04C7u32 as i32;
 
         let co_hr = unsafe {
-            CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            CoInitializeEx(
+                null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
         };
         let need_uninit = co_hr == 0 || co_hr == 1;
         let file_w = to_wide(&path.to_string_lossy());
@@ -640,9 +653,8 @@ mod win_reg {
             }
 
             let mut pf_ptr: *mut core::ffi::c_void = null_mut();
-            let qi_hr = unsafe {
-                (link_vtbl.query_interface)(link_ptr, &IID_IPERSIST_FILE, &mut pf_ptr)
-            };
+            let qi_hr =
+                unsafe { (link_vtbl.query_interface)(link_ptr, &IID_IPERSIST_FILE, &mut pf_ptr) };
             let save_res = if qi_hr >= 0 && !pf_ptr.is_null() {
                 let pf_vtbl = unsafe { &**(pf_ptr as *const *const IPersistFileVtbl) };
                 let lnk_w = to_wide(&lnk_path.to_string_lossy());
@@ -934,7 +946,10 @@ pub fn register_file_associations(
             .set_sz(None, &command)?;
         let app_key = win_reg::RegKey::create_hkcu(&format!(r"{prog_rel}\Application"))?;
         app_key.set_sz(Some("ApplicationName"), "LumeView")?;
-        app_key.set_sz(Some("ApplicationDescription"), "轻量 GPU 图片、RAW 与视频浏览器")?;
+        app_key.set_sz(
+            Some("ApplicationDescription"),
+            "轻量 GPU 图片、RAW 与视频浏览器",
+        )?;
         app_key.set_sz(Some("ApplicationIcon"), &icon)?;
     }
 
@@ -971,7 +986,10 @@ pub fn register_file_associations(
     // 3. Rewrite Capabilities\FileAssociations cleanly (delete stale entries first!).
     let cap_key = win_reg::RegKey::create_hkcu(CAPABILITIES_REL)?;
     cap_key.set_sz(Some("ApplicationName"), "LumeView")?;
-    cap_key.set_sz(Some("ApplicationDescription"), "轻量 GPU 图片、RAW 与视频浏览器")?;
+    cap_key.set_sz(
+        Some("ApplicationDescription"),
+        "轻量 GPU 图片、RAW 与视频浏览器",
+    )?;
     cap_key.set_sz(Some("ApplicationIcon"), &icon)?;
 
     win_reg::RegKey::create_hkcu(REGISTERED_APPS_REL)?
@@ -1071,10 +1089,10 @@ pub fn unregister_file_associations() -> Result<()> {
         }
     }
 
-    if let Some(lnk) = win_reg::start_menu_shortcut_path() {
-        if lnk.is_file() {
-            let _ = std::fs::remove_file(lnk);
-        }
+    if let Some(lnk) = win_reg::start_menu_shortcut_path()
+        && lnk.is_file()
+    {
+        let _ = std::fs::remove_file(lnk);
     }
 
     win_reg::notify_assoc_changed();
@@ -1137,9 +1155,14 @@ mod tests {
         let core_img = extensions_for_registration_detailed(false, false, FileAssocScope::Core);
         assert_eq!(core_img.len(), CORE_IMAGE_EXTENSIONS.len());
 
-        let curated_img = extensions_for_registration_detailed(false, false, FileAssocScope::Common);
+        let curated_img =
+            extensions_for_registration_detailed(false, false, FileAssocScope::Common);
         assert_eq!(curated_img.len(), COMMON_IMAGE_EXTENSIONS.len());
-        assert!(curated_img.iter().any(|(e, c)| *e == "jpg" && *c == FormatCategory::Image));
+        assert!(
+            curated_img
+                .iter()
+                .any(|(e, c)| *e == "jpg" && *c == FormatCategory::Image)
+        );
         assert!(!curated_img.iter().any(|(e, _)| *e == "icb"));
 
         let curated_all = extensions_for_registration_detailed(true, true, FileAssocScope::Common);
@@ -1167,7 +1190,11 @@ mod tests {
             statuses.len(),
             COMMON_IMAGE_EXTENSIONS.len() + COMMON_VIDEO_EXTENSIONS.len()
         );
-        assert!(statuses.iter().any(|s| s.ext == "jpg" && !s.current_app.is_empty()));
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.ext == "jpg" && !s.current_app.is_empty())
+        );
 
         let core_statuses = query_format_statuses(false, true, FileAssocScope::Core);
         assert_eq!(

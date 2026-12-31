@@ -1,0 +1,1209 @@
+use super::*;
+
+pub(super) fn render_viewport_canvas(
+    this: &mut LumeView,
+    compact_mode: bool,
+    upgrading_bottom: f32,
+    diag_quality_note: Option<String>,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let displayed = this.displayed_canvas_image();
+    let has_displayed = displayed.is_some();
+    let displayed_is_preview = displayed.as_ref().is_some_and(|(_, _, _, p)| *p);
+    let frame_idx = this.current_frame;
+    let grayscale = this.grayscale;
+    let is_video = this.is_active_video();
+    let is_mpv = this.is_active_mpv();
+    let has_alpha = !is_video
+        && !displayed_is_preview
+        && this.active_image.as_ref().is_some_and(|i| i.meta.has_alpha);
+    let checker_mode = this.config.checker;
+    let mut viewport = this.viewport;
+    if displayed_is_preview && matches!(viewport.mode, ZoomMode::ActualSize | ZoomMode::Manual) {
+        viewport.mode = ZoomMode::FitWindow;
+    }
+    let device_scale = this.device_scale;
+    let padding = this.canvas_padding();
+    let loading = (this.loading_active && this.loading_badge_visible)
+        || (is_video
+            && !is_mpv
+            && this.active_video.is_some()
+            && !has_displayed
+            && this.video_error.is_none());
+    let upgrading_full = this.is_upgrading_active_full_res();
+    let img_err = this.load_error.clone();
+    let vid_err = this.video_error.clone();
+    let show_edge_nav = !compact_mode
+        && !is_mpv
+        && this.entries.len() > 1
+        && !this.dragging
+        && !this.color_picker_active;
+    let cursor = if this.color_picker_active {
+        CursorStyle::Crosshair
+    } else if this.dragging {
+        CursorStyle::ClosedHand
+    } else if matches!(this.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
+        CursorStyle::Arrow
+    } else {
+        CursorStyle::OpenHand
+    };
+    let displayed_dims = displayed.as_ref().map(|(_, w, h, _)| (*w, *h));
+    let entity = cx.entity().clone();
+    let loading_text = if is_video {
+        "正在启动视频解码…"
+    } else {
+        "正在高速解码…"
+    };
+
+    div()
+        .id("viewer-canvas-wrap")
+        .size_full()
+        .relative()
+        .overflow_hidden()
+        .cursor(cursor)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(LumeView::handle_canvas_mouse_down),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|t, e: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                t.open_context_menu((f32::from(e.position.x), f32::from(e.position.y)), cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(LumeView::handle_canvas_mouse_move))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(LumeView::handle_canvas_mouse_up),
+        )
+        .on_scroll(cx.listener(LumeView::handle_canvas_scroll))
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        let new_size =
+                            (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        let new_rect = displayed_dims.map(|(w, h)| {
+                            viewport.compute_rect(
+                                new_size.0,
+                                new_size.1,
+                                w,
+                                h,
+                                device_scale,
+                                padding,
+                            )
+                        });
+                        if this.viewport_origin != bounds.origin {
+                            this.viewport_origin = bounds.origin;
+                        }
+                        if this.viewport_size != new_size {
+                            this.viewport_size = new_size;
+                        }
+                        if let Some(rect) = new_rect {
+                            this.last_rect = rect;
+                        }
+                        this.maybe_upgrade_active_to_full_res(window, cx);
+                        if this.is_active_mpv() {
+                            let show_bar = !this.compare_active && this.active_video.is_some();
+                            this.sync_active_mpv_bounds(compact_mode, show_bar);
+                        }
+                    });
+                    bounds
+                },
+                move |bounds, _state, window, _cx| {
+                    let Some((render_img, img_w, img_h, _is_preview)) = displayed else {
+                        return;
+                    };
+                    let vw = f32::from(bounds.size.width);
+                    let vh = f32::from(bounds.size.height);
+                    let (rx, ry, rw, rh, _scale) =
+                        viewport.compute_rect(vw, vh, img_w, img_h, device_scale, padding);
+                    let image_bounds = Bounds {
+                        origin: point(bounds.origin.x + px(rx), bounds.origin.y + px(ry)),
+                        size: size(px(rw), px(rh)),
+                    };
+
+                    // Paint 2-quad GPU checkerboard only inside the visible region of transparent images.
+                    let vis = bounds.intersect(&image_bounds);
+                    if vis.size.width > Pixels::ZERO && vis.size.height > Pixels::ZERO {
+                        if has_alpha && checker_mode != CheckerMode::None {
+                            paint_checkerboard_gpu(
+                                vis,
+                                p.checker_a,
+                                p.checker_b,
+                                Corners::default(),
+                                device_scale,
+                                window,
+                            );
+                        }
+                        let safe_frame = frame_idx.min(render_img.frame_count().saturating_sub(1));
+                        let _ = window.paint_image(
+                            bounds,
+                            image_bounds,
+                            Corners::default(),
+                            render_img,
+                            safe_frame,
+                            grayscale,
+                        );
+                        window.paint_quad(outline(vis, p.glass_border_outer, BorderStyle::Solid));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .when(
+            !is_video && !this.compare_active && this.diag.is_any(),
+            |el| {
+                let mut tags: Vec<&'static str> = Vec::new();
+                if this.diag.exposure_warning {
+                    tags.push("曝光预警");
+                }
+                if this.diag.focus_peaking {
+                    tags.push("对焦峰值");
+                }
+                if this.diag.shadow_boost {
+                    tags.push("暗部提亮");
+                }
+                let summary = diag_quality_note
+                    .as_deref()
+                    .unwrap_or("曝光与锐度看起来正常");
+                let text = format!("{} · {}", tags.join(" / "), summary);
+                el.child(
+                    div().absolute().top(px(12.0)).left(px(16.0)).child(
+                        glass_panel_surface(div(), p, liquid_glass, 999.0, false, true)
+                            .relative()
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .text_xs()
+                            .text_color(p.text)
+                            .child(glass_highlight_strip(p, liquid_glass))
+                            .child(text),
+                    ),
+                )
+            },
+        )
+        .when(loading && !has_displayed, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        glass_panel_surface(div(), p, liquid_glass, 999.0, false, true)
+                            .relative()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(glass_highlight_strip(p, liquid_glass))
+                            .child(loading_text),
+                    ),
+            )
+        })
+        .when(upgrading_full, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(14.0))
+                    .bottom(px(upgrading_bottom))
+                    .child(
+                        glass_panel_surface(div(), p, liquid_glass, 999.0, false, true)
+                            .relative()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(glass_highlight_strip(p, liquid_glass))
+                            .child("原图细节加载中…"),
+                    ),
+            )
+        })
+        .when_some(vid_err, |el, msg| {
+            let missing_engine = {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("ffmpeg")
+                    || lower.contains("libmpv")
+                    || msg.contains("未找到视频引擎")
+            };
+            let direct_install = if missing_engine {
+                if this.mpv_dll_path.is_none() {
+                    Some(ComponentKind::Mpv)
+                } else if this.video_tools.is_none() {
+                    Some(ComponentKind::Ffmpeg)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let transfer_busy = this.active_transfer_label.is_some();
+            let direct_btn_label = match direct_install {
+                Some(ComponentKind::Mpv) => {
+                    if this.active_transfer_component == Some(ComponentKind::Mpv) {
+                        "正在安装 libmpv…"
+                    } else {
+                        "一键安装 libmpv（~29 MB）"
+                    }
+                }
+                Some(ComponentKind::Ffmpeg) => {
+                    if this.active_transfer_component == Some(ComponentKind::Ffmpeg) {
+                        "正在安装 FFmpeg…"
+                    } else {
+                        "一键安装 FFmpeg（~82 MB）"
+                    }
+                }
+                None => "",
+            };
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.0))
+                    .child(
+                        glass_panel_surface(div(), p, liquid_glass, 16.0, false, true)
+                            .relative()
+                            .max_w(px(500.0))
+                            .p(px(22.0))
+                            .border_color(if missing_engine {
+                                p.warning
+                            } else {
+                                p.danger_hover
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(glass_highlight_strip(p, liquid_glass))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .h(px(18.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.badge_video)
+                                            .flex()
+                                            .items_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(badge_fg(p.badge_video))
+                                            .child("VID"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if missing_engine {
+                                                p.warning
+                                            } else {
+                                                p.danger_hover
+                                            })
+                                            .child(if missing_engine {
+                                                "未检测到视频播放组件"
+                                            } else {
+                                                "视频加载失败"
+                                            }),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(msg))
+                            .when_some(
+                                direct_install.and_then(|kind| {
+                                    render_component_inline_progress(this, kind, p)
+                                }),
+                                |el, bar| {
+                                    el.child(div().rounded(px(8.0)).overflow_hidden().child(bar))
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .pt(px(4.0))
+                                    .when_some(direct_install, |el, kind| {
+                                        el.child(
+                                            div()
+                                                .id("vid-err-install-direct")
+                                                .h(px(28.0))
+                                                .px(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(if transfer_busy {
+                                                    p.surface
+                                                } else {
+                                                    p.accent
+                                                })
+                                                .text_color(if transfer_busy {
+                                                    p.text_dim
+                                                } else {
+                                                    p.accent_text
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .flex()
+                                                .items_center()
+                                                .when(!transfer_busy, |b| {
+                                                    b.cursor_pointer().on_click(cx.listener(
+                                                        move |t, _, w, cx| {
+                                                            t.start_component_install(kind, w, cx);
+                                                        },
+                                                    ))
+                                                })
+                                                .child(direct_btn_label),
+                                        )
+                                    })
+                                    .when(missing_engine, |el| {
+                                        el.child(glass_pill_btn(
+                                            "vid-err-install",
+                                            "前往设置安装组件",
+                                            false,
+                                            true,
+                                            p,
+                                            liquid_glass,
+                                            cx.listener(|t, _, _, cx| {
+                                                t.open_settings_tab(
+                                                    SettingsTab::VideoComponents,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    })
+                                    .child(glass_pill_btn(
+                                        "vid-err-open",
+                                        "打开其他文件",
+                                        false,
+                                        true,
+                                        p,
+                                        liquid_glass,
+                                        cx.listener(|t, _, w, cx| t.open_file_dialog(w, cx)),
+                                    ))
+                                    .child(glass_pill_btn(
+                                        "vid-err-next",
+                                        "下一项 ›",
+                                        false,
+                                        this.entries.len() > 1,
+                                        p,
+                                        liquid_glass,
+                                        cx.listener(|t, _, w, cx| t.navigate(1, w, cx)),
+                                    )),
+                            ),
+                    ),
+            )
+        })
+        .when_some(img_err.filter(|_| !is_video), |el, msg| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.0))
+                    .child(
+                        glass_panel_surface(div(), p, liquid_glass, 14.0, false, true)
+                            .relative()
+                            .max_w(px(460.0))
+                            .p(px(20.0))
+                            .border_color(p.danger_hover)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(glass_highlight_strip(p, liquid_glass))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.danger_hover)
+                                    .child("图片加载失败"),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(msg)),
+                    ),
+            )
+        })
+        // Desktop subtle edge hover arrows (‹ / ›) for effortless one-handed mouse navigation.
+        .when(show_edge_nav, |el| {
+            let prev_prog = this.icon_anim_progress("canvas-edge-prev");
+            let next_prog = this.icon_anim_progress("canvas-edge-next");
+            el.child(
+                div()
+                    .id("canvas-edge-prev")
+                    .group("edge-prev")
+                    .absolute()
+                    .left_0()
+                    .top(px(64.0))
+                    .bottom(px(64.0))
+                    .w(px(52.0))
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .pl(px(8.0))
+                    .cursor_pointer()
+                    .occlude()
+                    .on_hover(cx.listener(|t, hovered, w, cx| {
+                        if *hovered {
+                            t.trigger_icon_anim("canvas-edge-prev", w, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|t, e: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            t.open_context_menu(
+                                (f32::from(e.position.x), f32::from(e.position.y)),
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        cx.stop_propagation();
+                        t.navigate(-1, w, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .h(px(56.0))
+                            .rounded(px(10.0))
+                            .bg(rgba(0x0f172ac8))
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover("edge-prev", |s| s.opacity(1.0))
+                            .child(icons::icon_animated(
+                                icons::CHEVRON_LEFT,
+                                18.0,
+                                rgb(0xffffff),
+                                icons::IconMotion::NudgeLeft,
+                                prev_prog,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("canvas-edge-next")
+                    .group("edge-next")
+                    .absolute()
+                    .right_0()
+                    .top(px(64.0))
+                    .bottom(px(64.0))
+                    .w(px(52.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr(px(8.0))
+                    .cursor_pointer()
+                    .occlude()
+                    .on_hover(cx.listener(|t, hovered, w, cx| {
+                        if *hovered {
+                            t.trigger_icon_anim("canvas-edge-next", w, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|t, e: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            t.open_context_menu(
+                                (f32::from(e.position.x), f32::from(e.position.y)),
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        cx.stop_propagation();
+                        t.navigate(1, w, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .h(px(56.0))
+                            .rounded(px(10.0))
+                            .bg(rgba(0x0f172ac8))
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover("edge-next", |s| s.opacity(1.0))
+                            .child(icons::icon_animated(
+                                icons::CHEVRON_RIGHT,
+                                18.0,
+                                rgb(0xffffff),
+                                icons::IconMotion::NudgeRight,
+                                next_prog,
+                            )),
+                    ),
+            )
+        })
+}
+
+/// Minimal-mode bottom floating pill for static images:
+/// On desktop it stays unmounted (`0` canvas obstruction) until the cursor enters the bottom
+/// `80 px` band, stays locked visible while hovering the pill, and hides smoothly on exit;
+/// on narrow touch/phone RDP windows (`compact_mode`) it stays always accessible.
+pub(super) fn render_minimal_image_bar(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let can_nav = this.entries.len() > 1;
+    let is_actual = matches!(this.viewport.mode, ZoomMode::ActualSize);
+    let zoom_label = if matches!(this.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
+        "适应".to_string()
+    } else {
+        format!("{}%", (this.last_rect.4 * 100.0).round().max(1.0) as u32)
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn mini_icon_btn(
+        id: &'static str,
+        ico: &'static [u8],
+        motion: icons::IconMotion,
+        tip: &'static str,
+        p: Palette,
+        this: &LumeView,
+        cx: &mut Context<LumeView>,
+        on_click: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+    ) -> impl IntoElement {
+        let prog = this.icon_anim_progress(id);
+        div()
+            .id(id)
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(999.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tooltip(icons::build_tooltip(tip, p.panel_bg, p.border, p.text))
+            .hover(move |s| s.bg(p.surface_hover))
+            .on_hover(cx.listener(move |t, hovered, w, cx| {
+                if *hovered {
+                    t.trigger_icon_anim(id, w, cx);
+                }
+            }))
+            .on_click(cx.listener(move |t, _, w, cx| {
+                cx.stop_propagation();
+                on_click(t, w, cx);
+            }))
+            .child(icons::icon_animated(ico, 14.0, p.text, motion, prog))
+    }
+
+    let pill = div()
+        .id("minimal-image-pill")
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(999.0))
+        .bg(p.panel_bg)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .occlude()
+        .on_hover(cx.listener(|t, hovered, _, cx| t.handle_minimal_pill_hover(*hovered, cx)))
+        .on_mouse_move(cx.listener(|t, _, _, _| t.handle_minimal_pill_mouse_move()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(can_nav, |el| {
+            el.child(mini_icon_btn(
+                "min-prev",
+                icons::CHEVRON_LEFT,
+                icons::IconMotion::NudgeLeft,
+                "上一张 (←)",
+                p,
+                this,
+                cx,
+                |t, w, cx| t.navigate(-1, w, cx),
+            ))
+            .child(mini_icon_btn(
+                "min-next",
+                icons::CHEVRON_RIGHT,
+                icons::IconMotion::NudgeRight,
+                "下一张 (→)",
+                p,
+                this,
+                cx,
+                |t, w, cx| t.navigate(1, w, cx),
+            ))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border))
+        })
+        .child(mini_icon_btn(
+            "min-zoom-out",
+            icons::ZOOM_OUT,
+            icons::IconMotion::PopDown,
+            "缩小 (-)",
+            p,
+            this,
+            cx,
+            |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
+        ))
+        .child(
+            div()
+                .id("min-zoom-fit")
+                .h(px(28.0))
+                .min_w(px(46.0))
+                .px(px(8.0))
+                .rounded(px(999.0))
+                .bg(if is_actual {
+                    p.surface_active
+                } else {
+                    rgba(0x00000000)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_actual { p.accent } else { p.text })
+                .cursor_pointer()
+                .tooltip(icons::build_tooltip(
+                    "切换 适应 / 1:1 原始像素",
+                    p.panel_bg,
+                    p.border,
+                    p.text,
+                ))
+                .hover(move |s| s.bg(p.surface_hover))
+                .on_click(cx.listener(|t, _, _, cx| {
+                    cx.stop_propagation();
+                    t.toggle_fit_actual(None, cx);
+                }))
+                .child(zoom_label),
+        )
+        .child(mini_icon_btn(
+            "min-zoom-in",
+            icons::ZOOM_IN,
+            icons::IconMotion::PopUp,
+            "放大 (+)",
+            p,
+            this,
+            cx,
+            |t, _, cx| t.zoom_by(1.25, None, cx),
+        ))
+        .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border))
+        .child(
+            div()
+                .id("min-open-enhanced")
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(999.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_muted)
+                .cursor_pointer()
+                .tooltip(icons::build_tooltip(
+                    "切换到专业模式 (E)",
+                    p.panel_bg,
+                    p.border,
+                    p.text,
+                ))
+                .hover(move |s| s.bg(p.surface_active).text_color(p.accent))
+                .on_click(cx.listener(|t, _, w, cx| {
+                    cx.stop_propagation();
+                    t.set_minimal_mode(false, w, cx);
+                }))
+                .child("专业"),
+        );
+
+    div()
+        .absolute()
+        .bottom(px(12.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(pill)
+}
+
+/// Floating bottom one-thumb quick control bar shown on narrow/portrait phone Remote Desktop windows.
+pub(super) fn render_compact_touch_bar(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let is_fav = this
+        .current_entry()
+        .is_some_and(|e| this.is_favorite_entry(e));
+    let is_actual = matches!(this.viewport.mode, ZoomMode::ActualSize);
+    let can_nav = this.entries.len() > 1;
+    let is_video = this.is_active_video();
+
+    type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
+    let touch_btn = |id: &'static str,
+                     label: &'static str,
+                     active: bool,
+                     active_bg: Rgba,
+                     active_fg: Rgba,
+                     on_click: ClickHandler| {
+        div()
+            .id(id)
+            .h(px(34.0))
+            .min_w(px(38.0))
+            .px(px(10.0))
+            .rounded(px(999.0))
+            .bg(if active { active_bg } else { p.surface })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if active { active_fg } else { p.text })
+            .cursor_pointer()
+            .occlude()
+            .hover(move |s| {
+                if active {
+                    s.bg(active_bg)
+                } else {
+                    s.bg(p.surface_hover)
+                }
+            })
+            .on_click(move |e, w, cx| {
+                cx.stop_propagation();
+                on_click(e, w, cx);
+            })
+            .child(label)
+    };
+
+    div()
+        .absolute()
+        .bottom(px(12.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("compact-touch-pill")
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(999.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(can_nav, |el| {
+                    el.child(touch_btn(
+                        "ctb-prev",
+                        "‹",
+                        false,
+                        p.accent,
+                        p.accent_text,
+                        Box::new(cx.listener(|t, _, w, cx| t.navigate(-1, w, cx))),
+                    ))
+                })
+                .child(touch_btn(
+                    "ctb-fav",
+                    if is_fav { "★ 已藏" } else { "☆ 收藏" },
+                    is_fav,
+                    rgb(0xf59e0b),
+                    rgb(0x111827),
+                    Box::new(cx.listener(|t, _, w, cx| t.toggle_favorite_current(w, cx))),
+                ))
+                .child(touch_btn(
+                    "ctb-zoom",
+                    if is_actual { "适应" } else { "1:1" },
+                    is_actual,
+                    p.surface_active,
+                    p.accent,
+                    Box::new(cx.listener(|t, _, _, cx| t.toggle_fit_actual(None, cx))),
+                ))
+                .when(!is_video, |el| {
+                    el.child(touch_btn(
+                        "ctb-rot",
+                        "↻",
+                        false,
+                        p.surface_active,
+                        p.accent,
+                        Box::new(cx.listener(|t, _, w, cx| t.rotate_cw(w, cx))),
+                    ))
+                })
+                .child(touch_btn(
+                    "ctb-arch",
+                    "归档",
+                    this.show_quick_archive,
+                    p.surface_active,
+                    p.accent,
+                    Box::new(cx.listener(|t, _, _, cx| t.toggle_quick_archive(cx))),
+                ))
+                .when(can_nav, |el| {
+                    el.child(touch_btn(
+                        "ctb-next",
+                        "›",
+                        false,
+                        p.accent,
+                        p.accent_text,
+                        Box::new(cx.listener(|t, _, w, cx| t.navigate(1, w, cx))),
+                    ))
+                }),
+        )
+}
+
+pub(super) fn render_anim_controls(
+    this: &LumeView,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let Some(img) = &this.active_image else {
+        return div().into_any_element();
+    };
+    let frame_count = img.meta.frame_count.max(1);
+    let cur = (this.current_frame + 1).min(frame_count);
+
+    div()
+        .absolute()
+        .bottom(px(16.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            glass_bar_surface(div(), p, liquid_glass, 999.0, false, true)
+                .id("anim-control-pill")
+                .relative()
+                .h(px(40.0))
+                .px(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(glass_highlight_strip(p, liquid_glass))
+                .child(glass_icon_btn(
+                    "ac-prev",
+                    icons::STEP_PREV,
+                    icons::IconMotion::NudgeLeft,
+                    14.0,
+                    "上一帧 ([)",
+                    false,
+                    true,
+                    p,
+                    p.accent,
+                    this,
+                    cx,
+                    |t, _, cx| t.step_frame(-1, cx),
+                ))
+                .child(glass_icon_btn(
+                    "ac-play",
+                    if this.anim_playing {
+                        icons::PAUSE
+                    } else {
+                        icons::PLAY
+                    },
+                    if this.anim_playing {
+                        icons::IconMotion::PopDown
+                    } else {
+                        icons::IconMotion::NudgeRight
+                    },
+                    14.0,
+                    if this.anim_playing {
+                        "暂停 (Space)"
+                    } else {
+                        "播放 (Space)"
+                    },
+                    this.anim_playing,
+                    true,
+                    p,
+                    p.accent,
+                    this,
+                    cx,
+                    |t, w, cx| t.toggle_animation(w, cx),
+                ))
+                .child(glass_icon_btn(
+                    "ac-next",
+                    icons::STEP_NEXT,
+                    icons::IconMotion::NudgeRight,
+                    14.0,
+                    "下一帧 (])",
+                    false,
+                    true,
+                    p,
+                    p.accent,
+                    this,
+                    cx,
+                    |t, _, cx| t.step_frame(1, cx),
+                ))
+                .child(
+                    div()
+                        .pl(px(4.0))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(format!("帧 {cur}/{frame_count}")),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_empty_folder_state(
+    this: &LumeView,
+    msg: String,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let dir_name = this
+        .current_dir
+        .as_deref()
+        .map(crate::folder_tree::folder_display_name)
+        .unwrap_or_else(|| "当前文件夹".to_string());
+    let dir_full = this
+        .current_dir
+        .as_ref()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    div()
+        .size_full()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .child(
+            glass_panel_surface(div(), p, liquid_glass, 10.0, false, false)
+                .max_w(px(460.0))
+                .w_full()
+                .p(px(28.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .child(folder_glyph(p, false))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(dir_name),
+                )
+                .when(!dir_full.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .max_w_full()
+                            .text_xs()
+                            .text_color(p.text_dim)
+                            .truncate()
+                            .child(dir_full),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .text_center()
+                        .child(msg),
+                )
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("empty-dir-pick")
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent)
+                                .text_color(p.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
+                                .child("打开其他文件夹"),
+                        )
+                        .when(
+                            !this.effective_show_raw()
+                                && this.all_entries.iter().any(|e| e.is_raw()),
+                            |el| {
+                                el.child(glass_pill_btn_accent(
+                                    "empty-dir-show-raw",
+                                    "显示 RAW",
+                                    true,
+                                    true,
+                                    p,
+                                    p.accent,
+                                    liquid_glass,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.toggle_show_raw(w, cx);
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(
+                            this.ext_filter.is_some()
+                                || this.config.media_filter != MediaFilter::All
+                                || this.favorites_only,
+                            |el| {
+                                el.child(glass_pill_btn_accent(
+                                    "empty-dir-clear-filter",
+                                    "重置筛选",
+                                    true,
+                                    true,
+                                    p,
+                                    p.accent,
+                                    liquid_glass,
+                                    cx.listener(|t, _, w, cx| {
+                                        t.reset_all_filters(w, cx);
+                                    }),
+                                ))
+                            },
+                        )
+                        .when(!this.config.show_folder_tree, |el| {
+                            el.child(glass_pill_btn(
+                                "empty-dir-show-tree",
+                                "显示目录树 (F)",
+                                false,
+                                true,
+                                p,
+                                liquid_glass,
+                                cx.listener(|t, _, _, cx| t.toggle_folder_tree(cx)),
+                            ))
+                        }),
+                ),
+        )
+}
+
+pub(super) fn render_empty_state(
+    app_icon: Option<Arc<RenderImage>>,
+    p: Palette,
+    liquid_glass: bool,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    div()
+        .size_full()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .child(
+            glass_panel_surface(div(), p, liquid_glass, 20.0, false, true)
+                .relative()
+                .max_w(px(490.0))
+                .w_full()
+                .p(px(34.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(14.0))
+                .child(glass_highlight_strip(p, liquid_glass))
+                .child(if let Some(icon) = app_icon {
+                    img(icon)
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(56.0))
+                        .h(px(56.0))
+                        .rounded(px(14.0))
+                        .bg(p.accent_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.accent)
+                        .child("LV")
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child("LumeView"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .text_center()
+                        .child("拖拽图片、RAW 照片、视频或文件夹到此处；支持 JPG / PNG / WebP / GIF / SVG / JXL / ARW / CR2 / CR3 / NEF / RAF / DNG 及 MP4 / MOV / MKV / WebM（视频需 FFmpeg）"),
+                )
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("empty-open-file")
+                                .px(px(18.0))
+                                .py(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(p.accent)
+                                .text_color(p.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|t, _, w, cx| t.open_file_dialog(w, cx)))
+                                .child("打开图片/视频 (Ctrl+O)"),
+                        )
+                        .child(
+                            div()
+                                .id("empty-open-multi")
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(p.glass_control)
+                                .border_1()
+                                .border_color(p.badge_compare)
+                                .text_color(p.badge_compare)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.glass_control_hover))
+                                .on_click(
+                                    cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
+                                )
+                                .child("打开多个对比"),
+                        )
+                        .child(
+                            div()
+                                .id("empty-open-dir")
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(p.glass_control)
+                                .border_1()
+                                .border_color(p.glass_border_outer)
+                                .text_color(p.text)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.glass_control_hover))
+                                .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
+                                .child("打开文件夹"),
+                        ),
+                ),
+        )
+}

@@ -35,13 +35,13 @@ pub fn transfer_files_to_dir(
         match transfer_single(primary, dest_dir, move_files) {
             Ok(SingleOutcome::Done) => {
                 summary.transferred += 1;
-                if let Some(raw_path) = companion_raw {
-                    if raw_path.is_file() {
-                        match transfer_single(raw_path, dest_dir, move_files) {
-                            Ok(SingleOutcome::Done) => summary.raw_transferred += 1,
-                            Ok(SingleOutcome::Skipped) => {}
-                            Err(_) => summary.failed += 1,
-                        }
+                if let Some(raw_path) = companion_raw
+                    && raw_path.is_file()
+                {
+                    match transfer_single(raw_path, dest_dir, move_files) {
+                        Ok(SingleOutcome::Done) => summary.raw_transferred += 1,
+                        Ok(SingleOutcome::Skipped) => {}
+                        Err(_) => summary.failed += 1,
                     }
                 }
             }
@@ -165,10 +165,9 @@ pub fn validate_new_stem(raw: &str) -> Result<String> {
     if stem.ends_with('.') || stem.ends_with(' ') {
         return Err(anyhow!("文件名不能以空格或句点结尾"));
     }
-    if stem
-        .chars()
-        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control())
-    {
+    if stem.chars().any(|c| {
+        matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+    }) {
         return Err(anyhow!("文件名包含非法字符"));
     }
     let upper = stem.to_ascii_uppercase();
@@ -231,7 +230,10 @@ pub fn rename_media_with_companion(
     }
 
     let companion_plan = if let Some(raw_src) = companion_raw.filter(|p| p.is_file()) {
-        let raw_ext = raw_src.extension().and_then(|e| e.to_str()).unwrap_or("raw");
+        let raw_ext = raw_src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("raw");
         let raw_dst = parent.join(format!("{new_stem}.{raw_ext}"));
         if raw_dst.exists() && !same_path_ci(raw_src, &raw_dst) {
             return Err(anyhow!(
@@ -352,8 +354,7 @@ mod tests {
         fs::write(&jpg, b"jpg").unwrap();
         fs::write(&arw, b"raw").unwrap();
 
-        let (new_jpg, new_arw) =
-            rename_media_with_companion(&jpg, Some(&arw), "西湖_01").unwrap();
+        let (new_jpg, new_arw) = rename_media_with_companion(&jpg, Some(&arw), "西湖_01").unwrap();
         assert_eq!(new_jpg, dir.join("西湖_01.JPG"));
         assert_eq!(new_arw, Some(dir.join("西湖_01.ARW")));
         assert!(new_jpg.is_file());

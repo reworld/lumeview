@@ -213,7 +213,7 @@ fn parse_exif_summary_from_exif(exif: &exif::Exif) -> ExifSummary {
         });
     let sensor_dims = match (sensor_w, sensor_h) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
-            if matches!(orientation, 5 | 6 | 7 | 8) {
+            if matches!(orientation, 5..=8) {
                 Some((h, w))
             } else {
                 Some((w, h))
@@ -406,7 +406,8 @@ mod tests {
             format_system_time_utc(Some(UNIX_EPOCH)),
             "1970-01-01 00:00:00 UTC"
         );
-        let local = format_system_time_local(Some(UNIX_EPOCH + std::time::Duration::from_secs(86_400)));
+        let local =
+            format_system_time_local(Some(UNIX_EPOCH + std::time::Duration::from_secs(86_400)));
         assert!(local.starts_with("1970-01-0"));
     }
 }

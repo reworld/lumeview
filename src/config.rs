@@ -444,12 +444,13 @@ mod tests {
         assert_eq!(decoded.ffmpeg_path.as_deref(), Some(r"C:\tools\ffmpeg.exe"));
         assert!(decoded.start_minimal);
 
-        let mut enhanced_cfg = AppConfig::default();
-        enhanced_cfg.start_minimal = false;
-        let round = serde_json::from_str::<AppConfig>(
-            &serde_json::to_string(&enhanced_cfg).unwrap(),
-        )
-        .unwrap();
+        let enhanced_cfg = AppConfig {
+            start_minimal: false,
+            ..AppConfig::default()
+        };
+        let round =
+            serde_json::from_str::<AppConfig>(&serde_json::to_string(&enhanced_cfg).unwrap())
+                .unwrap();
         assert!(!round.start_minimal);
     }
 
@@ -468,7 +469,10 @@ mod tests {
             ..AppConfig::default()
         };
         bad.sanitize();
-        assert_eq!(bad.slideshow_interval_secs, defaults.slideshow_interval_secs);
+        assert_eq!(
+            bad.slideshow_interval_secs,
+            defaults.slideshow_interval_secs
+        );
         assert_eq!(bad.window_width, defaults.window_width);
         assert_eq!(bad.window_height, defaults.window_height);
         assert_eq!(bad.max_cache_mb, 64);
@@ -500,7 +504,10 @@ mod tests {
             ..AppConfig::default()
         };
         high.sanitize();
-        assert_eq!(high.slideshow_interval_secs, defaults.slideshow_interval_secs);
+        assert_eq!(
+            high.slideshow_interval_secs,
+            defaults.slideshow_interval_secs
+        );
         assert_eq!(high.compare_gap, 64.0);
         assert_eq!(high.window_width, 3840.0);
         assert_eq!(high.window_height, 420.0);

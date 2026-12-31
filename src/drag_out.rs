@@ -139,12 +139,14 @@ mod win_ole {
     /// Minimal COM `IDropSource` implementation delegating cursor feedback to Windows Shell.
     #[repr(C)]
     struct DropSourceVtbl {
-        query_interface:
-            unsafe extern "system" fn(*mut SimpleDropSource, *const Guid, *mut *mut c_void) -> Hresult,
+        query_interface: unsafe extern "system" fn(
+            *mut SimpleDropSource,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult,
         add_ref: unsafe extern "system" fn(*mut SimpleDropSource) -> u32,
         release: unsafe extern "system" fn(*mut SimpleDropSource) -> u32,
-        query_continue_drag:
-            unsafe extern "system" fn(*mut SimpleDropSource, i32, u32) -> Hresult,
+        query_continue_drag: unsafe extern "system" fn(*mut SimpleDropSource, i32, u32) -> Hresult,
         give_feedback: unsafe extern "system" fn(*mut SimpleDropSource, u32) -> Hresult,
     }
 

@@ -1,0 +1,774 @@
+use super::*;
+
+impl LumeView {
+    pub fn toggle_pair_raw_jpg(&mut self, cx: &mut Context<Self>) {
+        self.config.pair_raw_jpg = !self.config.pair_raw_jpg;
+        self.config.save();
+        self.show_toast(
+            if self.config.pair_raw_jpg {
+                "RAW+JPG 同名联动: 开"
+            } else {
+                "RAW+JPG 同名联动: 关"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn current_dir_favorite_export_items(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
+        let show_raw = self.effective_show_raw();
+        let pair_raw = self.config.pair_raw_jpg;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for e in &self.all_entries {
+            if (show_raw || !e.is_raw())
+                && self.favorites.contains(&e.fav_key)
+                && seen.insert(e.path.clone())
+            {
+                let companion = if pair_raw {
+                    e.companion_raw
+                        .clone()
+                        .filter(|raw| !self.favorites.contains(&fav_key_for_path(raw)))
+                } else {
+                    None
+                };
+                out.push((e.path.clone(), companion));
+            }
+        }
+        out
+    }
+
+    /// Exports all favorited media in the current folder (plus companion RAWs if paired) to a chosen folder.
+    pub fn export_favorites_to_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.current_dir_favorite_export_items();
+        if items.is_empty() {
+            self.show_toast("当前文件夹暂无已收藏项（按 Q 收藏）", cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择收藏导出目标文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dest_dir) = paths.into_iter().next()
+            {
+                let dest_label = dest_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dest_dir.display().to_string());
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        transfer_files_to_dir(&items, &dest_dir, false)
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(s) => {
+                        let raw_part = if s.raw_transferred > 0 {
+                            format!(" (+{} RAW)", s.raw_transferred)
+                        } else {
+                            String::new()
+                        };
+                        let skip_part = if s.skipped > 0 {
+                            format!("，跳过 {} 已存在", s.skipped)
+                        } else {
+                            String::new()
+                        };
+                        let fail_part = if s.failed > 0 {
+                            format!("，失败 {}", s.failed)
+                        } else {
+                            String::new()
+                        };
+                        this.show_toast(
+                            format!(
+                                "已导出 {} 张收藏{raw_part} 至 {dest_label}{skip_part}{fail_part}",
+                                s.transferred
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.show_toast(format!("导出失败: {e}"), cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Writes standard `xmp:Rating="5"` sidecars beside all favorited photos in the current folder.
+    pub fn write_favorites_xmp(&mut self, cx: &mut Context<Self>) {
+        let items = self.current_dir_favorite_export_items();
+        if items.is_empty() {
+            self.show_toast("当前文件夹暂无已收藏项（按 Q 收藏）", cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let (ok_count, fail_count) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut written = 0usize;
+                    let mut failed = 0usize;
+                    let mut seen_xmp = HashSet::new();
+                    for (primary, companion_raw) in items {
+                        // Prefer RAW path when paired so XMP targets the RAW stem; both share the same stem.
+                        let target = companion_raw.unwrap_or(primary);
+                        let xmp = target.with_extension("xmp");
+                        if !seen_xmp.insert(xmp) {
+                            continue;
+                        }
+                        match write_xmp_rating(&target, 5) {
+                            Ok(_) => written += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    (written, failed)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if fail_count == 0 {
+                    this.show_toast(format!("已为 {ok_count} 项收藏写入 XMP 5★ 评分文件"), cx);
+                } else {
+                    this.show_toast(
+                        format!("XMP 写入完成：成功 {ok_count}，失败 {fail_count}"),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ---- Quick Archive 1..9 panel ----
+
+    pub fn toggle_quick_archive(&mut self, cx: &mut Context<Self>) {
+        self.show_quick_archive = !self.show_quick_archive;
+        if self.show_quick_archive {
+            self.show_settings = false;
+            self.show_help = false;
+            self.show_toolbar_overflow = false;
+            self.rename_active = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_quick_archive_move(&mut self, cx: &mut Context<Self>) {
+        self.config.quick_archive_move = !self.config.quick_archive_move;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn quick_archive_bind_slot(
+        &mut self,
+        slot: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if slot >= 9 {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(format!("为快捷归档槽位 {} 选择目标目录", slot + 1).into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let dir_str = dir.to_string_lossy().into_owned();
+                let _ = this.update(cx, |this, cx| {
+                    if slot < this.config.quick_archive_dirs.len() {
+                        this.config.quick_archive_dirs[slot] = dir_str;
+                    } else {
+                        this.config.quick_archive_dirs.push(dir_str);
+                    }
+                    this.config.sanitize();
+                    this.config.save();
+                    this.show_toast(format!("已绑定归档槽位 {}", slot + 1), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn quick_archive_clear_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if slot < self.config.quick_archive_dirs.len() {
+            self.config.quick_archive_dirs.remove(slot);
+            self.config.save();
+            cx.notify();
+        }
+    }
+
+    pub fn quick_archive_run_slot(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compare_active {
+            self.show_toast("请先退出对比模式再归档单张文件", cx);
+            return;
+        }
+        let Some(dest_str) = self.config.quick_archive_dirs.get(slot).cloned() else {
+            self.quick_archive_bind_slot(slot, window, cx);
+            return;
+        };
+        let Some(idx) = self.current_index else {
+            self.show_toast("当前没有可归档的媒体文件", cx);
+            return;
+        };
+        let entry = self.entries[idx].clone();
+        let move_files = self.config.quick_archive_move;
+        let companion = if self.config.pair_raw_jpg {
+            entry.companion_raw.clone()
+        } else {
+            None
+        };
+        let dest_dir = PathBuf::from(&dest_str);
+        let dest_label = dest_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(dest_str);
+
+        if move_files {
+            let was_active_video = self
+                .active_video
+                .as_ref()
+                .is_some_and(|p| p.path() == entry.path.as_path());
+            if was_active_video {
+                self.clear_active_video(window, cx);
+            }
+            if self.compare_players.contains_key(&entry.path)
+                || self.compare_video_frames.contains_key(&entry.path)
+            {
+                self.release_compare_video_entry(&entry.path, window, cx);
+            }
+        }
+
+        let res = transfer_files_to_dir(
+            &[(entry.path.clone(), companion.clone())],
+            &dest_dir,
+            move_files,
+        );
+        match res {
+            Ok(s) if s.transferred > 0 => {
+                let verb = if move_files { "已移动" } else { "已复制" };
+                let raw_note = if s.raw_transferred > 0 {
+                    " (+同名 RAW)"
+                } else {
+                    ""
+                };
+                if move_files {
+                    self.remove_paths_from_state(
+                        &entry.path,
+                        companion.as_deref(),
+                        Some(idx),
+                        window,
+                        cx,
+                    );
+                }
+                self.show_toast(
+                    format!("{verb} {}{raw_note} → {dest_label}", entry.name),
+                    cx,
+                );
+            }
+            Ok(s) if s.skipped > 0 => {
+                self.show_toast(format!("目标目录已存在同名文件: {}", entry.name), cx);
+            }
+            Ok(_) => self.show_toast("归档失败", cx),
+            Err(e) => self.show_toast(format!("归档失败: {e}"), cx),
+        }
+    }
+
+    // ---- Quick Rename (F2) ----
+
+    pub fn open_rename_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.compare_active {
+            self.show_toast("请先退出对比模式再重命名", cx);
+            return;
+        }
+        let Some(entry) = self.current_entry() else {
+            return;
+        };
+        let stem = entry
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.name.clone());
+        let ext = entry
+            .path
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.rename_stem = stem;
+        self.rename_ext = ext;
+        self.rename_active = true;
+        self.show_settings = false;
+        self.show_help = false;
+        self.show_quick_archive = false;
+        self.show_toolbar_overflow = false;
+        cx.notify();
+    }
+
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_active = false;
+        cx.notify();
+    }
+
+    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rename_active {
+            return;
+        }
+        let Some(idx) = self.current_index else {
+            self.rename_active = false;
+            cx.notify();
+            return;
+        };
+        let entry = self.entries[idx].clone();
+        let companion = if self.config.pair_raw_jpg {
+            entry.companion_raw.clone()
+        } else {
+            None
+        };
+        let was_active_video = self
+            .active_video
+            .as_ref()
+            .is_some_and(|p| p.path() == entry.path.as_path());
+        if was_active_video {
+            self.clear_active_video(window, cx);
+        }
+
+        match rename_media_with_companion(&entry.path, companion.as_deref(), &self.rename_stem) {
+            Ok((new_primary, new_raw)) => {
+                self.rename_active = false;
+                let dropped = self.cache.remove_path(&entry.path);
+                for img in dropped {
+                    cx.drop_image(img, Some(window));
+                }
+                if let Some(old_raw) = companion.as_ref() {
+                    for img in self.cache.remove_path(old_raw) {
+                        cx.drop_image(img, Some(window));
+                    }
+                }
+                // Preserve favorite status across rename.
+                if self.favorites.remove(&entry.fav_key) {
+                    self.favorites.insert(fav_key_for_path(&new_primary));
+                    save_favorites(&self.favorites);
+                }
+                if let (Some(old_raw), Some(nr)) = (companion.as_ref(), new_raw.as_ref()) {
+                    let old_rk = fav_key_for_path(old_raw);
+                    if self.favorites.remove(&old_rk) {
+                        self.favorites.insert(fav_key_for_path(nr));
+                        save_favorites(&self.favorites);
+                    }
+                }
+                let new_name = new_primary
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let raw_note = if new_raw.is_some() {
+                    " (+同名 RAW)"
+                } else {
+                    ""
+                };
+                if let Some(dir) = self.current_dir.clone() {
+                    self.load_directory_async(dir, Some(new_primary), false, window, cx);
+                }
+                self.show_toast(format!("已重命名为 {new_name}{raw_note}"), cx);
+                cx.notify();
+            }
+            Err(e) => {
+                if was_active_video {
+                    self.select_index(idx, window, cx);
+                }
+                self.show_toast(format!("{e}"), cx);
+            }
+        }
+    }
+
+    pub(super) fn remove_paths_from_state(
+        &mut self,
+        primary: &Path,
+        companion_raw: Option<&Path>,
+        entry_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for p in std::iter::once(primary).chain(companion_raw) {
+            let dropped = self.cache.remove_path(p);
+            for img in dropped {
+                cx.drop_image(img, Some(window));
+            }
+            self.compare_selection.remove(p);
+            if self.selection_anchor.as_deref() == Some(p) {
+                self.selection_anchor = None;
+            }
+            self.compare_anim_frames.remove(p);
+            self.compare_anim_deadlines.remove(p);
+            self.all_entries.retain(|e| e.path.as_path() != p);
+            if self.favorites.remove(&fav_key_for_path(p)) {
+                save_favorites(&self.favorites);
+            }
+        }
+        attach_raw_companions(&mut self.all_entries);
+        self.ext_summary = summarize_extensions(&self.all_entries);
+        self.refresh_fav_count();
+
+        let prev_idx = entry_idx
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|e| e.path.as_path() == primary)
+            })
+            .unwrap_or(0);
+        self.entries.retain(|e| {
+            e.path.as_path() != primary && companion_raw.is_none_or(|r| e.path.as_path() != r)
+        });
+        if self.entries.is_empty() {
+            self.current_index = None;
+            self.clear_active_image(window, cx);
+            self.clear_active_video(window, cx);
+            self.folder_empty_message = Some("此文件夹已无匹配的图片或视频文件".to_string());
+            self.update_window_title(window);
+            cx.notify();
+        } else {
+            let next_idx = prev_idx.min(self.entries.len() - 1);
+            self.select_index(next_idx, window, cx);
+        }
+    }
+
+    pub fn set_max_cache_mb(&mut self, mb: usize, cx: &mut Context<Self>) {
+        let clamped = mb.clamp(64, 8192);
+        self.config.max_cache_mb = clamped;
+        self.config.save();
+        self.cache.set_max_cache_mb(clamped);
+        self.show_toast(format!("缓存上限已设为 {clamped} MB"), cx);
+        cx.notify();
+    }
+
+    pub fn toggle_folder_tree(&mut self, cx: &mut Context<Self>) {
+        self.folder_tree_resizing = false;
+        self.config.show_folder_tree = !self.config.show_folder_tree;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn folder_tree_toggle_expand(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.folder_tree.toggle_expand(&path);
+        cx.notify();
+    }
+
+    pub fn folder_tree_select(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_dir() {
+            self.show_toast("文件夹不存在或无法访问", cx);
+            self.folder_tree.refresh();
+            cx.notify();
+            return;
+        }
+        if self.compare_active {
+            self.compare_active = false;
+            self.compare_dragging = false;
+            self.release_all_compare_resources(window, cx);
+        }
+        self.folder_tree.sync_to_dir(&path);
+        // On narrow/portrait remote screens, auto-close the overlay folder drawer after picking a folder.
+        if self.last_window_width < 780.0 && self.config.show_folder_tree {
+            self.config.show_folder_tree = false;
+        }
+        self.load_directory_into_view(path, window, cx);
+    }
+
+    pub fn folder_tree_go_up(&mut self, cx: &mut Context<Self>) {
+        self.folder_tree.go_up();
+        cx.notify();
+    }
+
+    pub fn folder_tree_set_sort(&mut self, sort_by: FolderSortBy, cx: &mut Context<Self>) {
+        if self.config.folder_tree_sort_by == sort_by {
+            self.config.folder_tree_sort_desc = !self.config.folder_tree_sort_desc;
+        } else {
+            self.config.folder_tree_sort_by = sort_by;
+            self.config.folder_tree_sort_desc = matches!(sort_by, FolderSortBy::Modified);
+        }
+        self.folder_tree.set_sort(
+            self.config.folder_tree_sort_by,
+            self.config.folder_tree_sort_desc,
+        );
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn folder_tree_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_tree.refresh();
+        if let Some(dir) = self.current_dir.clone()
+            && dir.is_dir()
+        {
+            let cur_path = self.current_entry().map(|e| e.path.clone());
+            self.load_directory_async(dir, cur_path, false, window, cx);
+        }
+        self.show_toast("目录已刷新", cx);
+        cx.notify();
+    }
+
+    /// Prompts for a custom `ffmpeg.exe` or folder path and reloads video tooling live.
+    pub fn pick_ffmpeg_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 ffmpeg.exe 或所在目录".into()),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(chosen) = paths.into_iter().next()
+            {
+                let chosen_str = chosen.to_string_lossy().into_owned();
+                let _ = weak_win.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.config.ffmpeg_path = Some(chosen_str);
+                        this.config.save();
+                        this.reload_video_tools(window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_ffmpeg_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ffmpeg_path = None;
+        self.config.save();
+        self.reload_video_tools(window, cx);
+    }
+
+    pub(super) fn reload_video_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
+        self.video_tools = tools.clone();
+        self.cache.set_video_tools(tools.clone());
+        self.refresh_local_component_status(cx);
+        if let Some(t) = tools {
+            self.show_toast(format!("已检测到 FFmpeg: {}", t.ffmpeg.display()), cx);
+            if let Some(idx) = self.current_index
+                && self.entries.get(idx).is_some_and(ImageEntry::is_video)
+            {
+                self.select_index(idx, window, cx);
+            }
+        } else {
+            self.show_toast("未在指定路径或系统环境中找到 ffmpeg / ffprobe", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_tree_resize_start(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        self.folder_tree_resizing = true;
+        self.dragging = false;
+        self.compare_dragging = false;
+        self.folder_tree_resize_start_x = f32::from(event.position.x);
+        self.folder_tree_resize_start_width = self.config.folder_tree_width;
+        cx.stop_propagation();
+    }
+
+    pub fn handle_tree_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.folder_tree_resizing {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.folder_tree_resizing = false;
+            self.config.save();
+            return;
+        }
+        let dx = f32::from(event.position.x) - self.folder_tree_resize_start_x;
+        let raw_w = self.folder_tree_resize_start_width + dx;
+        if raw_w < 110.0 {
+            self.folder_tree_resizing = false;
+            self.config.show_folder_tree = false;
+            self.config.folder_tree_width = self.folder_tree_resize_start_width.max(180.0);
+            self.config.save();
+            cx.notify();
+            return;
+        }
+        let next_w = raw_w.clamp(160.0, 520.0);
+        if (next_w - self.config.folder_tree_width).abs() >= 0.5 {
+            self.config.folder_tree_width = next_w;
+            cx.notify();
+        }
+    }
+
+    /// Global mouse-move handler on the root container: keeps active drags alive across
+    /// panel boundaries and immediately releases any drag if the left button is no longer held.
+    pub fn handle_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_held = event.pressed_button == Some(MouseButton::Left);
+        if !left_held {
+            let mut changed = false;
+            if self.folder_tree_resizing {
+                self.folder_tree_resizing = false;
+                self.config.save();
+                changed = true;
+            }
+            if self.dragging {
+                self.dragging = false;
+                changed = true;
+            }
+            if self.compare_dragging || self.compare_wipe_dragging {
+                self.compare_dragging = false;
+                self.compare_wipe_dragging = false;
+                changed = true;
+            }
+            self.gallery_drag_pending = None;
+            if changed {
+                cx.notify();
+            }
+            self.update_minimal_pill_for_cursor(event, window, cx);
+            return;
+        }
+        if let Some((drag_idx, (sx, sy))) = self.gallery_drag_pending {
+            let dx = f32::from(event.position.x) - sx;
+            let dy = f32::from(event.position.y) - sy;
+            if dx.hypot(dy) >= 6.0 {
+                self.gallery_drag_pending = None;
+                self.begin_gallery_ole_drag(drag_idx, window, cx);
+                return;
+            }
+        }
+        if self.folder_tree_resizing {
+            self.handle_tree_resize_move(event, window, cx);
+        } else if self.compare_dragging || self.compare_wipe_dragging {
+            self.handle_compare_mouse_move(event, window, cx);
+        } else if self.dragging {
+            self.handle_canvas_mouse_move(event, window, cx);
+        }
+    }
+
+    /// Global mouse-up handler on the root container so releasing outside the canvas
+    /// never leaves an image stuck following the cursor (and completes fast edge swipes).
+    pub fn handle_root_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((sx, sy)) = self.swipe_start_pos.take() {
+            let dx = f32::from(event.position.x) - sx;
+            let dy = f32::from(event.position.y) - sy;
+            if dx.abs() >= 56.0 && dx.abs() > dy.abs() * 1.35 && self.entries.len() > 1 {
+                self.navigate(if dx < 0.0 { 1 } else { -1 }, window, cx);
+                return;
+            }
+        }
+        let mut changed = false;
+        if self.folder_tree_resizing {
+            self.folder_tree_resizing = false;
+            self.config.save();
+            changed = true;
+        }
+        if self.dragging {
+            self.dragging = false;
+            changed = true;
+        }
+        if self.compare_dragging || self.compare_wipe_dragging {
+            self.compare_dragging = false;
+            self.compare_wipe_dragging = false;
+            changed = true;
+        }
+        self.gallery_drag_pending = None;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn save_as_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((disp_img, _, _)) = self.displayed_image() else {
+            self.show_toast("当前没有可保存的图片", cx);
+            return;
+        };
+        let Some(entry) = self.current_entry() else {
+            return;
+        };
+        let src_path = entry.path.clone();
+        let needs_full_decode = self.active_video.is_none()
+            && self
+                .active_image
+                .as_ref()
+                .is_some_and(|d| d.is_progressive_proxy);
+        let transform = self.transform;
+        let dir = entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = entry
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".to_string());
+        let suggested = if self.transform.is_identity() {
+            format!("{stem}_export.png")
+        } else {
+            format!("{stem}_edited.png")
+        };
+        let frame_idx = self.current_frame;
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(dest))) = rx.await {
+                let save_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let target_img = if needs_full_decode {
+                            let full = decode_full(&src_path).map_err(|e| format!("{e:#}"))?;
+                            if transform.is_identity() {
+                                full.render_image
+                            } else {
+                                apply_view_transform(&full, transform).0
+                            }
+                        } else {
+                            disp_img
+                        };
+                        save_frame_to_path(&target_img, frame_idx, &dest)
+                            .map(|()| dest)
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match save_res {
+                    Ok(p) => {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        this.show_toast(format!("已保存: {name}"), cx);
+                    }
+                    Err(e) => this.show_toast(format!("保存失败: {e}"), cx),
+                });
+            }
+        })
+        .detach();
+    }
+}

@@ -173,7 +173,10 @@ mod win {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
                 let co_hr = unsafe {
-                    CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                    CoInitializeEx(
+                        null_mut(),
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                    )
                 };
                 if co_hr < 0 && co_hr != RPC_E_CHANGED_MODE {
                     return Err(anyhow!("初始化 COM 失败 (HRESULT {co_hr:#010x})"));
@@ -312,8 +315,13 @@ mod win {
                 let scaler = ComGuard(scaler_raw);
                 // IWICBitmapScaler::Initialize (slot 8)
                 let hr = unsafe {
-                    let f: unsafe extern "system" fn(*mut ComObj, *mut ComObj, u32, u32, u32) -> i32 =
-                        std::mem::transmute(*(*scaler.0).vtbl.add(8));
+                    let f: unsafe extern "system" fn(
+                        *mut ComObj,
+                        *mut ComObj,
+                        u32,
+                        u32,
+                        u32,
+                    ) -> i32 = std::mem::transmute(*(*scaler.0).vtbl.add(8));
                     f(
                         scaler.0,
                         frame.0,
@@ -441,7 +449,7 @@ mod win {
                 return Err(anyhow!("复制 WIC 像素数据失败 (HRESULT {hr:#010x})"));
             }
 
-            let (orig_w, orig_h) = if matches!(orientation, 5 | 6 | 7 | 8) {
+            let (orig_w, orig_h) = if matches!(orientation, 5..=8) {
                 (raw_h, raw_w)
             } else {
                 (raw_w, raw_h)

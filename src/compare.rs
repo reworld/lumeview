@@ -341,6 +341,7 @@ impl CompareViewport {
     }
 
     /// Zooms uniformly by `factor` while keeping `(cursor_x, cursor_y)` anchored.
+    #[allow(clippy::too_many_arguments)]
     pub fn zoom_at(
         &mut self,
         factor: f32,
@@ -405,6 +406,7 @@ impl CompareViewport {
     ///
     /// Positive `dx_sign` shifts content right; positive `dy_sign` shifts content down.
     /// Zero leaves that axis unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub fn pan_step_dir(
         &mut self,
         dx_sign: f32,
@@ -609,12 +611,28 @@ pub fn compute_compare_layout(
 
     let candidate = match mode {
         CompareLayoutMode::Row => {
-            let ranges = vec![0..indexed.len()];
-            eval_justified_rows(&indexed, &ranges, cw64, ch64, safe_gap, true, true)
+            let range = 0..indexed.len();
+            eval_justified_rows(
+                &indexed,
+                std::slice::from_ref(&range),
+                cw64,
+                ch64,
+                safe_gap,
+                true,
+                true,
+            )
         }
         CompareLayoutMode::Column => {
-            let ranges = vec![0..indexed.len()];
-            eval_justified_cols(&indexed, &ranges, cw64, ch64, safe_gap, true, true)
+            let range = 0..indexed.len();
+            eval_justified_cols(
+                &indexed,
+                std::slice::from_ref(&range),
+                cw64,
+                ch64,
+                safe_gap,
+                true,
+                true,
+            )
         }
         CompareLayoutMode::Grid => best_grid_candidate(&indexed, cw64, ch64, safe_gap, false),
         CompareLayoutMode::Auto => best_auto_candidate(&indexed, cw64, ch64, safe_gap),
@@ -775,11 +793,7 @@ fn fit_aspect_in_rect(x: f64, y: f64, w: f64, h: f64, ar: f64) -> (f64, f64, f64
     if w <= 0.0 || h <= 0.0 || !ar.is_finite() || ar <= 0.0 {
         return (x, y, 0.0, 0.0);
     }
-    let (draw_w, draw_h) = if w / h > ar {
-        (h * ar, h)
-    } else {
-        (w, w / ar)
-    };
+    let (draw_w, draw_h) = if w / h > ar { (h * ar, h) } else { (w, w / ar) };
     let draw_x = x + (w - draw_w) * 0.5;
     let draw_y = y + (h - draw_h) * 0.5;
     (draw_x, draw_y, draw_w, draw_h)
@@ -794,10 +808,10 @@ struct LayoutCandidate {
 }
 
 fn consider_candidate(best: &mut Option<LayoutCandidate>, cand: Option<LayoutCandidate>) {
-    if let Some(c) = cand {
-        if best.as_ref().is_none_or(|b| c.score > b.score) {
-            *best = Some(c);
-        }
+    if let Some(c) = cand
+        && best.as_ref().is_none_or(|b| c.score > b.score)
+    {
+        *best = Some(c);
     }
 }
 
@@ -882,6 +896,7 @@ fn best_auto_candidate(
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_all_partitions(
     ord: &[(usize, f64)],
     start: usize,
@@ -893,15 +908,15 @@ fn eval_all_partitions(
     best: &mut Option<LayoutCandidate>,
 ) {
     if start == ord.len() {
-        if let Some(c) = eval_justified_rows(ord, cur, cw, ch, gap, preserves_order, false) {
-            if best.as_ref().is_none_or(|b| c.score > b.score) {
-                *best = Some(c);
-            }
+        if let Some(c) = eval_justified_rows(ord, cur, cw, ch, gap, preserves_order, false)
+            && best.as_ref().is_none_or(|b| c.score > b.score)
+        {
+            *best = Some(c);
         }
-        if let Some(c) = eval_justified_cols(ord, cur, cw, ch, gap, preserves_order, false) {
-            if best.as_ref().is_none_or(|b| c.score > b.score) {
-                *best = Some(c);
-            }
+        if let Some(c) = eval_justified_cols(ord, cur, cw, ch, gap, preserves_order, false)
+            && best.as_ref().is_none_or(|b| c.score > b.score)
+        {
+            *best = Some(c);
         }
         return;
     }
@@ -923,7 +938,7 @@ fn linear_partition_ranges(weights: &[f64], num_groups: usize) -> Vec<std::ops::
     let n = weights.len();
     let k = num_groups.clamp(1, n);
     if k == 1 {
-        return vec![0..n];
+        return std::iter::once(0..n).collect();
     }
     if k == n {
         return (0..n).map(|i| i..i + 1).collect();
@@ -1490,7 +1505,11 @@ mod tests {
         let layout_43 =
             compute_compare_layout(&two_land, 1200.0, 900.0, 8.0, CompareLayoutMode::Auto);
         assert_valid_layout(&layout_43, 2, 1200.0, 900.0);
-        assert!(layout_43.utilization > 0.64, "util={}", layout_43.utilization);
+        assert!(
+            layout_43.utilization > 0.64,
+            "util={}",
+            layout_43.utilization
+        );
 
         let two_port = [
             CompareItemSize::new(1080, 1920),
@@ -1777,7 +1796,11 @@ mod tests {
         for (cw, ch) in [(1e-7_f32, 100.0_f32), (100.0_f32, 1e-7_f32)] {
             for mode in [CompareLayoutMode::Row, CompareLayoutMode::Column] {
                 let layout = compute_compare_layout(&items, cw, ch, 8.0, mode);
-                assert_eq!(layout.cells.len(), items.len(), "mode={mode:?} cw={cw} ch={ch}");
+                assert_eq!(
+                    layout.cells.len(),
+                    items.len(),
+                    "mode={mode:?} cw={cw} ch={ch}"
+                );
                 for cell in &layout.cells {
                     assert!(cell.x.is_finite() && cell.y.is_finite());
                     assert!(cell.w > 0.0 && cell.h > 0.0);

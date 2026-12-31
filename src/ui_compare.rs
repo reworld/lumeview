@@ -428,6 +428,7 @@ fn layout_btn(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn view_mode_btn(
     id: &'static str,
     mode: CompareViewMode,
@@ -614,8 +615,13 @@ fn render_compare_canvas(
                 .cells
                 .iter()
                 .map(|c| {
-                    let (rx, ry, rw, rh) =
-                        viewport.transform_rect(c, inner_vw, inner_vh, layout.canvas_w, layout.canvas_h);
+                    let (rx, ry, rw, rh) = viewport.transform_rect(
+                        c,
+                        inner_vw,
+                        inner_vh,
+                        layout.canvas_w,
+                        layout.canvas_h,
+                    );
                     RenderedCellMeta {
                         index: c.index,
                         x: CANVAS_PAD + rx,
@@ -627,7 +633,8 @@ fn render_compare_canvas(
                 .collect()
         }
         CompareViewMode::SyncedTile => {
-            let tiles = compute_synced_tile_rects(&item_sizes, inner_vw, inner_vh, gap, layout_mode);
+            let tiles =
+                compute_synced_tile_rects(&item_sizes, inner_vw, inner_vh, gap, layout_mode);
             tiles
                 .iter()
                 .map(|t| RenderedCellMeta {
@@ -642,9 +649,18 @@ fn render_compare_canvas(
         CompareViewMode::SplitWipe | CompareViewMode::Overlay => Vec::new(),
     };
 
-    let paint_items: Vec<(Option<Arc<RenderImage>>, u32, u32, bool, usize)> = items
+    type PaintItem = (Option<Arc<RenderImage>>, u32, u32, bool, usize);
+    let paint_items: Vec<PaintItem> = items
         .iter()
-        .map(|it| (it.image.clone(), it.width, it.height, it.has_alpha, it.frame_idx))
+        .map(|it| {
+            (
+                it.image.clone(),
+                it.width,
+                it.height,
+                it.has_alpha,
+                it.frame_idx,
+            )
+        })
         .collect();
 
     let mut overlay_nodes = Vec::with_capacity(overlay_cells.len());
@@ -789,12 +805,7 @@ fn render_compare_canvas(
                                             .child(err_title),
                                     )
                                     .when(!compact, |e| {
-                                        e.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child(msg),
-                                        )
+                                        e.child(div().text_xs().text_color(p.text_muted).child(msg))
                                     })
                                     .when_some(
                                         if is_missing_ffmpeg {
@@ -808,10 +819,7 @@ fn render_compare_canvas(
                                         },
                                         |e, bar| {
                                             e.child(
-                                                div()
-                                                    .rounded(px(6.0))
-                                                    .overflow_hidden()
-                                                    .child(bar),
+                                                div().rounded(px(6.0)).overflow_hidden().child(bar),
                                             )
                                         },
                                     )
@@ -848,16 +856,14 @@ fn render_compare_canvas(
                                                         .items_center()
                                                         .when(!transfer_busy, |b| {
                                                             b.cursor_pointer().on_click(
-                                                                cx.listener(
-                                                                    move |t, _, w, cx| {
-                                                                        cx.stop_propagation();
-                                                                        t.start_component_install(
-                                                                            ComponentKind::Ffmpeg,
-                                                                            w,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ),
+                                                                cx.listener(move |t, _, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    t.start_component_install(
+                                                                        ComponentKind::Ffmpeg,
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                }),
                                                             )
                                                         })
                                                         .child(if ff_installing {
@@ -885,9 +891,7 @@ fn render_compare_canvas(
                                                         .flex()
                                                         .items_center()
                                                         .cursor_pointer()
-                                                        .hover(move |s| {
-                                                            s.bg(p.surface_hover)
-                                                        })
+                                                        .hover(move |s| s.bg(p.surface_hover))
                                                         .on_click(cx.listener(|t, _, _, cx| {
                                                             cx.stop_propagation();
                                                             t.open_settings_tab(
@@ -946,7 +950,9 @@ fn render_compare_canvas(
                                     .when(can_move_left, |e| {
                                         e.child(
                                             div()
-                                                .id(gpui::ElementId::named_usize("cmp-mv-l", tile_idx))
+                                                .id(gpui::ElementId::named_usize(
+                                                    "cmp-mv-l", tile_idx,
+                                                ))
                                                 .flex_none()
                                                 .w(px(22.0))
                                                 .h(px(22.0))
@@ -974,7 +980,9 @@ fn render_compare_canvas(
                                     .when(can_move_right, |e| {
                                         e.child(
                                             div()
-                                                .id(gpui::ElementId::named_usize("cmp-mv-r", tile_idx))
+                                                .id(gpui::ElementId::named_usize(
+                                                    "cmp-mv-r", tile_idx,
+                                                ))
                                                 .flex_none()
                                                 .w(px(22.0))
                                                 .h(px(22.0))
@@ -1002,7 +1010,9 @@ fn render_compare_canvas(
                                     .when(cell.w >= 82.0, |e| {
                                         e.child(
                                             div()
-                                                .id(gpui::ElementId::named_usize("cmp-fav", tile_idx))
+                                                .id(gpui::ElementId::named_usize(
+                                                    "cmp-fav", tile_idx,
+                                                ))
                                                 .flex_none()
                                                 .w(px(22.0))
                                                 .h(px(22.0))
@@ -1091,9 +1101,15 @@ fn render_compare_canvas(
         .relative()
         .overflow_hidden()
         .cursor(cursor)
-        .on_mouse_down(MouseButton::Left, cx.listener(LumeView::handle_compare_mouse_down))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(LumeView::handle_compare_mouse_down),
+        )
         .on_mouse_move(cx.listener(LumeView::handle_compare_mouse_move))
-        .on_mouse_up(MouseButton::Left, cx.listener(LumeView::handle_compare_mouse_up))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(LumeView::handle_compare_mouse_up),
+        )
         .on_scroll(cx.listener(LumeView::handle_compare_scroll))
         .child(
             canvas(
@@ -1107,13 +1123,8 @@ fn render_compare_canvas(
                         this.compare_viewport_size = (vw, vh);
                         match view_mode {
                             CompareViewMode::Collage => {
-                                this.compare_last_layout = compute_compare_layout(
-                                    &item_sizes,
-                                    iw,
-                                    ih,
-                                    gap,
-                                    layout_mode,
-                                );
+                                this.compare_last_layout =
+                                    compute_compare_layout(&item_sizes, iw, ih, gap, layout_mode);
                                 this.compare_last_synced_tiles.clear();
                             }
                             CompareViewMode::SyncedTile => {
@@ -1130,8 +1141,14 @@ fn render_compare_canvas(
                                     .first()
                                     .map(|s| (s.width.max(1), s.height.max(1)))
                                     .unwrap_or((16, 9));
-                                let base_rect =
-                                    compute_synced_image_rect((0.0, 0.0, iw, ih), bw, bh, 1.0, 0.0, 0.0);
+                                let base_rect = compute_synced_image_rect(
+                                    (0.0, 0.0, iw, ih),
+                                    bw,
+                                    bh,
+                                    1.0,
+                                    0.0,
+                                    0.0,
+                                );
                                 this.compare_last_synced_tiles = vec![CompareSyncedTileRect {
                                     index: 0,
                                     slot_rect: (0.0, 0.0, iw, ih),
@@ -1147,17 +1164,15 @@ fn render_compare_canvas(
                     let vh = f32::from(bounds.size.height).max(1.0);
                     let iw = (vw - CANVAS_PAD * 2.0).max(1.0);
                     let ih = (vh - CANVAS_PAD * 2.0).max(1.0);
-                    let pad_origin = point(bounds.origin.x + px(CANVAS_PAD), bounds.origin.y + px(CANVAS_PAD));
+                    let pad_origin = point(
+                        bounds.origin.x + px(CANVAS_PAD),
+                        bounds.origin.y + px(CANVAS_PAD),
+                    );
 
                     match view_mode {
                         CompareViewMode::Collage => {
-                            let layout = compute_compare_layout(
-                                &item_sizes_paint,
-                                iw,
-                                ih,
-                                gap,
-                                layout_mode,
-                            );
+                            let layout =
+                                compute_compare_layout(&item_sizes_paint, iw, ih, gap, layout_mode);
                             for cell in &layout.cells {
                                 let Some((img_opt, _w, _h, has_alpha, frame_idx)) =
                                     paint_items.get(cell.index)
@@ -1179,7 +1194,8 @@ fn render_compare_canvas(
                                     size: size(px(rw), px(rh)),
                                 };
                                 let vis = bounds.intersect(&cell_bounds);
-                                if vis.size.width <= Pixels::ZERO || vis.size.height <= Pixels::ZERO {
+                                if vis.size.width <= Pixels::ZERO || vis.size.height <= Pixels::ZERO
+                                {
                                     continue;
                                 }
 
@@ -1204,8 +1220,8 @@ fn render_compare_canvas(
                                             window,
                                         );
                                     }
-                                    let safe_frame =
-                                        (*frame_idx).min(render_img.frame_count().saturating_sub(1));
+                                    let safe_frame = (*frame_idx)
+                                        .min(render_img.frame_count().saturating_sub(1));
                                     let _ = window.paint_image(
                                         bounds,
                                         cell_bounds,
@@ -1347,14 +1363,21 @@ fn render_compare_canvas(
                                 }
                                 .intersect(&clip_all);
 
-                                for (item_idx, side_clip) in [(0usize, left_clip), (1usize, right_clip)] {
+                                for (item_idx, side_clip) in
+                                    [(0usize, left_clip), (1usize, right_clip)]
+                                {
                                     if side_clip.size.width <= Pixels::ZERO
                                         || side_clip.size.height <= Pixels::ZERO
                                     {
                                         continue;
                                     }
-                                    if let Some((Some(render_img), img_w, img_h, has_alpha, frame_idx)) =
-                                        paint_items.get(item_idx)
+                                    if let Some((
+                                        Some(render_img),
+                                        img_w,
+                                        img_h,
+                                        has_alpha,
+                                        frame_idx,
+                                    )) = paint_items.get(item_idx)
                                     {
                                         let (ix, iy, irw, irh) = compute_synced_image_rect(
                                             slot_rect,
@@ -1365,7 +1388,10 @@ fn render_compare_canvas(
                                             synced_pan.1,
                                         );
                                         let img_bounds = Bounds {
-                                            origin: point(pad_origin.x + px(ix), pad_origin.y + px(iy)),
+                                            origin: point(
+                                                pad_origin.x + px(ix),
+                                                pad_origin.y + px(iy),
+                                            ),
                                             size: size(px(irw), px(irh)),
                                         };
                                         let vis = side_clip.intersect(&img_bounds);
@@ -1437,8 +1463,13 @@ fn render_compare_canvas(
                                     rgba(0x00000000),
                                     BorderStyle::Solid,
                                 ));
-                                if let Some((Some(render_img), img_w, img_h, has_alpha, frame_idx)) =
-                                    paint_items.first()
+                                if let Some((
+                                    Some(render_img),
+                                    img_w,
+                                    img_h,
+                                    has_alpha,
+                                    frame_idx,
+                                )) = paint_items.first()
                                 {
                                     let (ix, iy, irw, irh) = compute_synced_image_rect(
                                         slot_rect,
@@ -1493,69 +1524,75 @@ fn render_compare_canvas(
             )
             .size_full(),
         )
-        .when(view_mode == CompareViewMode::Overlay && items.len() >= 2, |el| {
-            let b = &items[1];
-            if let Some(b_img) = &b.image {
-                let (ix, iy, irw, irh) = compute_synced_image_rect(
-                    (0.0, 0.0, inner_vw, inner_vh),
-                    b.width,
-                    b.height,
-                    synced_zoom,
-                    synced_pan.0,
-                    synced_pan.1,
-                );
+        .when(
+            view_mode == CompareViewMode::Overlay && items.len() >= 2,
+            |el| {
+                let b = &items[1];
+                if let Some(b_img) = &b.image {
+                    let (ix, iy, irw, irh) = compute_synced_image_rect(
+                        (0.0, 0.0, inner_vw, inner_vh),
+                        b.width,
+                        b.height,
+                        synced_zoom,
+                        synced_pan.0,
+                        synced_pan.1,
+                    );
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(CANVAS_PAD))
+                            .top(px(CANVAS_PAD))
+                            .w(px(inner_vw))
+                            .h(px(inner_vh))
+                            .rounded(px(CELL_RADIUS))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(ix))
+                                    .top(px(iy))
+                                    .w(px(irw))
+                                    .h(px(irh))
+                                    .opacity(overlay_alpha)
+                                    .child(
+                                        img(Arc::clone(b_img))
+                                            .size_full()
+                                            .object_fit(gpui::ObjectFit::Fill),
+                                    ),
+                            ),
+                    )
+                } else {
+                    el
+                }
+            },
+        )
+        .when(
+            view_mode == CompareViewMode::SplitWipe && items.len() >= 2,
+            |el| {
+                let handle_x = CANVAS_PAD + inner_vw * wipe_ratio;
+                let handle_y = CANVAS_PAD + inner_vh * 0.5;
                 el.child(
                     div()
                         .absolute()
-                        .left(px(CANVAS_PAD))
-                        .top(px(CANVAS_PAD))
-                        .w(px(inner_vw))
-                        .h(px(inner_vh))
-                        .rounded(px(CELL_RADIUS))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(ix))
-                                .top(px(iy))
-                                .w(px(irw))
-                                .h(px(irh))
-                                .opacity(overlay_alpha)
-                                .child(
-                                    img(Arc::clone(b_img))
-                                        .size_full()
-                                        .object_fit(gpui::ObjectFit::Fill),
-                                ),
-                        ),
+                        .left(px(handle_x - 18.0))
+                        .top(px(handle_y - 18.0))
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(999.0))
+                        .bg(p.accent)
+                        .border_2()
+                        .border_color(gpui::rgb(0xffffff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.accent_text)
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .child("⇄"),
                 )
-            } else {
-                el
-            }
-        })
-        .when(view_mode == CompareViewMode::SplitWipe && items.len() >= 2, |el| {
-            let handle_x = CANVAS_PAD + inner_vw * wipe_ratio;
-            let handle_y = CANVAS_PAD + inner_vh * 0.5;
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(handle_x - 18.0))
-                    .top(px(handle_y - 18.0))
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(999.0))
-                    .bg(p.accent)
-                    .border_2()
-                    .border_color(gpui::rgb(0xffffff))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.accent_text)
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .child("⇄"),
-            )
-        })
+            },
+        )
         .when(view_mode.is_ab_mode() && items.len() >= 2, |el| {
             let a = &items[0];
             let b = &items[1];
@@ -1616,7 +1653,11 @@ fn render_compare_canvas(
                                     .id("cmp-ab-fav-a")
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(if a_fav { gpui::rgb(0xf59e0b) } else { p.text_dim })
+                                    .text_color(if a_fav {
+                                        gpui::rgb(0xf59e0b)
+                                    } else {
+                                        p.text_dim
+                                    })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         cx.stop_propagation();
@@ -1655,7 +1696,11 @@ fn render_compare_canvas(
                                     .id("cmp-ab-fav-b")
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(if b_fav { gpui::rgb(0xf59e0b) } else { p.text_dim })
+                                    .text_color(if b_fav {
+                                        gpui::rgb(0xf59e0b)
+                                    } else {
+                                        p.text_dim
+                                    })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         cx.stop_propagation();
@@ -1669,50 +1714,46 @@ fn render_compare_canvas(
         .children(overlay_nodes)
         .when(count == 1, |el| {
             el.child(
-                div()
-                    .absolute()
-                    .bottom(px(12.0))
-                    .right(px(14.0))
-                    .child(
-                        glass_panel_surface(div(), p, liquid_glass, 999.0, true, true)
-                            .relative()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(glass_highlight_strip(p, liquid_glass))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("再添加 1 项开始并排对比"),
-                            )
-                            .child(glass_pill_btn(
-                                "cmp-one-open",
-                                "打开多个",
+                div().absolute().bottom(px(12.0)).right(px(14.0)).child(
+                    glass_panel_surface(div(), p, liquid_glass, 999.0, true, true)
+                        .relative()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(glass_highlight_strip(p, liquid_glass))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("再添加 1 项开始并排对比"),
+                        )
+                        .child(glass_pill_btn(
+                            "cmp-one-open",
+                            "打开多个",
+                            false,
+                            true,
+                            p,
+                            liquid_glass,
+                            cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
+                        ))
+                        .when(has_entries, |e| {
+                            e.child(glass_pill_btn_accent(
+                                "cmp-one-all",
+                                "加全部",
                                 false,
                                 true,
                                 p,
+                                p.badge_compare,
                                 liquid_glass,
-                                cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
+                                cx.listener(|t, _, w, cx| t.compare_add_all_entries(w, cx)),
                             ))
-                            .when(has_entries, |e| {
-                                e.child(glass_pill_btn_accent(
-                                    "cmp-one-all",
-                                    "加全部",
-                                    false,
-                                    true,
-                                    p,
-                                    p.badge_compare,
-                                    liquid_glass,
-                                    cx.listener(|t, _, w, cx| t.compare_add_all_entries(w, cx)),
-                                ))
-                            }),
-                    ),
+                        }),
+                ),
             )
         })
         .into_any_element()

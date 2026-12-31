@@ -105,6 +105,7 @@ impl Viewport {
         (x, y, draw_w, draw_h, scale)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn zoom_at(
         &mut self,
         factor: f32,

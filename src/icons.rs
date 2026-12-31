@@ -96,13 +96,14 @@ const MAX_ANIM_ICON_CACHE_ENTRIES: usize = 2048;
 type AnimAlphaKey = (usize, IconMotion, u8);
 type AnimIconKey = (usize, IconMotion, u8, u32);
 
-static ALPHA_CACHE: LazyLock<Mutex<HashMap<usize, Option<Arc<Vec<u8>>>>>> =
+type AlphaMap<K> = Mutex<HashMap<K, Option<Arc<Vec<u8>>>>>;
+type IconMap<K> = Mutex<HashMap<K, Arc<RenderImage>>>;
+
+static ALPHA_CACHE: LazyLock<AlphaMap<usize>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static ICON_CACHE: LazyLock<IconMap<(usize, u32)>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static ANIM_ALPHA_CACHE: LazyLock<AlphaMap<AnimAlphaKey>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static ICON_CACHE: LazyLock<Mutex<HashMap<(usize, u32), Arc<RenderImage>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static ANIM_ALPHA_CACHE: LazyLock<Mutex<HashMap<AnimAlphaKey, Option<Arc<Vec<u8>>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static ANIM_ICON_CACHE: LazyLock<Mutex<HashMap<AnimIconKey, Arc<RenderImage>>>> =
+static ANIM_ICON_CACHE: LazyLock<IconMap<AnimIconKey>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn rgba_key(c: Rgba) -> (u8, u8, u8, u8, u32) {
@@ -131,7 +132,10 @@ fn bell_attack(t: f32) -> f32 {
     s.max(0.0).powf(0.82)
 }
 
-fn rasterize_tree_alpha(data: &[u8], transform_fn: impl FnOnce(tiny_skia::Transform) -> tiny_skia::Transform) -> Option<Arc<Vec<u8>>> {
+fn rasterize_tree_alpha(
+    data: &[u8],
+    transform_fn: impl FnOnce(tiny_skia::Transform) -> tiny_skia::Transform,
+) -> Option<Arc<Vec<u8>>> {
     let options = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(data, &options).ok()?;
     let size = tree.size();
@@ -456,19 +460,25 @@ mod tests {
             a: 1.0,
         };
         for (name, data) in icons {
-            let ri = get_tinted_icon(data, fg).unwrap_or_else(|| panic!("{name} failed to rasterize"));
+            let ri =
+                get_tinted_icon(data, fg).unwrap_or_else(|| panic!("{name} failed to rasterize"));
             let bytes = ri.as_bytes(0).expect("frame bytes");
-            let nonzero_alpha = bytes.chunks_exact(4).filter(|p| p[3] > 0).count();
+            let nonzero_alpha = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
             assert!(
                 nonzero_alpha >= 20,
                 "{name} rendered too few visible pixels ({nonzero_alpha})"
             );
             // Verify BGRA tint (b >= r because fg.b > fg.r).
             let lit = bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .find(|p| p[3] > 128)
                 .expect("lit pixel");
-            assert!(lit[0] >= lit[2], "{name} expected BGRA tint order, got {lit:?}");
+            assert!(
+                lit[0] >= lit[2],
+                "{name} expected BGRA tint order, got {lit:?}"
+            );
         }
     }
 
@@ -488,7 +498,11 @@ mod tests {
             ("sliders_glide", SLIDERS, IconMotion::SlidersGlide),
             ("film_scroll", FILM, IconMotion::FilmScroll),
             ("check_bounce", LINK_FILE, IconMotion::CheckBounce),
-            ("panel_collapse", PANEL_LEFT_CLOSE, IconMotion::PanelCollapse),
+            (
+                "panel_collapse",
+                PANEL_LEFT_CLOSE,
+                IconMotion::PanelCollapse,
+            ),
         ];
         let fg = Rgba {
             r: 0.22,
@@ -500,7 +514,7 @@ mod tests {
             let ri = get_tinted_animated_icon(data, motion, 0.45, fg)
                 .unwrap_or_else(|| panic!("{name} animated frame failed to rasterize"));
             let bytes = ri.as_bytes(0).expect("frame bytes");
-            let nonzero_alpha = bytes.chunks_exact(4).filter(|p| p[3] > 0).count();
+            let nonzero_alpha = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
             assert!(
                 nonzero_alpha >= 20,
                 "{name} animated frame rendered too few visible pixels ({nonzero_alpha})"

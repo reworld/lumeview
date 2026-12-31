@@ -52,10 +52,10 @@ pub fn classify_icc_profile(icc_bytes: &[u8]) -> IccKind {
     let key = icc_hash64(icc_bytes);
     {
         let cache = ICC_CACHE.lock();
-        if let Some(entry) = cache.get(&key) {
-            if entry.len == icc_bytes.len() {
-                return entry.kind.clone();
-            }
+        if let Some(entry) = cache.get(&key)
+            && entry.len == icc_bytes.len()
+        {
+            return entry.kind.clone();
         }
     }
 
@@ -119,13 +119,18 @@ fn cached_rgb_transform(icc_bytes: &[u8]) -> Option<(String, Arc<Transform8BitEx
         return Some((label, xform));
     }
     let built = profile
-        .create_transform_8bit(Layout::Rgb, &SRGB_PROFILE, Layout::Rgb, TransformOptions::default())
+        .create_transform_8bit(
+            Layout::Rgb,
+            &SRGB_PROFILE,
+            Layout::Rgb,
+            TransformOptions::default(),
+        )
         .ok()?;
     let mut cache = ICC_CACHE.lock();
-    if let Some(entry) = cache.get_mut(&key) {
-        if entry.len == icc_bytes.len() {
-            entry.rgb_xform = Some(Arc::clone(&built));
-        }
+    if let Some(entry) = cache.get_mut(&key)
+        && entry.len == icc_bytes.len()
+    {
+        entry.rgb_xform = Some(Arc::clone(&built));
     }
     Some((label, built))
 }
@@ -152,10 +157,10 @@ fn cached_rgba_in_place_transform(
         .create_in_place_transform_8bit(Layout::Rgba, &SRGB_PROFILE, TransformOptions::default())
         .ok()?;
     let mut cache = ICC_CACHE.lock();
-    if let Some(entry) = cache.get_mut(&key) {
-        if entry.len == icc_bytes.len() {
-            entry.rgba_in_place = Some(Arc::clone(&built));
-        }
+    if let Some(entry) = cache.get_mut(&key)
+        && entry.len == icc_bytes.len()
+    {
+        entry.rgba_in_place = Some(Arc::clone(&built));
     }
     Some((label, built))
 }
@@ -169,16 +174,16 @@ pub fn apply_icc_to_srgb_bgra(bgra: &mut [u8], icc_bytes: &[u8]) -> Option<Strin
     for chunk in bgra.chunks_mut(STRIP_BYTES) {
         let valid_len = (chunk.len() / 4) * 4;
         let strip = &mut chunk[..valid_len];
-        for px in strip.chunks_exact_mut(4) {
+        for px in strip.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         if xform.transform(strip).is_err() {
-            for px in strip.chunks_exact_mut(4) {
+            for px in strip.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             return None;
         }
-        for px in strip.chunks_exact_mut(4) {
+        for px in strip.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
     }
@@ -408,7 +413,7 @@ pub fn render_diagnostic_frame(
 
     // 1. Temporary shadow boost (gamma lift) on base image.
     if opts.shadow_boost {
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[0] = shadow_lut[px[0] as usize];
             px[1] = shadow_lut[px[1] as usize];
             px[2] = shadow_lut[px[2] as usize];
@@ -449,8 +454,10 @@ pub fn render_diagnostic_frame(
     // 3. Exposure warnings: blown highlights (red tint) & crushed blacks (blue tint).
     if opts.exposure_warning {
         for (src_px, dst_px) in src_bgra[..expected]
-            .chunks_exact(4)
-            .zip(out.chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
         {
             if src_px[3] < 16 {
                 continue;
@@ -515,7 +522,10 @@ mod tests {
         assert_eq!(classify_icc_profile(&srgb_bytes), IccKind::Srgb);
 
         let p3_bytes = ColorProfile::new_display_p3().encode().expect("encode P3");
-        assert!(matches!(classify_icc_profile(&p3_bytes), IccKind::Convert(_)));
+        assert!(matches!(
+            classify_icc_profile(&p3_bytes),
+            IccKind::Convert(_)
+        ));
 
         let mut bgra = vec![255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8];
         let label = apply_icc_to_srgb_bgra(&mut bgra, &p3_bytes).expect("bgra transform");
@@ -530,7 +540,7 @@ mod tests {
     fn quality_note_detects_clipping_and_marks_raw_preview() {
         let (w, h) = (16u32, 16u32);
         let mut bgra = vec![255u8; (w * h * 4) as usize]; // All blown white
-        for px in bgra.chunks_exact_mut(4).take(40) {
+        for px in bgra.as_chunks_mut::<4>().0.iter_mut().take(40) {
             px[0] = 2;
             px[1] = 2;
             px[2] = 2;

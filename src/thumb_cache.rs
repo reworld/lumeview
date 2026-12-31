@@ -119,10 +119,8 @@ pub fn store_cached_thumb(path: &Path, max_dim: u32, render_image: &RenderImage)
     let Some(dir) = cache_dir() else {
         return;
     };
-    if !CACHE_DIR_READY.load(Ordering::Relaxed) {
-        if fs::create_dir_all(dir).is_ok() {
-            CACHE_DIR_READY.store(true, Ordering::Relaxed);
-        }
+    if !CACHE_DIR_READY.load(Ordering::Relaxed) && fs::create_dir_all(dir).is_ok() {
+        CACHE_DIR_READY.store(true, Ordering::Relaxed);
     }
     let _ = store_cached_thumb_in(dir, path, max_dim, render_image);
     maybe_schedule_prune(dir.to_path_buf());
@@ -153,10 +151,8 @@ pub fn store_cached_thumb_in(
     let key = thumb_cache_key(path, size, mtime, max_dim);
     let dest = cache_entry_path(dir, key);
     let tmp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
-    if fs::write(&tmp, &encoded).is_ok() {
-        if fs::rename(&tmp, &dest).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    if fs::write(&tmp, &encoded).is_ok() && fs::rename(&tmp, &dest).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
     Some(())
 }
@@ -216,10 +212,8 @@ mod tests {
     #[test]
     fn disk_thumb_cache_roundtrip_and_prune() {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "lumeview-tcache-{}-{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("lumeview-tcache-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cache = root.join("cache");
         fs::create_dir_all(&root).unwrap();

@@ -198,9 +198,7 @@ mod tests {
     }
 
     fn luminance(c: Rgba) -> f32 {
-        0.2126 * channel_linear(c.r)
-            + 0.7152 * channel_linear(c.g)
-            + 0.0722 * channel_linear(c.b)
+        0.2126 * channel_linear(c.r) + 0.7152 * channel_linear(c.g) + 0.0722 * channel_linear(c.b)
     }
 
     fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {

@@ -75,10 +75,18 @@ pub(crate) fn notify_buffer_has_relevant_change(buf: &[u8]) -> bool {
         if offset + 12 > buf.len() {
             return true;
         }
-        let next_offset =
-            u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-        let name_len_bytes =
-            u32::from_le_bytes(buf[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        let next_offset = u32::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        let name_len_bytes = u32::from_le_bytes([
+            buf[offset + 8],
+            buf[offset + 9],
+            buf[offset + 10],
+            buf[offset + 11],
+        ]) as usize;
         let name_start = offset + 12;
         let Some(name_end) = name_start.checked_add(name_len_bytes) else {
             return true;
@@ -88,7 +96,9 @@ pub(crate) fn notify_buffer_has_relevant_change(buf: &[u8]) -> bool {
         }
 
         let utf16: Vec<u16> = buf[name_start..name_end]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name = String::from_utf16_lossy(&utf16);
@@ -370,9 +380,8 @@ mod win {
                 }
                 WAIT_OBJECT_1 => {
                     let mut bytes: u32 = 0;
-                    let ok = unsafe {
-                        GetOverlappedResult(dir_handle, &mut overlapped, &mut bytes, 0)
-                    };
+                    let ok =
+                        unsafe { GetOverlappedResult(dir_handle, &mut overlapped, &mut bytes, 0) };
                     if ok == 0 {
                         break;
                     }
@@ -404,11 +413,7 @@ mod tests {
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let name_bytes = utf16.len() * 2;
         let raw_len = 12 + name_bytes;
-        let padded_len = if is_last {
-            raw_len
-        } else {
-            (raw_len + 3) & !3
-        };
+        let padded_len = if is_last { raw_len } else { (raw_len + 3) & !3 };
         let next_offset = if is_last { 0u32 } else { padded_len as u32 };
         let mut out = vec![0u8; padded_len];
         out[0..4].copy_from_slice(&next_offset.to_le_bytes());
@@ -455,10 +460,8 @@ mod tests {
         use super::DirWatcher;
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join(format!(
-            "lumeview-dirwatch-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lumeview-dirwatch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 

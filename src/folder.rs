@@ -6,9 +6,9 @@ use std::time::SystemTime;
 
 /// Supported image extensions (lowercase, without leading dot).
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "dib", "tif", "tiff",
-    "ico", "tga", "icb", "vda", "vst", "pnm", "ppm", "pgm", "pbm", "pam", "dds", "qoi", "ff",
-    "hdr", "exr", "svg", "svgz", "jxl", "avif", "heic", "heif", "hif",
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "dib", "tif", "tiff", "ico",
+    "tga", "icb", "vda", "vst", "pnm", "ppm", "pgm", "pbm", "pam", "dds", "qoi", "ff", "hdr",
+    "exr", "svg", "svgz", "jxl", "avif", "heic", "heif", "hif",
 ];
 
 /// Supported video extensions (lowercase, without leading dot).
@@ -136,12 +136,12 @@ pub fn attach_raw_companions(entries: &mut [ImageEntry]) {
     let mut raw_by_stem: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
     for e in entries.iter() {
-        if e.is_raw() {
-            if let Some(stem) = e.path.file_stem().and_then(|s| s.to_str()) {
-                raw_by_stem
-                    .entry(stem.to_lowercase())
-                    .or_insert_with(|| e.path.clone());
-            }
+        if e.is_raw()
+            && let Some(stem) = e.path.file_stem().and_then(|s| s.to_str())
+        {
+            raw_by_stem
+                .entry(stem.to_lowercase())
+                .or_insert_with(|| e.path.clone());
         }
     }
     if raw_by_stem.is_empty() {
@@ -403,11 +403,23 @@ mod tests {
 
     #[test]
     fn natural_sort_orders_numbers_logically() {
-        let mut names = vec!["img10.png", "img2.png", "img1.png", "img02.png", "img20.png"];
+        let mut names = vec![
+            "img10.png",
+            "img2.png",
+            "img1.png",
+            "img02.png",
+            "img20.png",
+        ];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(
             names,
-            vec!["img1.png", "img2.png", "img02.png", "img10.png", "img20.png"]
+            vec![
+                "img1.png",
+                "img2.png",
+                "img02.png",
+                "img10.png",
+                "img20.png"
+            ]
         );
     }
 
@@ -424,7 +436,10 @@ mod tests {
     fn video_and_media_helpers_classify_entries() {
         for ext in VIDEO_EXTENSIONS {
             let p = format!("C:\\clips\\sample.{}", ext.to_ascii_uppercase());
-            assert!(is_supported_video(Path::new(&p)), "missing video ext: {ext}");
+            assert!(
+                is_supported_video(Path::new(&p)),
+                "missing video ext: {ext}"
+            );
             assert_eq!(media_kind(Path::new(&p)), Some(MediaKind::Video));
             assert!(is_supported_media(Path::new(&p)));
             assert!(!is_supported_image(Path::new(&p)));
@@ -456,7 +471,10 @@ mod tests {
         assert_eq!(entries.len(), 3);
         let jpg = entries.iter().find(|e| e.name == "DSC001.JPG").unwrap();
         assert_eq!(jpg.kind(), MediaKind::Image);
-        assert_eq!(jpg.companion_raw.as_deref(), Some(dir.join("DSC001.ARW").as_path()));
+        assert_eq!(
+            jpg.companion_raw.as_deref(),
+            Some(dir.join("DSC001.ARW").as_path())
+        );
         let arw = entries.iter().find(|e| e.name == "DSC001.ARW").unwrap();
         assert!(arw.companion_raw.is_none());
         let vid = entries.iter().find(|e| e.name == "b.mp4").unwrap();
@@ -483,13 +501,27 @@ mod tests {
             4
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::ImagesOnly, false, None, SortBy::Name, false)
-                .len(),
+            filter_and_sort_entries(
+                &all,
+                MediaFilter::ImagesOnly,
+                false,
+                None,
+                SortBy::Name,
+                false
+            )
+            .len(),
             2
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::ImagesOnly, true, None, SortBy::Name, false)
-                .len(),
+            filter_and_sort_entries(
+                &all,
+                MediaFilter::ImagesOnly,
+                true,
+                None,
+                SortBy::Name,
+                false
+            )
+            .len(),
             3
         );
         assert_eq!(
@@ -498,18 +530,39 @@ mod tests {
             1
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::VideosOnly, false, None, SortBy::Name, false)
-                .len(),
+            filter_and_sort_entries(
+                &all,
+                MediaFilter::VideosOnly,
+                false,
+                None,
+                SortBy::Name,
+                false
+            )
+            .len(),
             1
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::All, false, Some("arw"), SortBy::Name, false)
-                .len(),
+            filter_and_sort_entries(
+                &all,
+                MediaFilter::All,
+                false,
+                Some("arw"),
+                SortBy::Name,
+                false
+            )
+            .len(),
             1
         );
         assert_eq!(
-            filter_and_sort_entries(&all, MediaFilter::All, false, Some("jpg"), SortBy::Name, false)
-                .len(),
+            filter_and_sort_entries(
+                &all,
+                MediaFilter::All,
+                false,
+                Some("jpg"),
+                SortBy::Name,
+                false
+            )
+            .len(),
             2
         );
         let summary = summarize_extensions(&all);

@@ -107,18 +107,15 @@ pub fn probe_ffmpeg_capabilities(ffmpeg_path: &Path) -> FfmpegCapabilities {
             .ok()
             .filter(|(st, _, _)| st.success())
             .and_then(|(_, out, _)| {
-                String::from_utf8_lossy(&out)
-                    .lines()
-                    .next()
-                    .map(|l| {
-                        let trimmed = l.trim();
-                        trimmed
-                            .split(" Copyright")
-                            .next()
-                            .unwrap_or(trimmed)
-                            .trim()
-                            .to_string()
-                    })
+                String::from_utf8_lossy(&out).lines().next().map(|l| {
+                    let trimmed = l.trim();
+                    trimmed
+                        .split(" Copyright")
+                        .next()
+                        .unwrap_or(trimmed)
+                        .trim()
+                        .to_string()
+                })
             })
             .unwrap_or_default()
     };
@@ -215,10 +212,10 @@ pub fn locate_video_tools_with_source(
         candidates.push((ff_root.join("bin"), ToolSource::Managed));
         candidates.push((ff_root, ToolSource::Managed));
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push((dir.to_path_buf(), ToolSource::AppDir));
-        }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push((dir.to_path_buf(), ToolSource::AppDir));
     }
     if let Some(path_var) = env::var_os("PATH") {
         for p in env::split_paths(&path_var) {
@@ -246,10 +243,8 @@ pub fn locate_video_tools_with_source(
                 if found_ffmpeg.is_none() {
                     found_ffmpeg = Some((candidate, source));
                 }
-            } else if is_executable_named(&candidate, "ffprobe") {
-                if found_ffprobe.is_none() {
-                    found_ffprobe = Some(candidate);
-                }
+            } else if is_executable_named(&candidate, "ffprobe") && found_ffprobe.is_none() {
+                found_ffprobe = Some(candidate);
             }
         } else if candidate.is_dir() {
             let ff = find_tool_in_dir(&candidate, "ffmpeg");
@@ -264,10 +259,10 @@ pub fn locate_video_tools_with_source(
                     src,
                 ));
             }
-            if found_ffmpeg.is_none() {
-                if let Some(f) = ff {
-                    found_ffmpeg = Some((f, source));
-                }
+            if found_ffmpeg.is_none()
+                && let Some(f) = ff
+            {
+                found_ffmpeg = Some((f, source));
             }
             if found_ffprobe.is_none() {
                 found_ffprobe = fp;
@@ -622,7 +617,12 @@ pub fn parse_ffprobe_json(json: &str, file_size_bytes: u64) -> Result<VideoMeta>
             s.codec_type.as_deref() == Some("video")
                 && s.disposition.as_ref().and_then(|d| d.attached_pic) != Some(1)
         })
-        .or_else(|| parsed.streams.iter().find(|s| s.codec_type.as_deref() == Some("video")))
+        .or_else(|| {
+            parsed
+                .streams
+                .iter()
+                .find(|s| s.codec_type.as_deref() == Some("video"))
+        })
         .ok_or_else(|| anyhow!("文件中未找到视频流"))?;
 
     let width = video_stream.width.unwrap_or(0);
@@ -787,8 +787,16 @@ pub fn probe_video(path: &Path, tools: &VideoTools) -> Result<VideoMeta> {
         .len();
 
     let mut cmd = new_hidden_command(&tools.ffprobe);
-    cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", "-i"])
-        .arg(path);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-i",
+    ])
+    .arg(path);
     let (status, stdout, stderr_text) = run_command_with_timeout(
         cmd,
         &format!("ffprobe ({})", tools.ffprobe.display()),
@@ -799,7 +807,11 @@ pub fn probe_video(path: &Path, tools: &VideoTools) -> Result<VideoMeta> {
     if !status.success() {
         let detail = stderr_text.trim();
         if detail.is_empty() {
-            return Err(anyhow!("ffprobe 解析失败 (状态码 {:?}): {}", status.code(), path.display()));
+            return Err(anyhow!(
+                "ffprobe 解析失败 (状态码 {:?}): {}",
+                status.code(),
+                path.display()
+            ));
         }
         return Err(anyhow!("ffprobe 解析失败: {detail}"));
     }
@@ -902,22 +914,20 @@ fn extract_single_frame_bgra(
     if seek_secs > 0.0 {
         cmd.args(["-ss", &format!("{seek_secs:.6}")]);
     }
-    cmd.arg("-i")
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            vf,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "pipe:1",
-        ]);
+    cmd.arg("-i").arg(path).args([
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf",
+        vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "pipe:1",
+    ]);
 
     let (status, mut stdout, stderr_text) = run_command_with_timeout(
         cmd,
@@ -930,7 +940,11 @@ fn extract_single_frame_bgra(
         let detail = stderr_text.trim();
         return Err(anyhow!(
             "ffmpeg 抽取缩略图失败 ({status}): {}",
-            if detail.is_empty() { "无错误详情" } else { detail }
+            if detail.is_empty() {
+                "无错误详情"
+            } else {
+                detail
+            }
         ));
     }
 
@@ -1185,7 +1199,8 @@ impl VideoPlayer {
     ) -> Result<Self> {
         let meta = probe_video(&path, &tools)?;
         let clamped_max = clamp_max_dim(max_dim);
-        let (out_w, out_h) = compute_scaled_dims(meta.display_width, meta.display_height, clamped_max);
+        let (out_w, out_h) =
+            compute_scaled_dims(meta.display_width, meta.display_height, clamped_max);
         if out_w == 0 || out_h == 0 {
             return Err(anyhow!("视频缩放目标尺寸无效: {out_w}x{out_h}"));
         }
@@ -1327,7 +1342,8 @@ impl VideoPlayer {
     pub fn set_max_dim(&mut self, max_dim: u32) {
         let clamped = clamp_max_dim(max_dim);
         self.max_dim = clamped;
-        let (nw, nh) = compute_scaled_dims(self.meta.display_width, self.meta.display_height, clamped);
+        let (nw, nh) =
+            compute_scaled_dims(self.meta.display_width, self.meta.display_height, clamped);
         if nw == 0 || nh == 0 || (nw == self.out_w && nh == self.out_h) {
             return;
         }
@@ -1392,7 +1408,9 @@ impl VideoPlayer {
                 self.staged_step_frame = Some((frame.image, frame.width, frame.height));
                 return;
             }
-            let target = self.position.saturating_add(frame_dur.mul_f64(delta as f64));
+            let target = self
+                .position
+                .saturating_add(frame_dur.mul_f64(delta as f64));
             if !self.meta.duration.is_zero() && target >= self.meta.duration {
                 self.ended = true;
                 self.position = self.meta.duration;
@@ -1472,43 +1490,44 @@ impl VideoPlayer {
             }
 
             // Surface errors belonging to the current generation.
-            if let Some((err_gen, msg)) = inner.error.as_ref() {
-                if *err_gen == self.current_gen {
-                    let msg = msg.clone();
-                    inner.error = None;
-                    self.last_error = Some(msg.clone());
-                    self.playing = false;
-                    self.ended = true;
-                    update.error = Some(msg);
-                }
+            if let Some((err_gen, msg)) = inner.error.as_ref()
+                && *err_gen == self.current_gen
+            {
+                let msg = msg.clone();
+                inner.error = None;
+                self.last_error = Some(msg.clone());
+                self.playing = false;
+                self.ended = true;
+                update.error = Some(msg);
             }
 
             queue_empty_after_poll = inner.queue.is_empty();
 
             // Handle EOF once all queued frames of the current generation are consumed.
-            if chosen.is_none() && queue_empty_after_poll && update.error.is_none() {
-                if let Some((eof_gen, emitted_count)) = inner.eof_gen {
-                    if eof_gen == self.current_gen {
-                        inner.eof_gen = None;
-                        if self.looping
-                            && (emitted_count > 0 || self.current_stream_start_pos > Duration::ZERO)
-                        {
-                            should_loop_restart = true;
-                        } else if self.looping && emitted_count == 0 {
-                            let msg = "视频解码提前结束（未输出任何帧）".to_string();
-                            self.last_error = Some(msg.clone());
-                            self.playing = false;
-                            self.ended = true;
-                            update.error = Some(msg);
-                        } else {
-                            self.playing = false;
-                            self.ended = true;
-                            if !self.meta.duration.is_zero() {
-                                self.position = self.meta.duration;
-                            }
-                            update.eof = true;
-                        }
+            if chosen.is_none()
+                && queue_empty_after_poll
+                && update.error.is_none()
+                && let Some((eof_gen, emitted_count)) = inner.eof_gen
+                && eof_gen == self.current_gen
+            {
+                inner.eof_gen = None;
+                if self.looping
+                    && (emitted_count > 0 || self.current_stream_start_pos > Duration::ZERO)
+                {
+                    should_loop_restart = true;
+                } else if self.looping && emitted_count == 0 {
+                    let msg = "视频解码提前结束（未输出任何帧）".to_string();
+                    self.last_error = Some(msg.clone());
+                    self.playing = false;
+                    self.ended = true;
+                    update.error = Some(msg);
+                } else {
+                    self.playing = false;
+                    self.ended = true;
+                    if !self.meta.duration.is_zero() {
+                        self.position = self.meta.duration;
                     }
+                    update.eof = true;
                 }
             }
         }
@@ -1524,9 +1543,9 @@ impl VideoPlayer {
             if was_initial {
                 self.reanchor_clock(frame.pts);
             }
-            if let Some((old, _, _)) = self
-                .current_image
-                .replace((Arc::clone(&frame.image), frame.width, frame.height))
+            if let Some((old, _, _)) =
+                self.current_image
+                    .replace((Arc::clone(&frame.image), frame.width, frame.height))
             {
                 update.dropped_images.push(old);
             }
@@ -1761,9 +1780,23 @@ fn run_decode_session(
         }
     };
 
-    let vf = build_video_filter(req.out_w, req.out_h, "fast_bilinear", hdr, caps, use_tonemap);
+    let vf = build_video_filter(
+        req.out_w,
+        req.out_h,
+        "fast_bilinear",
+        hdr,
+        caps,
+        use_tonemap,
+    );
     let mut cmd = new_hidden_command(&tools.ffmpeg);
-    cmd.args(["-nostdin", "-nostats", "-loglevel", "error", "-threads", "0"]);
+    cmd.args([
+        "-nostdin",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-threads",
+        "0",
+    ]);
     if use_hwaccel {
         cmd.args(["-hwaccel", "d3d11va"]);
     }
@@ -1784,24 +1817,24 @@ fn run_decode_session(
         cmd.args(["-ss", &format!("{fine:.6}")]);
     }
     cmd.args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-fps_mode",
-            "cfr",
-            "-r",
-            &format!("{fps:.6}"),
-            "-vf",
-            &vf,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        "-an",
+        "-sn",
+        "-dn",
+        "-fps_mode",
+        "cfr",
+        "-r",
+        &format!("{fps:.6}"),
+        "-vf",
+        &vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1818,7 +1851,11 @@ fn run_decode_session(
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        report_session_error(shared, req.generation, "无法读取 ffmpeg 输出管道".to_string());
+        report_session_error(
+            shared,
+            req.generation,
+            "无法读取 ffmpeg 输出管道".to_string(),
+        );
         return SessionOutcome::Done;
     };
     let stderr_handle = child.stderr.take().map(spawn_stderr_drain);
@@ -1974,20 +2011,20 @@ fn run_decode_session(
         }
         report_session_error(shared, req.generation, detail);
     } else if eof_clean {
-        if let Some(status) = exit_status {
-            if !status.success() {
-                let detail = stderr_text.trim();
-                let msg = if detail.is_empty() {
-                    format!("ffmpeg 解码异常退出 ({status})")
-                } else {
-                    format!("ffmpeg 解码失败 ({status}): {detail}")
-                };
-                if frame_index == 0 {
-                    return SessionOutcome::ZeroFrameFailure(msg);
-                }
-                report_session_error(shared, req.generation, msg);
-                return SessionOutcome::Done;
+        if let Some(status) = exit_status
+            && !status.success()
+        {
+            let detail = stderr_text.trim();
+            let msg = if detail.is_empty() {
+                format!("ffmpeg 解码异常退出 ({status})")
+            } else {
+                format!("ffmpeg 解码失败 ({status}): {detail}")
+            };
+            if frame_index == 0 {
+                return SessionOutcome::ZeroFrameFailure(msg);
             }
+            report_session_error(shared, req.generation, msg);
+            return SessionOutcome::Done;
         }
         let mut inner = shared.inner.lock();
         if shared.generation.load(Ordering::SeqCst) == req.generation {
@@ -2281,10 +2318,24 @@ mod tests {
             has_zscale_tonemap: true,
             has_colorspace: true,
         };
-        let sdr_vf = build_video_filter(1920, 1080, "fast_bilinear", HdrTransfer::Sdr, &full_caps, true);
+        let sdr_vf = build_video_filter(
+            1920,
+            1080,
+            "fast_bilinear",
+            HdrTransfer::Sdr,
+            &full_caps,
+            true,
+        );
         assert_eq!(sdr_vf, "scale=1920:1080:flags=fast_bilinear,setsar=1");
 
-        let pq_vf = build_video_filter(1920, 1080, "fast_bilinear", HdrTransfer::Pq, &full_caps, true);
+        let pq_vf = build_video_filter(
+            1920,
+            1080,
+            "fast_bilinear",
+            HdrTransfer::Pq,
+            &full_caps,
+            true,
+        );
         assert!(pq_vf.contains("color_trc=smpte2084"));
         assert!(pq_vf.contains("tonemap=tonemap=hable"));
 
@@ -2298,7 +2349,14 @@ mod tests {
         let cs_vf = build_video_filter(1280, 720, "fast_bilinear", HdrTransfer::Pq, &cs_caps, true);
         assert!(cs_vf.contains("colorspace=all=bt709"));
 
-        let disabled_vf = build_video_filter(1280, 720, "fast_bilinear", HdrTransfer::Pq, &full_caps, false);
+        let disabled_vf = build_video_filter(
+            1280,
+            720,
+            "fast_bilinear",
+            HdrTransfer::Pq,
+            &full_caps,
+            false,
+        );
         assert_eq!(disabled_vf, "scale=1280:720:flags=fast_bilinear,setsar=1");
     }
 
@@ -2311,13 +2369,28 @@ mod tests {
         assert_eq!(normalize_tool_path_str(r#" "" "#), None);
 
         assert!(is_executable_named(Path::new("/usr/bin/ffmpeg"), "ffmpeg"));
-        assert!(!is_executable_named(Path::new("/usr/bin/ffmpeg.txt"), "ffmpeg"));
-        assert!(!is_executable_named(Path::new("/usr/bin/ffprobe.log"), "ffprobe"));
+        assert!(!is_executable_named(
+            Path::new("/usr/bin/ffmpeg.txt"),
+            "ffmpeg"
+        ));
+        assert!(!is_executable_named(
+            Path::new("/usr/bin/ffprobe.log"),
+            "ffprobe"
+        ));
         #[cfg(windows)]
         {
-            assert!(is_executable_named(Path::new(r"C:\bin\FFMPEG.EXE"), "ffmpeg"));
-            assert!(is_executable_named(Path::new(r"C:\bin\ffprobe.exe"), "ffprobe"));
-            assert!(!is_executable_named(Path::new(r"C:\bin\ffmpeg.bat"), "ffmpeg"));
+            assert!(is_executable_named(
+                Path::new(r"C:\bin\FFMPEG.EXE"),
+                "ffmpeg"
+            ));
+            assert!(is_executable_named(
+                Path::new(r"C:\bin\ffprobe.exe"),
+                "ffprobe"
+            ));
+            assert!(!is_executable_named(
+                Path::new(r"C:\bin\ffmpeg.bat"),
+                "ffmpeg"
+            ));
         }
     }
 
@@ -2336,7 +2409,11 @@ mod tests {
         let dir_a = unique_test_dir("lumeview-tool-a");
         fs::create_dir_all(&dir_a).unwrap();
 
-        let ff_a = dir_a.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        let ff_a = dir_a.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
         let txt_a = dir_a.join("ffprobe.txt");
         fs::write(&ff_a, b"stub").unwrap();
         fs::write(&txt_a, b"not-exe").unwrap();
@@ -2430,7 +2507,10 @@ mod tests {
             .arg(&video_path)
             .status()
             .expect("failed to invoke ffmpeg for testsrc generation");
-        assert!(status.success(), "ffmpeg testsrc generation failed: {status}");
+        assert!(
+            status.success(),
+            "ffmpeg testsrc generation failed: {status}"
+        );
 
         let meta = probe_video(&video_path, &tools).unwrap();
         assert_eq!(meta.width, 320);
@@ -2467,7 +2547,11 @@ mod tests {
         let mut got_seek_frame = false;
         while Instant::now() < seek_deadline {
             let upd = player.poll_frame();
-            assert!(upd.error.is_none(), "unexpected seek error: {:?}", upd.error);
+            assert!(
+                upd.error.is_none(),
+                "unexpected seek error: {:?}",
+                upd.error
+            );
             if upd.new_frame.is_some() {
                 assert_eq!(upd.frame_size, (320, 240));
                 got_seek_frame = true;
@@ -2475,7 +2559,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(got_seek_frame, "timed out waiting for post-seek video frame");
+        assert!(
+            got_seek_frame,
+            "timed out waiting for post-seek video frame"
+        );
 
         // Verify VideoPlayer lifecycle controls and dropped_images reporting.
         player.set_speed(1.5);
@@ -2491,7 +2578,11 @@ mod tests {
         let mut saw_dropped = false;
         while Instant::now() < resize_deadline {
             let upd = player.poll_frame();
-            assert!(upd.error.is_none(), "unexpected resize error: {:?}", upd.error);
+            assert!(
+                upd.error.is_none(),
+                "unexpected resize error: {:?}",
+                upd.error
+            );
             if !upd.dropped_images.is_empty() {
                 saw_dropped = true;
             }
@@ -2510,7 +2601,10 @@ mod tests {
         assert!(player.last_error().is_none());
         assert_eq!(player.path(), video_path.as_path());
         assert!(player.duration().as_secs_f64() >= 0.4);
-        assert_eq!(player.tools().ffmpeg, find_video_tools(None).unwrap().ffmpeg);
+        assert_eq!(
+            player.tools().ffmpeg,
+            find_video_tools(None).unwrap().ffmpeg
+        );
 
         player.step_frame(1);
         assert!(!player.is_playing());
@@ -2557,7 +2651,11 @@ mod tests {
         let mut child_pid = None;
         while Instant::now() < pid_deadline {
             let upd = long_player.poll_frame();
-            assert!(upd.error.is_none(), "unexpected long error: {:?}", upd.error);
+            assert!(
+                upd.error.is_none(),
+                "unexpected long error: {:?}",
+                upd.error
+            );
             if upd.new_frame.is_some() {
                 child_pid = long_player
                     .shared
@@ -2591,46 +2689,62 @@ mod tests {
         let tmp_dir = unique_test_dir("lumeview-hdr-test");
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
-        let hdr_path = tmp_dir.join("hdr_pq.mp4");
-
         // Synthesize a 0.4s 320x180 10-bit PQ (HDR10) BT.2020 clip.
-        let status = new_hidden_command(&tools.ffmpeg)
-            .args([
-                "-y",
-                "-nostdin",
-                "-nostats",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=duration=0.4:size=320x180:rate=24",
-                "-pix_fmt",
-                "yuv420p10le",
-                "-color_primaries",
-                "bt2020",
-                "-color_trc",
-                "smpte2084",
-                "-colorspace",
-                "bt2020nc",
-                "-c:v",
-                "libx264",
-                "-profile:v",
-                "high10",
-                "-preset",
-                "ultrafast",
-            ])
-            .arg(&hdr_path)
-            .status();
-        let Ok(st) = status else {
+        // Prefer native LGPL `ffv1` in MKV so LGPL FFmpeg builds run the full HDR test too,
+        // falling back to 10-bit `libx264` in MP4 if needed.
+        let candidates: [(&str, &[&str]); 2] = [
+            ("hdr_pq.mkv", &["-c:v", "ffv1", "-level", "3"]),
+            (
+                "hdr_pq.mp4",
+                &[
+                    "-c:v",
+                    "libx264",
+                    "-profile:v",
+                    "high10",
+                    "-preset",
+                    "ultrafast",
+                ],
+            ),
+        ];
+        let mut hdr_path = None;
+        for (filename, codec_args) in candidates {
+            let candidate_path = tmp_dir.join(filename);
+            let out = new_hidden_command(&tools.ffmpeg)
+                .args([
+                    "-y",
+                    "-nostdin",
+                    "-nostats",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=duration=0.4:size=320x180:rate=24",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                    "-color_primaries",
+                    "bt2020",
+                    "-color_trc",
+                    "smpte2084",
+                    "-colorspace",
+                    "bt2020nc",
+                ])
+                .args(codec_args)
+                .arg(&candidate_path)
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+                && candidate_path.is_file()
+            {
+                hdr_path = Some(candidate_path);
+                break;
+            }
+        }
+        let Some(hdr_path) = hdr_path else {
+            eprintln!("skipping HDR integration test: no 10-bit PQ encoder available in ffmpeg");
             let _ = fs::remove_dir_all(&tmp_dir);
             return;
         };
-        if !st.success() {
-            // Some minimal ffmpeg builds lack 10-bit libx264; skip cleanly rather than fail.
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return;
-        }
 
         let meta = probe_video(&hdr_path, &tools).unwrap();
         assert_eq!(meta.hdr_transfer, HdrTransfer::Pq);
@@ -2639,8 +2753,7 @@ mod tests {
         let thumb = decode_video_thumbnail(&hdr_path, 160, &tools).unwrap();
         assert_eq!(thumb.size(0).width.0, 160);
 
-        let mut player =
-            VideoPlayer::open_with_options(hdr_path, tools, 320, false, true).unwrap();
+        let mut player = VideoPlayer::open_with_options(hdr_path, tools, 320, false, true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut got_frame = false;
         while Instant::now() < deadline {

@@ -145,10 +145,10 @@ impl FolderTreeState {
         let mut cur = dir.parent();
         let mut changed = false;
         while let Some(ancestor) = cur {
-            if let Some(root) = stop_at {
-                if !ancestor.starts_with(root) {
-                    break;
-                }
+            if let Some(root) = stop_at
+                && !ancestor.starts_with(root)
+            {
+                break;
             }
             if self.expanded.insert(ancestor.to_path_buf()) {
                 changed = true;
@@ -300,10 +300,10 @@ impl FolderTreeState {
 }
 
 pub fn folder_display_name(path: &Path) -> String {
-    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        if !name.is_empty() {
-            return name.to_string();
-        }
+    if let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && !name.is_empty()
+    {
+        return name.to_string();
     }
     let raw = path.to_string_lossy();
     let trimmed = raw.trim_end_matches(['\\', '/']);
@@ -335,7 +335,8 @@ fn is_hidden_system_dir(meta: &fs::Metadata, name: &str) -> bool {
         return true;
     }
     let attrs = meta.file_attributes();
-    (attrs & FILE_ATTRIBUTE_SYSTEM) != 0 || ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && name.starts_with('$'))
+    (attrs & FILE_ATTRIBUTE_SYSTEM) != 0
+        || ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && name.starts_with('$'))
 }
 
 #[cfg(not(windows))]
@@ -453,10 +454,8 @@ mod tests {
 
     fn make_temp_tree() -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "lumeview-folder-tree-{}-{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("lumeview-folder-tree-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("25宏村").join("day2")).unwrap();
         fs::create_dir_all(root.join("24曲院风荷")).unwrap();
@@ -568,15 +567,27 @@ mod tests {
         ];
 
         sort_folder_nodes(&mut nodes, FolderSortBy::Name, false);
-        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["a2", "a10", "b1"]);
+        assert_eq!(
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            vec!["a2", "a10", "b1"]
+        );
 
         sort_folder_nodes(&mut nodes, FolderSortBy::Name, true);
-        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["b1", "a10", "a2"]);
+        assert_eq!(
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            vec!["b1", "a10", "a2"]
+        );
 
         sort_folder_nodes(&mut nodes, FolderSortBy::Modified, false);
-        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["a10", "b1", "a2"]);
+        assert_eq!(
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            vec!["a10", "b1", "a2"]
+        );
 
         sort_folder_nodes(&mut nodes, FolderSortBy::Modified, true);
-        assert_eq!(nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), vec!["a2", "b1", "a10"]);
+        assert_eq!(
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            vec!["a2", "b1", "a10"]
+        );
     }
 }
