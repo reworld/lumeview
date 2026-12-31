@@ -1,6 +1,6 @@
 [package]
 name = "lumeview"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Ultra-fast, lightweight GPU-accelerated image, camera RAW, and video viewer built with Rust and GPUI"
 license = "MIT"

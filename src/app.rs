@@ -2324,9 +2324,14 @@ impl LumeView {
             self.show_toast("已有下载任务进行中，请稍候或先取消", cx);
             return;
         }
+        let prev_video_error = self.video_error.clone();
+        let prev_compare_errors = self.compare_video_errors.clone();
         // Release active video handles first so Windows never locks libmpv-2.dll / ffmpeg.exe.
+        // Keep existing error cards visible while downloading so inline progress stays on screen.
         self.clear_active_video(window, cx);
         self.release_all_compare_resources(window, cx);
+        self.video_error = prev_video_error;
+        self.compare_video_errors = prev_compare_errors;
 
         let cached_rel = match kind {
             ComponentKind::Mpv => self.mpv_release.clone(),
@@ -2386,7 +2391,14 @@ impl LumeView {
                             }
                             t.refresh_local_component_status(cx);
                             t.show_toast(format!("{} 安装完成，已生效！", kind.display_name()), cx);
-                            t.reload_active_video_if_any(window, cx);
+                            if t.compare_active {
+                                if kind == ComponentKind::Ffmpeg {
+                                    t.compare_video_errors.clear();
+                                }
+                                t.compare_sync_resources(window, cx);
+                            } else {
+                                t.reload_active_video_if_any(window, cx);
+                            }
                         }
                         Err(e) => {
                             match kind {

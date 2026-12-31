@@ -2155,6 +2155,35 @@ fn render_viewport_canvas(
                 let lower = msg.to_ascii_lowercase();
                 lower.contains("ffmpeg") || lower.contains("libmpv") || msg.contains("未找到视频引擎")
             };
+            let direct_install = if missing_engine {
+                if this.mpv_dll_path.is_none() {
+                    Some(ComponentKind::Mpv)
+                } else if this.video_tools.is_none() {
+                    Some(ComponentKind::Ffmpeg)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let transfer_busy = this.active_transfer_label.is_some();
+            let direct_btn_label = match direct_install {
+                Some(ComponentKind::Mpv) => {
+                    if this.active_transfer_component == Some(ComponentKind::Mpv) {
+                        "正在安装 libmpv…"
+                    } else {
+                        "一键安装 libmpv（~29 MB）"
+                    }
+                }
+                Some(ComponentKind::Ffmpeg) => {
+                    if this.active_transfer_component == Some(ComponentKind::Ffmpeg) {
+                        "正在安装 FFmpeg…"
+                    } else {
+                        "一键安装 FFmpeg（~82 MB）"
+                    }
+                }
+                None => "",
+            };
             el.child(
                 div()
                     .absolute()
@@ -2215,6 +2244,12 @@ fn render_viewport_canvas(
                                     ),
                             )
                             .child(div().text_xs().text_color(p.text_muted).child(msg))
+                            .when_some(
+                                direct_install.and_then(|kind| {
+                                    render_component_inline_progress(this, kind, p)
+                                }),
+                                |el, bar| el.child(div().rounded(px(8.0)).overflow_hidden().child(bar)),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -2222,28 +2257,48 @@ fn render_viewport_canvas(
                                     .flex_wrap()
                                     .gap(px(8.0))
                                     .pt(px(4.0))
-                                    .when(missing_engine, |el| {
+                                    .when_some(direct_install, |el, kind| {
                                         el.child(
                                             div()
-                                                .id("vid-err-install")
+                                                .id("vid-err-install-direct")
                                                 .h(px(28.0))
                                                 .px(px(12.0))
                                                 .rounded(px(6.0))
-                                                .bg(p.accent)
-                                                .text_color(p.accent_text)
+                                                .bg(if transfer_busy { p.surface } else { p.accent })
+                                                .text_color(if transfer_busy {
+                                                    p.text_dim
+                                                } else {
+                                                    p.accent_text
+                                                })
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .flex()
                                                 .items_center()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|t, _, _, cx| {
-                                                    t.open_settings_tab(
-                                                        SettingsTab::VideoComponents,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("前往设置安装组件"),
+                                                .when(!transfer_busy, |b| {
+                                                    b.cursor_pointer().on_click(cx.listener(
+                                                        move |t, _, w, cx| {
+                                                            t.start_component_install(kind, w, cx);
+                                                        },
+                                                    ))
+                                                })
+                                                .child(direct_btn_label),
                                         )
+                                    })
+                                    .when(missing_engine, |el| {
+                                        el.child(glass_pill_btn(
+                                            "vid-err-install",
+                                            "前往设置安装组件",
+                                            false,
+                                            true,
+                                            p,
+                                            liquid_glass,
+                                            cx.listener(|t, _, _, cx| {
+                                                t.open_settings_tab(
+                                                    SettingsTab::VideoComponents,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
                                     })
                                     .child(glass_pill_btn(
                                         "vid-err-open",
@@ -2960,6 +3015,21 @@ fn render_video_controls(
                                         liquid_glass,
                                         cx.listener(|t, _, _, cx| t.toggle_video_enhance_menu(cx)),
                                     ))
+                                })
+                                .when(!player.is_mpv(), |el| {
+                                    let need_mpv = this.mpv_dll_path.is_none();
+                                    el.child(glass_pill_btn_accent(
+                                        "vc-get-mpv",
+                                        if need_mpv { "安装 mpv" } else { "视频引擎" },
+                                        need_mpv,
+                                        true,
+                                        p,
+                                        if need_mpv { p.warning } else { p.text_muted },
+                                        liquid_glass,
+                                        cx.listener(|t, _, _, cx| {
+                                            t.open_settings_tab(SettingsTab::VideoComponents, cx);
+                                        }),
+                                    ))
                                 }),
                         ),
                 )
@@ -3171,6 +3241,21 @@ fn render_video_controls(
                         },
                         liquid_glass,
                         cx.listener(|t, _, _, cx| t.toggle_video_enhance_menu(cx)),
+                    ))
+                })
+                .when(!player.is_mpv(), |el| {
+                    let need_mpv = this.mpv_dll_path.is_none();
+                    el.child(glass_pill_btn_accent(
+                        "vc-get-mpv",
+                        if need_mpv { "安装 libmpv" } else { "视频组件" },
+                        need_mpv,
+                        true,
+                        p,
+                        if need_mpv { p.warning } else { p.text_muted },
+                        liquid_glass,
+                        cx.listener(|t, _, _, cx| {
+                            t.open_settings_tab(SettingsTab::VideoComponents, cx);
+                        }),
                     ))
                 })
         })
@@ -6149,7 +6234,7 @@ fn render_transfer_banner(
     )
 }
 
-fn render_component_inline_progress(
+pub(crate) fn render_component_inline_progress(
     this: &LumeView,
     kind: ComponentKind,
     p: Palette,

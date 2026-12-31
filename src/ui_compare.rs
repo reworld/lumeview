@@ -1,4 +1,4 @@
-use crate::app::LumeView;
+use crate::app::{LumeView, SettingsTab};
 use crate::compare::{
     CompareItemSize, CompareLayoutMode, CompareSyncedTileRect, CompareViewMode,
     compute_compare_layout, compute_synced_image_rect, compute_synced_tile_rects,
@@ -8,8 +8,10 @@ use crate::folder::is_supported_video;
 use crate::theme::{CheckerMode, Palette};
 use crate::ui::{
     badge_fg, format_speed_label, glass_bar_surface, glass_highlight_strip, glass_panel_surface,
-    glass_pill_btn, glass_pill_btn_accent, paint_checkerboard_gpu, render_scrubber_track, sep,
+    glass_pill_btn, glass_pill_btn_accent, paint_checkerboard_gpu,
+    render_component_inline_progress, render_scrubber_track, sep,
 };
+use crate::updater::ComponentKind;
 use gpui::{
     BorderStyle, Bounds, Context, Corners, CursorStyle, Edges, FontWeight, MouseButton, Pixels,
     RenderImage, canvas, div, img, point, prelude::*, px, quad, rgba, size,
@@ -697,11 +699,11 @@ fn render_compare_canvas(
         } else {
             "正在解码…"
         };
-        let err_title = if item
+        let is_missing_ffmpeg = item
             .error
             .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("ffmpeg"))
-        {
+            .is_some_and(|m| m.to_ascii_lowercase().contains("ffmpeg"));
+        let err_title = if is_missing_ffmpeg {
             "缺少 FFmpeg"
         } else if item.is_video {
             "视频加载失败"
@@ -744,6 +746,9 @@ fn render_compare_canvas(
                     )
                 })
                 .when_some(err_msg, |el, msg| {
+                    let transfer_busy = this.active_transfer_label.is_some();
+                    let ff_installing =
+                        this.active_transfer_component == Some(ComponentKind::Ffmpeg);
                     el.child(
                         div()
                             .absolute()
@@ -754,21 +759,33 @@ fn render_compare_canvas(
                             .p(px(10.0))
                             .child(
                                 div()
-                                    .max_w(px(320.0))
+                                    .max_w(px(340.0))
                                     .px(px(12.0))
                                     .py(px(9.0))
                                     .rounded(px(10.0))
                                     .bg(p.glass_panel)
                                     .border_1()
-                                    .border_color(p.danger_hover)
+                                    .border_color(if is_missing_ffmpeg {
+                                        p.warning
+                                    } else {
+                                        p.danger_hover
+                                    })
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(6.0))
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.danger_hover)
+                                            .text_color(if is_missing_ffmpeg {
+                                                p.warning
+                                            } else {
+                                                p.danger_hover
+                                            })
                                             .child(err_title),
                                     )
                                     .when(!compact, |e| {
@@ -777,6 +794,109 @@ fn render_compare_canvas(
                                                 .text_xs()
                                                 .text_color(p.text_muted)
                                                 .child(msg),
+                                        )
+                                    })
+                                    .when_some(
+                                        if is_missing_ffmpeg {
+                                            render_component_inline_progress(
+                                                this,
+                                                ComponentKind::Ffmpeg,
+                                                p,
+                                            )
+                                        } else {
+                                            None
+                                        },
+                                        |e, bar| {
+                                            e.child(
+                                                div()
+                                                    .rounded(px(6.0))
+                                                    .overflow_hidden()
+                                                    .child(bar),
+                                            )
+                                        },
+                                    )
+                                    .when(is_missing_ffmpeg, |e| {
+                                        e.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .pt(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .id(gpui::ElementId::named_usize(
+                                                            "cmp-err-install-ff",
+                                                            tile_idx,
+                                                        ))
+                                                        .h(px(24.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if transfer_busy {
+                                                            p.surface
+                                                        } else {
+                                                            p.accent
+                                                        })
+                                                        .text_color(if transfer_busy {
+                                                            p.text_dim
+                                                        } else {
+                                                            p.accent_text
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .flex()
+                                                        .items_center()
+                                                        .when(!transfer_busy, |b| {
+                                                            b.cursor_pointer().on_click(
+                                                                cx.listener(
+                                                                    move |t, _, w, cx| {
+                                                                        cx.stop_propagation();
+                                                                        t.start_component_install(
+                                                                            ComponentKind::Ffmpeg,
+                                                                            w,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                        })
+                                                        .child(if ff_installing {
+                                                            "安装中…"
+                                                        } else if compact {
+                                                            "安装 FFmpeg"
+                                                        } else {
+                                                            "一键安装 FFmpeg"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(gpui::ElementId::named_usize(
+                                                            "cmp-err-settings",
+                                                            tile_idx,
+                                                        ))
+                                                        .h(px(24.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(p.glass_bar)
+                                                        .border_1()
+                                                        .border_color(p.glass_border_outer)
+                                                        .text_xs()
+                                                        .text_color(p.text)
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| {
+                                                            s.bg(p.surface_hover)
+                                                        })
+                                                        .on_click(cx.listener(|t, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            t.open_settings_tab(
+                                                                SettingsTab::VideoComponents,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("前往设置"),
+                                                ),
                                         )
                                     }),
                             ),
