@@ -27,7 +27,7 @@
 
 ---
 
-**LumeView** 基于 **Rust + GPUI 0.3.0（Windows Direct3D 11 原生 GPU 渲染）** 构建，专注解决传统看图软件“启动慢、拖动卡、选片效率低、大屏小屏难兼顾、视频支持弱”的痛点。单文件绿色便携（约 **16.4 MiB**，压缩包约 **6.8 MiB**），零 Electron / WebView2 / .NET 运行时依赖，启动零联网、零后台常驻进程。
+**LumeView** 基于 **Rust + GPUI 0.3.0（Windows Direct3D 11 原生 GPU 渲染）** 构建，专注解决传统看图软件“启动慢、拖动卡、选片效率低、大屏小屏难兼顾、视频支持弱”的痛点。单文件绿色便携（约 **16.9 MiB**，压缩包约 **7.0 MiB**），零 Electron / WebView2 / .NET 运行时依赖，启动零联网、零后台常驻进程。
 
 ## 📥 下载与快速上手
 
@@ -47,7 +47,8 @@
 - **一键切换专业模式（`E`）**：点右上角「专业模式」或按 `E`（打开文件夹或进入多图对比时自动切换）即可无损展开完整选片、目录树、筛选排序与同屏对比功能；亦可在「设置 → 浏览与性能」自定义启动默认模式。
 - **原生 D3D11 渲染管线**：根画布保持不透明以走满 GPUI `OpaqueQuadPipeline` 硬件快路径，缩放、拖拽、滚轮切图丝滑不卡顿；双击缩放精准锚定点击点，支持跨图锁定缩放。
 - **相机 JPEG & RAW 秒开与渐进式解码**：128 KB 前缀直提 EXIF 内嵌缩略图、纯 Rust `File + Seek` 切片提取相机 RAW 机内高质量预览、单遍融合 `RGB8→BGRA8` 与向量化通道翻转；大图采用屏幕分辨率代理图优先秒开 + 后台无感升级原图分辨率，快速连按切图带防抖与优先队列调度，避免“正在高速解码…”闪烁与卡顿。
-- **文件夹实时监听**：基于 Windows 原生 `ReadDirectoryChangesW`（异步重叠 I/O，零额外依赖、空闲 0% CPU），下载新图、保存截图或联机拍摄写入当前目录时自动防抖无感入列刷新（自动过滤 `.tmp` / `.crdownload` / `.xmp` 等非媒体噪声）。
+- **ICC 色彩管理（`moxcms`）与大众化画质预警**：自动将嵌入广色域 ICC（Display P3 / Adobe RGB 等）的 JPEG / PNG / WebP / TIFF 准确转换至 sRGB 并在信息面板展示配置名；在信息面板 **「RGB / 亮度直方图」** 下方直接提供 **曝光预警（红=过曝 / 蓝=死黑）**、**对焦峰值（绿边=清晰合焦区）** 与 **暗部临时提亮** 开关及通俗短标签提示（不改原图；RAW 注明基于机内预览）。
+- **文件夹实时监听**：基于 Windows 原生 `ReadDirectoryChangesW` 异步重叠 I/O（零额外依赖、空闲 0% CPU、启停均不阻塞 UI 线程），下载新图、保存截图或联机拍摄写入当前目录时自动防抖无感入列刷新（自动过滤 `.tmp` / `.crdownload` / `.xmp` 等非媒体噪声）。
 - **有界磁盘与显存双缓存**：多核缩略图池配合基于 QOI 的有界持久化磁盘缓存（`%LOCALAPPDATA%\LumeView\thumb_cache`，超限自动淘汰），搭配可调上限的 LRU 显存缓存（默认 512 MB）与实时 RGB/亮度直方图。
 
 ### 📸 摄影选片、批量多选与原生拖出
@@ -57,7 +58,7 @@
 
 ### 🎬 双引擎视频播放、HDR 与画质增强
 - **优先引擎 — 动态 `libmpv-2.dll`（推荐）**：无编译期强依赖，仅播放视频时按需加载、停止即 `FreeLibrary` 卸载（看图零内存占用）。使用 `vo=gpu-next` + `gpu-api=d3d11` + `hwdec=auto-safe`（D3D11VA 零拷贝），支持 **WASAPI 原声音轨、静音切换（`M`）与音量调节、原生 HDR10/HLG 直通及 libplacebo 高质量色调映射**；打开弹窗/菜单时自动避让嵌入子窗口，无遮挡穿帮。
-- **可选画质增强（默认关闭，开启后记忆偏好）**：播控条内置「增强」胶囊并与设置页同步，支持 **RTX VSR 2× 超分辨率**（`d3d11vpp=scale=2:scaling-mode=nvidia`）、**RTX Video HDR**（SDR 自动升 HDR，需在 NVIDIA App 中开启 RTX 视频增强）、**HDR 输出模式切换**（`精准映射 target` / `原片直出 source`）以及 **帧平滑/插帧**（`平滑 display-resample` / `运动 libplacebo motion`）。
+- **可选画质增强与日常播放工具（增强默认关闭，开启后记忆偏好）**：播控条内置「增强」胶囊并与设置页同步，支持 **RTX VSR 2× 超分辨率**（`d3d11vpp=scale=2:scaling-mode=nvidia`）、**RTX Video HDR**（SDR 自动升 HDR，需在 NVIDIA App 中开启 RTX 视频增强）、**HDR 输出模式切换**（`精准映射 target` / `原片直出 source`）以及 **帧平滑/插帧**（`平滑 display-resample` / `运动 libplacebo motion`）；同时支持 **多音轨切换、内嵌/外挂字幕加载（`.srt/.ass/.vtt`）、无损截帧（`Ctrl+Alt+S`）与 A-B 循环（`Ctrl+L`）**。
 - **兜底与对比引擎 — 增强版 `FFmpeg / FFprobe`**：自动探测 `D3D11VA` 硬件解码（不支持时 0 帧自动降级 CPU）、识别 `HDR10 (PQ) / HLG / Dolby Vision` 并展示 `HDR` 徽标、自动启用 `zscale + Hable` HDR→SDR 色调映射（缩略图与播放均生效），采用双段精准 Seek（防长 GOP/VFR 漂移），退出时同步清理子进程零僵尸进程。
 
 ### 🧩 多图 / 多视频同屏对比（最多 16 项）
@@ -68,7 +69,7 @@
 
 ### 📱 扁平极简 UI、右键收纳、双重自动收束与手机远程桌面适配
 - **高对比扁平主题与轻动效图标**：深色 / 纯黑 (OLED) / 浅色三套主题，内置统一极简线性 SVG 矢量图标（`resvg` 超采样着色缓存 + 悬停微动效，可在设置中关闭动效）与 Tooltip 快捷键提示，自动记住窗口尺寸与最大化状态。
-- **原生「打开方式」与清爽右键收纳**：画布右键菜单直接集成 Windows 原生 `SHOpenWithDialog` **「打开方式…」（`Ctrl+Alt+O`）**，自动匹配本机已安装的图片/视频/修图软件；同时将低频操作（翻转、透明背景、灰度、取色、锁定缩放、幻灯片、刷新目录）收纳进右键菜单可折叠的 **「视图与工具」** 分组，减少顶部工具栏平铺按钮。
+- **原生「打开方式」与清爽侧边二级右键菜单**：画布右键菜单直接集成 Windows 原生 `SHOpenWithDialog` **「打开方式…」（`Ctrl+Alt+O`）**，自动匹配本机已安装的图片/视频/修图软件；**底部缩略图条（含角标）与画布边缘箭头均支持右键**（操作指定文件且不触发额外大图解码）；主右键菜单保持精简，低频操作（旋转、翻转、透明背景、灰度、取色、锁定缩放、幻灯片、快捷归档、刷新目录）收纳进 **「视图与工具 ▸」** 横向侧边二级浮层（默认向右展开，靠窗口右边缘自动向左翻）。
 - **顶部工具栏 + 底部筛选排序栏双重 Priority+ 自动收束**：窗口变窄时自动将放不下的按钮收束到下拉/上拉展开面板（顶部 `»N`、底部 `▾ +N`），无文字截断、告别繁琐的横向滚动条。
 - **窄屏 / 手机 Windows 远程桌面（RDP）适配（`< 780px`，最小支持 `360×420`）**：目录树与信息面板自动转为侧滑浮层抽屉不挤压画布，适应模式下支持左右滑动手势切图，底部提供单手触控快控栏并放大缩略图热区；桌面端提供画布边缘悬浮翻页箭与右键快捷菜单。
 
@@ -83,7 +84,7 @@
 
 | 类别 | 支持格式 | 解码方式 |
 | :--- | :--- | :--- |
-| **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL` | 纯 Rust 原生解码（含透明白底导出、EXIF 方向与拍摄参数解析） |
+| **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL / AVIF / HEIC / HEIF / HIF` | 纯 Rust 原生解码（含 `moxcms` ICC→sRGB 转换、透明白底导出、EXIF 方向解析）；`AVIF/HEIC/HEIF` 通过 Windows WIC 系统解码（零体积、无专利捆绑） |
 | **动图与矢量** | `GIF / APNG / 动图 WebP / SVG / SVGZ` | 逐帧播放控制 + 全局系统字体 SVG 渲染（`resvg`） |
 | **相机 RAW（19 种）** | `ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW / ERF / MRW / 3FR / IIQ / SR2 / SRF / KDC / DCR` | 纯 Rust 机内高质量预览切片直读 + EXIF / 原始传感器尺寸识别 |
 | **视频容器（20 种）** | `MP4 / M4V / MOV / MKV / WebM / AVI / WMV / FLV / MPG / MPEG / TS / MTS / M2TS / 3GP / OGV / MXF / F4V / ASF / VOB / RMVB` | 动态 `libmpv-2.dll` 优先 + 增强版 `FFmpeg` 兜底（含 HDR10 / HLG / DoVi 识别） |
@@ -143,6 +144,7 @@
 | `Space / [ / ]` | 播放暂停 / 上一帧 / 下一帧 |
 | `Shift+← / Shift+→` | 快退 / 快进 5 秒 |
 | `Ctrl+↑ / Ctrl+↓` | 倍速加 / 减（`0.5x – 2.0x`） |
+| `Ctrl+Alt+S / Ctrl+L` | 无损截帧（PNG）/ A-B 循环（设 A → 设 B → 清除） |
 | `P / M` | 循环播放开关 / 静音切换（`libmpv` 原声模式生效） |
 
 ### 对比模式与界面
@@ -162,7 +164,7 @@
 - **为什么采用 Direct3D 11 而不是 Direct3D 12？**  
   GPUI 0.3.0 在 Windows 上原生使用 `gpui_renderer_d3d11`。对于每帧仅绘制数十个 2D 纹理矩形的图片浏览器，D3D11 单帧 GPU 耗时已 `< 0.5 ms`，且冷启动开销更低、核显与 Windows 远程桌面（RDP）兼容性最好；同时 DX11 + DXGI 本身完全支持原生 HDR10（`libmpv` 的 `gpu-api=d3d11` 即可直通系统 HDR）。
 - **为什么内置更新器与组件管理不会导致软件臃肿？**  
-  全链路直接调用 Windows 原生 `winhttp.dll`、`bcrypt.dll`、`shell32.dll`、`ole32.dll`、`kernel32.dll` 与系统 `tar.exe`，未引入 `tokio`/`reqwest`/`rustls` 等重型依赖，且所有联网动作均为纯手动触发、可选组件外置存放在 `%LOCALAPPDATA%\LumeView\components\`，保持主程序单文件 ~16.4 MiB 与毫秒级冷启动。
+  全链路直接调用 Windows 原生 `winhttp.dll`、`bcrypt.dll`、`shell32.dll`、`ole32.dll`、`kernel32.dll` 与系统 `tar.exe`，未引入 `tokio`/`reqwest`/`rustls` 等重型依赖，且所有联网动作均为纯手动触发、可选组件外置存放在 `%LOCALAPPDATA%\LumeView\components\`，保持主程序单文件 ~16.9 MiB 与毫秒级冷启动。
 
 ### 从源码构建
 
@@ -190,6 +192,8 @@ src/
 ├── video.rs       # 零依赖 FFmpeg/FFprobe 探测、D3D11VA 硬解、HDR→SDR 映射与双段 Seek
 ├── updater.rs     # 基于 WinHTTP + CNG SHA-256 + 系统 tar 的按需更新与组件管理器
 ├── decoder.rs     # 多格式图片单次解码、渐进式代理、EXIF 缩略图秒提、SVG 字体、白底合成与导出
+├── color.rs       # 纯 Rust ICC 色彩管理（moxcms）与非破坏性画质预警 / 对焦峰值 / 暗部提亮
+├── wic.rs         # Windows 原生 WIC（windowscodecs.dll）HEIC / HEIF / AVIF 解码器
 ├── dir_watch.rs   # Windows ReadDirectoryChangesW 异步目录实时监听与媒体噪声过滤
 ├── cache.rs       # LRU 显存缓存与多核优先级解码 / 缩略图后台池
 ├── folder.rs      # 图片/RAW/视频目录扫描、RAW+JPG 配对、媒体筛选与零分配自然排序

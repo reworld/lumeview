@@ -2,6 +2,7 @@
 
 mod app;
 mod cache;
+mod color;
 mod compare;
 mod config;
 mod culling;
@@ -22,6 +23,7 @@ mod ui_compare;
 mod updater;
 mod video;
 mod viewport;
+mod wic;
 
 use app::LumeView;
 use config::AppConfig;

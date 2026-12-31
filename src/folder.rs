@@ -8,7 +8,7 @@ use std::time::SystemTime;
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "dib", "tif", "tiff",
     "ico", "tga", "icb", "vda", "vst", "pnm", "ppm", "pgm", "pbm", "pam", "dds", "qoi", "ff",
-    "hdr", "exr", "svg", "svgz", "jxl",
+    "hdr", "exr", "svg", "svgz", "jxl", "avif", "heic", "heif", "hif",
 ];
 
 /// Supported video extensions (lowercase, without leading dot).

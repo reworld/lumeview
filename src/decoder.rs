@@ -1,9 +1,11 @@
+use crate::color::{IccKind, apply_icc_to_srgb, apply_icc_to_srgb_bgra, classify_icc_profile};
 use crate::folder::is_supported_raw;
 use crate::metadata::{
     ImageMetadata, compute_bgra_histogram, format_system_time_local, read_exif_orientation,
     read_exif_summary, read_exif_summary_from_bytes,
 };
 use crate::raw::{decode_raw_full_with_orientation, decode_raw_thumbnail};
+use crate::wic::{decode_wic_bgra, decode_wic_thumbnail, is_wic_modern_ext};
 use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
 use gpui::RenderImage;
@@ -12,13 +14,26 @@ use image::codecs::jpeg::JpegDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageFormat, ImageReader, RgbaImage};
+use image::{
+    AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, RgbaImage,
+};
 use smallvec::SmallVec;
 use std::fs;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+static ACTIVE_FULL_DECODES: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveDecodeGuard;
+
+impl Drop for ActiveDecodeGuard {
+    fn drop(&mut self) {
+        ACTIVE_FULL_DECODES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Safe cap for GPU texture upload on D3D11 (directx_atlas allows 16384; 8192 keeps RAM/VRAM crisp & lean).
 pub const MAX_DISPLAY_DIM: u32 = 8192;
@@ -81,6 +96,8 @@ pub fn decode_full(path: &Path) -> Result<DecodedImage> {
 /// latency, and cache footprint by 4x–10x on 24MP–60MP photos, while preserving true original
 /// dimensions in `meta.orig_width/orig_height` for seamless Stage-2 zoom upgrades.
 pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImage> {
+    ACTIVE_FULL_DECODES.fetch_add(1, Ordering::AcqRel);
+    let _active_decode_guard = ActiveDecodeGuard;
     let cap_dim = max_dim.clamp(256, MAX_DISPLAY_DIM);
     let start = Instant::now();
     let file_meta = fs::metadata(path).with_context(|| format!("无法读取文件: {}", path.display()))?;
@@ -107,6 +124,7 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
 
     let mut raw_is_preview = false;
     let mut raw_preview_dims = None;
+    let mut icc_profile_name: Option<String> = None;
 
     let (
         frames,
@@ -193,20 +211,53 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
             )
         }
         "gif" => decode_gif_frames(path, orientation)?,
-        "webp" => decode_webp_frames(path, orientation, cap_dim)?,
-        "png" | "apng" => decode_png_or_apng(path, orientation, cap_dim)?,
+        "webp" => decode_webp_frames(path, orientation, cap_dim, &mut icc_profile_name)?,
+        "png" | "apng" => decode_png_or_apng(path, orientation, cap_dim, &mut icc_profile_name)?,
+        _ if is_wic_modern_ext(&ext) => {
+            let (bgra, ow, oh, downscaled) = decode_wic_bgra(path, cap_dim)?;
+            let (w, h) = bgra.dimensions();
+            let alpha = detect_has_alpha(bgra.as_raw());
+            let label = match ext.as_str() {
+                "avif" => "AVIF",
+                _ => "HEIC/HEIF",
+            }
+            .to_string();
+            (
+                smallvec::smallvec![Frame::new(bgra)],
+                vec![0],
+                ow,
+                oh,
+                w,
+                h,
+                label,
+                "BGRA8".to_string(),
+                alpha,
+                downscaled,
+                false,
+            )
+        }
         _ if jpeg_bytes.is_some() => {
             let bytes = jpeg_bytes.as_deref().unwrap();
             match JpegDecoder::new(Cursor::new(bytes)) {
-                Ok(dec) => {
+                Ok(mut dec) => {
+                    let icc = dec.icc_profile().ok().flatten();
                     let img = DynamicImage::from_decoder(dec)
                         .with_context(|| format!("JPEG 解码失败: {}", path.display()))?;
-                    finalize_single_dynamic(img, "JPEG".to_string(), orientation, cap_dim)
+                    finalize_single_dynamic(
+                        img,
+                        "JPEG".to_string(),
+                        orientation,
+                        cap_dim,
+                        icc.as_deref(),
+                        &mut icc_profile_name,
+                    )
                 }
-                Err(_) => decode_raster_single(path, &ext, orientation, cap_dim)?,
+                Err(_) => {
+                    decode_raster_single(path, &ext, orientation, cap_dim, &mut icc_profile_name)?
+                }
             }
         }
-        _ => decode_raster_single(path, &ext, orientation, cap_dim)?,
+        _ => decode_raster_single(path, &ext, orientation, cap_dim, &mut icc_profile_name)?,
     };
 
     let histogram = frames
@@ -262,6 +313,7 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
             raw_is_preview,
             raw_preview_dims,
             modified_text,
+            icc_profile_name,
             exif: exif_summary.fields,
             histogram,
         },
@@ -315,6 +367,10 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<Arc<RenderImage>> {
             resize_fit(full, max_dim)
         }
         _ if is_supported_raw(path) => decode_raw_thumbnail(path, max_dim)?,
+        _ if is_wic_modern_ext(&ext) => {
+            let bgra = decode_wic_thumbnail(path, max_dim)?;
+            return Ok(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(bgra)])));
+        }
         "jpg" | "jpeg" | "jpe" | "jfif" => {
             if let Some(exif_thumb) = extract_jpeg_exif_thumbnail(path, max_dim) {
                 exif_thumb
@@ -583,8 +639,24 @@ pub fn rgb8_to_bgra8_fused(rgb: &image::RgbImage) -> RgbaImage {
     RgbaImage::from_raw(w, h, dst).expect("fused bgra buffer matches dimensions")
 }
 
+fn fast_pixel_threads(src_pixels: usize) -> usize {
+    if src_pixels < 4_000_000 {
+        return 1;
+    }
+    let max_t = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 4);
+    match ACTIVE_FULL_DECODES.load(Ordering::Relaxed) {
+        0 | 1 => max_t,
+        2 => max_t.min(2),
+        _ => 1,
+    }
+}
+
 /// Fused single-pass EXIF orientation + `RGB8 -> BGRA8` with 32x32 cache-tiled transpose.
-/// Eliminates the full-frame intermediate `RgbImage` allocation on portrait camera photos.
+/// Eliminates the full-frame intermediate `RgbImage` allocation on portrait camera photos
+/// and parallelizes large (≥4 MP) rotations across up to 4 scoped worker threads.
 pub fn rgb8_oriented_to_bgra8(rgb: &image::RgbImage, orientation: u32) -> Option<RgbaImage> {
     if !matches!(orientation, 1 | 3 | 6 | 8) {
         return None;
@@ -593,48 +665,118 @@ pub fn rgb8_oriented_to_bgra8(rgb: &image::RgbImage, orientation: u32) -> Option
         return Some(rgb8_to_bgra8_fused(rgb));
     }
     let (w, h) = rgb.dimensions();
+    let threads = fast_pixel_threads((w as usize).saturating_mul(h as usize));
+    rgb8_oriented_to_bgra8_threads(rgb, orientation, threads)
+}
+
+fn rgb8_oriented_to_bgra8_threads(
+    rgb: &image::RgbImage,
+    orientation: u32,
+    threads: usize,
+) -> Option<RgbaImage> {
+    let (w, h) = rgb.dimensions();
     let wi = w as usize;
     let hi = h as usize;
+    let stride_bytes = wi.checked_mul(3)?;
     let src = rgb.as_raw();
+    if src.len() < hi.checked_mul(stride_bytes)? {
+        return None;
+    }
     if orientation == 3 {
-        let mut dst = Vec::with_capacity(wi * hi * 4);
-        for s in src.chunks_exact(3).rev() {
-            dst.extend_from_slice(&[s[2], s[1], s[0], 255]);
+        let row_bytes = wi.checked_mul(4)?;
+        let mut dst = vec![0u8; hi.checked_mul(row_bytes)?];
+        let bands = threads.max(1).min(hi.max(1));
+        let rows_per = (hi + bands - 1) / bands;
+        let run = |dslice: &mut [u8], y0: usize| {
+            for (i, out_row) in dslice.chunks_exact_mut(row_bytes).enumerate() {
+                let sy = hi - 1 - (y0 + i);
+                let in_row = &src[sy * stride_bytes..(sy + 1) * stride_bytes];
+                for (out_px, sp) in out_row
+                    .chunks_exact_mut(4)
+                    .zip(in_row.chunks_exact(3).rev())
+                {
+                    out_px[0] = sp[2];
+                    out_px[1] = sp[1];
+                    out_px[2] = sp[0];
+                    out_px[3] = 255;
+                }
+            }
+        };
+        if bands <= 1 {
+            run(&mut dst, 0);
+        } else {
+            std::thread::scope(|sc| {
+                let mut rem = dst.as_mut_slice();
+                let mut y0 = 0;
+                while !rem.is_empty() {
+                    let take = rows_per.min(hi - y0);
+                    let (hd, tl) = rem.split_at_mut(take * row_bytes);
+                    rem = tl;
+                    sc.spawn(move || run(hd, y0));
+                    y0 += take;
+                }
+            });
         }
         return RgbaImage::from_raw(w, h, dst);
     }
+
     let (ow, oh) = (hi, wi);
-    let mut dst = vec![0u8; ow * oh * 4];
+    let total_bytes = ow.checked_mul(oh)?.checked_mul(4)?;
+    let mut dst = vec![0u8; total_bytes];
+    // SAFETY: Different tile-row bands operate on strictly disjoint `y` ranges.
+    // For CW90 (orient=6), column `dx = hi - 1 - y`; for CCW90 (orient=8), column `dx = y`.
+    // Thus no two bands ever write the same destination byte offset.
+    let dst_ptr = dst.as_mut_ptr() as usize;
     const TILE: usize = 32;
+    let tile_rows = (hi + TILE - 1) / TILE;
+    let bands = threads.max(1).min(tile_rows.max(1));
+    let per_band = (tile_rows + bands - 1) / bands;
     let cw90 = orientation == 6;
-    let mut by = 0;
-    while by < hi {
-        let y_end = (by + TILE).min(hi);
-        let mut bx = 0;
-        while bx < wi {
-            let x_end = (bx + TILE).min(wi);
-            for y in by..y_end {
-                let row_off = y * wi;
-                for x in bx..x_end {
-                    let si = (row_off + x) * 3;
-                    let (dx, dy) = if cw90 { (hi - 1 - y, x) } else { (y, wi - 1 - x) };
-                    let di = (dy * ow + dx) * 4;
-                    dst[di] = src[si + 2];
-                    dst[di + 1] = src[si + 1];
-                    dst[di + 2] = src[si];
-                    dst[di + 3] = 255;
+    let run_band = |t0: usize, t1: usize| {
+        let mut by = t0 * TILE;
+        let by_lim = (t1 * TILE).min(hi);
+        while by < by_lim {
+            let y_end = (by + TILE).min(hi);
+            let mut bx = 0;
+            while bx < wi {
+                let x_end = (bx + TILE).min(wi);
+                for y in by..y_end {
+                    let row = &src[y * stride_bytes..(y + 1) * stride_bytes];
+                    let dx = if cw90 { hi - 1 - y } else { y };
+                    for x in bx..x_end {
+                        let si = x * 3;
+                        let px = u32::from_le_bytes([row[si + 2], row[si + 1], row[si], 255]);
+                        let dy = if cw90 { x } else { wi - 1 - x };
+                        let di = (dy * ow + dx) * 4;
+                        unsafe {
+                            std::ptr::write_unaligned((dst_ptr + di) as *mut u32, px);
+                        }
+                    }
                 }
+                bx += TILE;
             }
-            bx += TILE;
+            by += TILE;
         }
-        by += TILE;
+    };
+    if bands <= 1 {
+        run_band(0, tile_rows);
+    } else {
+        std::thread::scope(|sc| {
+            let mut b = 0;
+            while b < tile_rows {
+                let e = (b + per_band).min(tile_rows);
+                sc.spawn(move || run_band(b, e));
+                b = e;
+            }
+        });
     }
     RgbaImage::from_raw(ow as u32, oh as u32, dst)
 }
 
 /// Ultra-fast division-free 2x2 stratified downsample + EXIF orientation (`1/3/6/8`) + `RGB8 -> BGRA8`.
-/// Reads only 4 taps per output pixel (`>> 2`, zero integer divisions) and uses 32x32 cache tiling
-/// for 90°/270° rotations so 24MP–60MP photos convert to screen-res BGRA in ~4–8 ms.
+/// Reads only 4 taps per output pixel (`>> 2`, zero integer divisions), hoists source row slices to
+/// eliminate per-pixel bounds checks, uses 32x32 cache tiling for 90°/270° rotations, and parallelizes
+/// large (≥4 MP) images across up to 4 scoped worker threads.
 pub fn rgb8_downsample_oriented_to_bgra8(
     rgb: &image::RgbImage,
     orientation: u32,
@@ -650,13 +792,30 @@ pub fn rgb8_downsample_oriented_to_bgra8(
     if sw <= max_dim && sh <= max_dim {
         return rgb8_oriented_to_bgra8(rgb, orientation);
     }
+    let threads = fast_pixel_threads((sw as usize).saturating_mul(sh as usize));
+    rgb8_downsample_oriented_to_bgra8_threads(rgb, orientation, max_dim, threads)
+}
+
+fn rgb8_downsample_oriented_to_bgra8_threads(
+    rgb: &image::RgbImage,
+    orientation: u32,
+    max_dim: u32,
+    threads: usize,
+) -> Option<RgbaImage> {
+    let (sw, sh) = rgb.dimensions();
     let scale = max_dim as f32 / sw.max(sh) as f32;
     let nw = ((sw as f32 * scale).round() as u32).max(1) as usize;
     let nh = ((sh as f32 * scale).round() as u32).max(1) as usize;
     let sw_u = sw as usize;
     let sh_u = sh as usize;
-    let stride_bytes = sw_u * 3;
+    let stride_bytes = sw_u.checked_mul(3)?;
     let (ow, oh) = if matches!(orientation, 6 | 8) { (nh, nw) } else { (nw, nh) };
+    let row_bytes = ow.checked_mul(4)?;
+    let total_bytes = oh.checked_mul(row_bytes)?;
+    let src = rgb.as_raw();
+    if src.len() < sh_u.checked_mul(stride_bytes)? {
+        return None;
+    }
 
     let mut x_taps: Vec<(usize, usize)> = Vec::with_capacity(nw);
     for dx in 0..nw {
@@ -676,73 +835,161 @@ pub fn rgb8_downsample_oriented_to_bgra8(
         y_taps.push((ya * stride_bytes, yb * stride_bytes));
     }
 
-    let src = rgb.as_raw();
-    if orientation == 1 {
-        let mut dst = Vec::with_capacity(ow * oh * 4);
-        for &(ra, rb) in &y_taps {
-            for &(xa, xb) in &x_taps {
-                let p0 = ra + xa;
-                let p1 = ra + xb;
-                let p2 = rb + xa;
-                let p3 = rb + xb;
-                let r = ((src[p0] as u32 + src[p1] as u32 + src[p2] as u32 + src[p3] as u32 + 2) >> 2) as u8;
-                let g = ((src[p0 + 1] as u32 + src[p1 + 1] as u32 + src[p2 + 1] as u32 + src[p3 + 1] as u32 + 2) >> 2) as u8;
-                let b = ((src[p0 + 2] as u32 + src[p1 + 2] as u32 + src[p2 + 2] as u32 + src[p3 + 2] as u32 + 2) >> 2) as u8;
-                dst.extend_from_slice(&[b, g, r, 255]);
+    let mut dst = vec![0u8; total_bytes];
+    if orientation == 1 || orientation == 3 {
+        let rev = orientation == 3;
+        let bands = threads.max(1).min(nh.max(1));
+        let rows_per = (nh + bands - 1) / bands;
+        let xt = &x_taps;
+        let yt = &y_taps;
+        let run = |dslice: &mut [u8], y0: usize| {
+            for (i, out_row) in dslice.chunks_exact_mut(row_bytes).enumerate() {
+                let sy_idx = if rev { nh - 1 - (y0 + i) } else { y0 + i };
+                let (ra, rb) = yt[sy_idx];
+                let row_a = &src[ra..ra + stride_bytes];
+                let row_b = &src[rb..rb + stride_bytes];
+                if rev {
+                    for (out_px, &(xa, xb)) in
+                        out_row.chunks_exact_mut(4).zip(xt.iter().rev())
+                    {
+                        let r = ((row_a[xa] as u32
+                            + row_a[xb] as u32
+                            + row_b[xa] as u32
+                            + row_b[xb] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let g = ((row_a[xa + 1] as u32
+                            + row_a[xb + 1] as u32
+                            + row_b[xa + 1] as u32
+                            + row_b[xb + 1] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let b = ((row_a[xa + 2] as u32
+                            + row_a[xb + 2] as u32
+                            + row_b[xa + 2] as u32
+                            + row_b[xb + 2] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out_px[0] = b;
+                        out_px[1] = g;
+                        out_px[2] = r;
+                        out_px[3] = 255;
+                    }
+                } else {
+                    for (out_px, &(xa, xb)) in out_row.chunks_exact_mut(4).zip(xt.iter()) {
+                        let r = ((row_a[xa] as u32
+                            + row_a[xb] as u32
+                            + row_b[xa] as u32
+                            + row_b[xb] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let g = ((row_a[xa + 1] as u32
+                            + row_a[xb + 1] as u32
+                            + row_b[xa + 1] as u32
+                            + row_b[xb + 1] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let b = ((row_a[xa + 2] as u32
+                            + row_a[xb + 2] as u32
+                            + row_b[xa + 2] as u32
+                            + row_b[xb + 2] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out_px[0] = b;
+                        out_px[1] = g;
+                        out_px[2] = r;
+                        out_px[3] = 255;
+                    }
+                }
             }
-        }
-        return RgbaImage::from_raw(ow as u32, oh as u32, dst);
-    }
-
-    if orientation == 3 {
-        let mut dst = Vec::with_capacity(ow * oh * 4);
-        for &(ra, rb) in y_taps.iter().rev() {
-            for &(xa, xb) in x_taps.iter().rev() {
-                let p0 = ra + xa;
-                let p1 = ra + xb;
-                let p2 = rb + xa;
-                let p3 = rb + xb;
-                let r = ((src[p0] as u32 + src[p1] as u32 + src[p2] as u32 + src[p3] as u32 + 2) >> 2) as u8;
-                let g = ((src[p0 + 1] as u32 + src[p1 + 1] as u32 + src[p2 + 1] as u32 + src[p3 + 1] as u32 + 2) >> 2) as u8;
-                let b = ((src[p0 + 2] as u32 + src[p1 + 2] as u32 + src[p2 + 2] as u32 + src[p3 + 2] as u32 + 2) >> 2) as u8;
-                dst.extend_from_slice(&[b, g, r, 255]);
-            }
+        };
+        if bands <= 1 {
+            run(&mut dst, 0);
+        } else {
+            std::thread::scope(|sc| {
+                let mut rem = dst.as_mut_slice();
+                let mut y0 = 0;
+                while !rem.is_empty() {
+                    let take = rows_per.min(nh - y0);
+                    let (hd, tl) = rem.split_at_mut(take * row_bytes);
+                    rem = tl;
+                    sc.spawn(move || run(hd, y0));
+                    y0 += take;
+                }
+            });
         }
         return RgbaImage::from_raw(ow as u32, oh as u32, dst);
     }
 
     // 32x32 cache-tiled transpose for 90° CW (6) and 90° CCW (8).
-    let mut dst = vec![0u8; ow * oh * 4];
+    // SAFETY: Different tile-row bands operate on strictly disjoint `dy` ranges.
+    // For CW90 (orient=6), column `tx = nh - 1 - dy`; for CCW90 (orient=8), column `tx = dy`.
+    // Thus no two bands ever write the same destination byte offset.
+    let dst_ptr = dst.as_mut_ptr() as usize;
     const TILE: usize = 32;
+    let tile_rows = (nh + TILE - 1) / TILE;
+    let bands = threads.max(1).min(tile_rows.max(1));
+    let per_band = (tile_rows + bands - 1) / bands;
     let cw90 = orientation == 6;
-    let mut by = 0;
-    while by < nh {
-        let y_end = (by + TILE).min(nh);
-        let mut bx = 0;
-        while bx < nw {
-            let x_end = (bx + TILE).min(nw);
-            for dy in by..y_end {
-                let (ra, rb) = y_taps[dy];
-                for dx in bx..x_end {
-                    let (xa, xb) = x_taps[dx];
-                    let p0 = ra + xa;
-                    let p1 = ra + xb;
-                    let p2 = rb + xa;
-                    let p3 = rb + xb;
-                    let r = ((src[p0] as u32 + src[p1] as u32 + src[p2] as u32 + src[p3] as u32 + 2) >> 2) as u8;
-                    let g = ((src[p0 + 1] as u32 + src[p1 + 1] as u32 + src[p2 + 1] as u32 + src[p3 + 1] as u32 + 2) >> 2) as u8;
-                    let b = ((src[p0 + 2] as u32 + src[p1 + 2] as u32 + src[p2 + 2] as u32 + src[p3 + 2] as u32 + 2) >> 2) as u8;
-                    let (tx, ty) = if cw90 { (nh - 1 - dy, dx) } else { (dy, nw - 1 - dx) };
-                    let di = (ty * ow + tx) * 4;
-                    dst[di] = b;
-                    dst[di + 1] = g;
-                    dst[di + 2] = r;
-                    dst[di + 3] = 255;
+    let xt = &x_taps;
+    let yt = &y_taps;
+    let run_band = |t0: usize, t1: usize| {
+        let mut by = t0 * TILE;
+        let by_lim = (t1 * TILE).min(nh);
+        while by < by_lim {
+            let y_end = (by + TILE).min(nh);
+            let mut bx = 0;
+            while bx < nw {
+                let x_end = (bx + TILE).min(nw);
+                for dy in by..y_end {
+                    let (ra, rb) = yt[dy];
+                    let row_a = &src[ra..ra + stride_bytes];
+                    let row_b = &src[rb..rb + stride_bytes];
+                    let tx = if cw90 { nh - 1 - dy } else { dy };
+                    for dx in bx..x_end {
+                        let (xa, xb) = xt[dx];
+                        let r = ((row_a[xa] as u32
+                            + row_a[xb] as u32
+                            + row_b[xa] as u32
+                            + row_b[xb] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let g = ((row_a[xa + 1] as u32
+                            + row_a[xb + 1] as u32
+                            + row_b[xa + 1] as u32
+                            + row_b[xb + 1] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let b = ((row_a[xa + 2] as u32
+                            + row_a[xb + 2] as u32
+                            + row_b[xa + 2] as u32
+                            + row_b[xb + 2] as u32
+                            + 2)
+                            >> 2) as u8;
+                        let px = u32::from_le_bytes([b, g, r, 255]);
+                        let ty = if cw90 { dx } else { nw - 1 - dx };
+                        let di = (ty * ow + tx) * 4;
+                        unsafe {
+                            std::ptr::write_unaligned((dst_ptr + di) as *mut u32, px);
+                        }
+                    }
                 }
+                bx += TILE;
             }
-            bx += TILE;
+            by += TILE;
         }
-        by += TILE;
+    };
+    if bands <= 1 {
+        run_band(0, tile_rows);
+    } else {
+        std::thread::scope(|sc| {
+            let mut b = 0;
+            while b < tile_rows {
+                let e = (b + per_band).min(tile_rows);
+                sc.spawn(move || run_band(b, e));
+                b = e;
+            }
+        });
     }
     RgbaImage::from_raw(ow as u32, oh as u32, dst)
 }
@@ -930,10 +1177,12 @@ fn open_image_reader(path: &Path, ext: &str) -> Result<ImageReader<BufReader<fs:
 }
 
 fn finalize_single_dynamic(
-    img: DynamicImage,
+    mut img: DynamicImage,
     fmt_name: String,
     orientation: u32,
     target_max_dim: u32,
+    icc_bytes: Option<&[u8]>,
+    icc_label_out: &mut Option<String>,
 ) -> DecodedFramesResult {
     let color_type = format!("{:?}", img.color());
     let (raw_w, raw_h) = (img.width(), img.height());
@@ -942,9 +1191,25 @@ fn finalize_single_dynamic(
     } else {
         (raw_w, raw_h)
     };
-    // Fast path for opaque RGB8 photos: single-pass fused box-downsample + EXIF orientation + BGRA8.
+    let icc_kind = icc_bytes
+        .map(classify_icc_profile)
+        .unwrap_or(IccKind::None);
+    // Keep opaque RGB8 photos on the single-pass fused 4-tap downsampler even when an ICC
+    // profile is embedded: sRGB skips color conversion completely, while wide-gamut profiles
+    // convert the already-downsampled BGRA buffer via the cached `moxcms` transform.
     if let DynamicImage::ImageRgb8(ref rgb) = img {
-        if let Some(bgra) = rgb8_downsample_oriented_to_bgra8(rgb, orientation, target_max_dim) {
+        if let Some(mut bgra) = rgb8_downsample_oriented_to_bgra8(rgb, orientation, target_max_dim) {
+            match icc_kind {
+                IccKind::None => {}
+                IccKind::Srgb => {
+                    *icc_label_out = Some("sRGB".to_string());
+                }
+                IccKind::Convert(_) => {
+                    if let Some(bytes) = icc_bytes {
+                        *icc_label_out = apply_icc_to_srgb_bgra(bgra.as_mut(), bytes);
+                    }
+                }
+            }
             let (disp_w, disp_h) = bgra.dimensions();
             let downscaled = disp_w < orig_w || disp_h < orig_h;
             return (
@@ -962,16 +1227,25 @@ fn finalize_single_dynamic(
             );
         }
     }
-    // Resize before orientation on huge non-RGB8 images so we never rotate a 60MP buffer unnecessarily.
-    let sized = if raw_w > target_max_dim || raw_h > target_max_dim {
+    // Resize before ICC/orientation on huge non-RGB8 images so wide-gamut transforms stay fast.
+    if raw_w > target_max_dim || raw_h > target_max_dim {
         let scale = target_max_dim as f32 / raw_w.max(raw_h) as f32;
         let nw = ((raw_w as f32 * scale).round() as u32).max(1);
         let nh = ((raw_h as f32 * scale).round() as u32).max(1);
-        img.resize_exact(nw, nh, FilterType::Triangle)
-    } else {
-        img
-    };
-    let oriented = apply_orientation_dyn(sized, orientation);
+        img = img.resize_exact(nw, nh, FilterType::Triangle);
+    }
+    match icc_kind {
+        IccKind::None => {}
+        IccKind::Srgb => {
+            *icc_label_out = Some("sRGB".to_string());
+        }
+        IccKind::Convert(_) => {
+            if let Some(bytes) = icc_bytes {
+                *icc_label_out = apply_icc_to_srgb(&mut img, bytes);
+            }
+        }
+    }
+    let oriented = apply_orientation_dyn(img, orientation);
     let (bgra, disp_w, disp_h, has_alpha, _) = dynamic_to_bgra_capped(oriented, target_max_dim);
     let downscaled = disp_w < orig_w || disp_h < orig_h;
 
@@ -995,16 +1269,27 @@ fn decode_raster_single(
     ext: &str,
     orientation: u32,
     target_max_dim: u32,
+    icc_label_out: &mut Option<String>,
 ) -> Result<DecodedFramesResult> {
     let reader = open_image_reader(path, ext)?;
     let fmt_name = reader
         .format()
         .map(format_display_name)
         .unwrap_or_else(|| ext.to_ascii_uppercase());
-    let img = reader
-        .decode()
+    let mut dec = reader
+        .into_decoder()
+        .with_context(|| format!("图片解码器创建失败: {}", path.display()))?;
+    let icc = dec.icc_profile().ok().flatten();
+    let img = DynamicImage::from_decoder(dec)
         .with_context(|| format!("图片解码失败: {}", path.display()))?;
-    Ok(finalize_single_dynamic(img, fmt_name, orientation, target_max_dim))
+    Ok(finalize_single_dynamic(
+        img,
+        fmt_name,
+        orientation,
+        target_max_dim,
+        icc.as_deref(),
+        icc_label_out,
+    ))
 }
 
 fn decode_gif_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResult> {
@@ -1033,9 +1318,10 @@ fn decode_webp_frames(
     path: &Path,
     orientation: u32,
     target_max_dim: u32,
+    icc_label_out: &mut Option<String>,
 ) -> Result<DecodedFramesResult> {
     let file = fs::File::open(path)?;
-    let decoder = WebPDecoder::new(BufReader::with_capacity(128 * 1024, file))
+    let mut decoder = WebPDecoder::new(BufReader::with_capacity(128 * 1024, file))
         .with_context(|| format!("WebP 解码失败: {}", path.display()))?;
     if decoder.has_animation() {
         let mut frames_iter = decoder.into_frames();
@@ -1055,6 +1341,7 @@ fn decode_webp_frames(
             truncated,
         ));
     }
+    let icc = decoder.icc_profile().ok().flatten();
     let img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("WebP 静态图解码失败: {}", path.display()))?;
     Ok(finalize_single_dynamic(
@@ -1062,6 +1349,8 @@ fn decode_webp_frames(
         "WebP".to_string(),
         orientation,
         target_max_dim,
+        icc.as_deref(),
+        icc_label_out,
     ))
 }
 
@@ -1069,9 +1358,10 @@ fn decode_png_or_apng(
     path: &Path,
     orientation: u32,
     target_max_dim: u32,
+    icc_label_out: &mut Option<String>,
 ) -> Result<DecodedFramesResult> {
     let file = fs::File::open(path)?;
-    let decoder = PngDecoder::new(BufReader::with_capacity(128 * 1024, file))
+    let mut decoder = PngDecoder::new(BufReader::with_capacity(128 * 1024, file))
         .with_context(|| format!("PNG 解码失败: {}", path.display()))?;
     if decoder.is_apng().unwrap_or(false) {
         if let Ok(apng) = decoder.apng() {
@@ -1092,8 +1382,9 @@ fn decode_png_or_apng(
                 truncated,
             ));
         }
-        return decode_raster_single(path, "png", orientation, target_max_dim);
+        return decode_raster_single(path, "png", orientation, target_max_dim, icc_label_out);
     }
+    let icc = decoder.icc_profile().ok().flatten();
     let img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("PNG 解码失败: {}", path.display()))?;
     Ok(finalize_single_dynamic(
@@ -1101,6 +1392,8 @@ fn decode_png_or_apng(
         "PNG".to_string(),
         orientation,
         target_max_dim,
+        icc.as_deref(),
+        icc_label_out,
     ))
 }
 
@@ -1663,5 +1956,29 @@ mod tests {
         assert_eq!((webp_dec.width, webp_dec.height), (64, 48));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oriented_and_downsampled_4t_match_1t_all_orientations() {
+        let mut rgb = image::RgbImage::new(131, 97);
+        for (x, y, px) in rgb.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 3 + y) & 255) as u8,
+                ((x * 5 ^ y * 7) & 255) as u8,
+                ((y * 11 + x * 2) & 255) as u8,
+            ]);
+        }
+        for orient in [3u32, 6, 8] {
+            let a = rgb8_oriented_to_bgra8_threads(&rgb, orient, 1).unwrap();
+            let b = rgb8_oriented_to_bgra8_threads(&rgb, orient, 4).unwrap();
+            assert_eq!(a.dimensions(), b.dimensions(), "full orient={orient}");
+            assert_eq!(a.as_raw(), b.as_raw(), "full orient={orient}");
+        }
+        for orient in [1u32, 3, 6, 8] {
+            let a = rgb8_downsample_oriented_to_bgra8_threads(&rgb, orient, 64, 1).unwrap();
+            let b = rgb8_downsample_oriented_to_bgra8_threads(&rgb, orient, 64, 4).unwrap();
+            assert_eq!(a.dimensions(), b.dimensions(), "down orient={orient}");
+            assert_eq!(a.as_raw(), b.as_raw(), "down orient={orient}");
+        }
     }
 }

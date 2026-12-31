@@ -75,6 +75,7 @@ pub struct ImageMetadata {
     pub raw_is_preview: bool,
     pub raw_preview_dims: Option<(u32, u32)>,
     pub modified_text: String,
+    pub icc_profile_name: Option<String>,
     pub exif: Vec<(String, String)>,
     pub histogram: Option<Arc<ImageHistogram>>,
 }
@@ -118,10 +119,60 @@ pub fn read_exif_orientation(path: &Path) -> u32 {
         .unwrap_or(1)
 }
 
+/// Scans JPEG marker headers strictly up to `SOS` (`0xFF 0xDA`) and returns the `Exif\0\0`
+/// TIFF payload if present, avoiding scanning megabytes of entropy-coded scan data.
+fn extract_jpeg_exif_tiff_slice(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 2 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD7) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xE1 && payload.len() > 6 && &payload[..6] == b"Exif\0\0" {
+            return Some(&payload[6..]);
+        }
+        pos += seg_len;
+    }
+    None
+}
+
 /// Parses orientation, human-readable EXIF fields, and true sensor dimensions from an in-memory header slice.
 pub fn read_exif_summary_from_bytes(bytes: &[u8]) -> ExifSummary {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
+    let reader = exif::Reader::new();
+    let parsed = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let Some(tiff) = extract_jpeg_exif_tiff_slice(bytes) else {
+            return ExifSummary::default();
+        };
+        reader.read_raw(tiff.to_vec())
+    } else {
+        let mut cursor = std::io::Cursor::new(bytes);
+        reader.read_from_container(&mut cursor)
+    };
+    let Ok(exif) = parsed else {
         return ExifSummary::default();
     };
     parse_exif_summary_from_exif(&exif)

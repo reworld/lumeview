@@ -132,6 +132,49 @@ pub struct MpvOpenOptions {
     pub start_paused: bool,
 }
 
+/// Track category reported by `libmpv`'s `track-list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MpvTrackKind {
+    Audio,
+    Sub,
+}
+
+/// Audio or subtitle track entry queried dynamically from `libmpv`.
+#[derive(Debug, Clone)]
+pub struct MpvTrack {
+    pub id: i64,
+    pub kind: MpvTrackKind,
+    pub title: String,
+    pub lang: String,
+    pub selected: bool,
+    pub external: bool,
+}
+
+impl MpvTrack {
+    pub fn display_label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if !self.title.is_empty() {
+            parts.push(&self.title);
+        }
+        if !self.lang.is_empty() && !self.title.to_ascii_lowercase().contains(&self.lang.to_ascii_lowercase()) {
+            parts.push(&self.lang);
+        }
+        if parts.is_empty() {
+            if self.external {
+                format!("外挂 #{}", self.id)
+            } else {
+                format!("轨道 #{}", self.id)
+            }
+        } else {
+            let mut s = parts.join(" · ");
+            if self.external {
+                s.push_str(" (外挂)");
+            }
+            s
+        }
+    }
+}
+
 /// Live activation state for optional NVIDIA / `libplacebo` D3D11 enhancements.
 #[derive(Debug, Clone)]
 pub struct MpvEnhanceStatus {
@@ -304,6 +347,28 @@ impl MpvPlayer {
         true
     }
     pub fn set_volume(&mut self, _vol: u8) {}
+    pub fn list_tracks(&self) -> Vec<MpvTrack> {
+        Vec::new()
+    }
+    pub fn set_audio_track(&mut self, _aid: i64) -> bool {
+        false
+    }
+    pub fn set_sub_track(&mut self, _sid: Option<i64>) -> bool {
+        false
+    }
+    pub fn add_external_subtitle(&mut self, _path: &Path) -> Result<()> {
+        Err(anyhow!("当前平台不支持 libmpv 字幕"))
+    }
+    pub fn screenshot_lossless(&mut self, _out_path: &Path) -> Result<()> {
+        Err(anyhow!("当前平台不支持 libmpv 截帧"))
+    }
+    pub fn ab_loop_state(&self) -> (Option<f64>, Option<f64>) {
+        (None, None)
+    }
+    pub fn ab_loop_step(&mut self) -> String {
+        "当前平台不支持 A-B 循环".to_string()
+    }
+    pub fn ab_loop_clear(&mut self) {}
     pub fn set_hdr_hint_mode(&mut self, _mode: VideoHdrHintMode) -> bool {
         false
     }
@@ -1513,6 +1578,111 @@ mod win_mpv {
             self.set_prop_f64("volume", clamped as f64);
         }
 
+        pub fn list_tracks(&self) -> Vec<MpvTrack> {
+            let count = self.get_prop_i64("track-list/count").unwrap_or(0).clamp(0, 64);
+            let mut out = Vec::new();
+            for i in 0..count {
+                let Some(kind_str) = self.get_prop_str(&format!("track-list/{i}/type")) else {
+                    continue;
+                };
+                let kind = match kind_str.as_str() {
+                    "audio" => MpvTrackKind::Audio,
+                    "sub" => MpvTrackKind::Sub,
+                    _ => continue,
+                };
+                let Some(id) = self.get_prop_i64(&format!("track-list/{i}/id")) else {
+                    continue;
+                };
+                let title = self
+                    .get_prop_str(&format!("track-list/{i}/title"))
+                    .unwrap_or_default();
+                let lang = self
+                    .get_prop_str(&format!("track-list/{i}/lang"))
+                    .unwrap_or_default();
+                let selected = self
+                    .get_prop_flag(&format!("track-list/{i}/selected"))
+                    .unwrap_or(false);
+                let external = self
+                    .get_prop_flag(&format!("track-list/{i}/external"))
+                    .unwrap_or(false);
+                out.push(MpvTrack {
+                    id,
+                    kind,
+                    title,
+                    lang,
+                    selected,
+                    external,
+                });
+            }
+            out
+        }
+
+        pub fn set_audio_track(&mut self, aid: i64) -> bool {
+            self.set_prop_str_checked("aid", &aid.to_string())
+        }
+
+        pub fn set_sub_track(&mut self, sid: Option<i64>) -> bool {
+            match sid {
+                Some(id) => self.set_prop_str_checked("sid", &id.to_string()),
+                None => self.set_prop_str_checked("sid", "no"),
+            }
+        }
+
+        pub fn add_external_subtitle(&mut self, path: &Path) -> Result<()> {
+            let s = path.to_string_lossy();
+            self.command(&["sub-add", &s, "select"])
+        }
+
+        pub fn screenshot_lossless(&mut self, out_path: &Path) -> Result<()> {
+            // `video` mode captures the decoded video frame at native resolution without OSD.
+            let _ = self.set_prop_str_checked("screenshot-format", "png");
+            let s = out_path.to_string_lossy();
+            self.command(&["screenshot-to-file", &s, "video"])
+        }
+
+        pub fn ab_loop_state(&self) -> (Option<f64>, Option<f64>) {
+            let a = self.get_prop_f64("ab-loop-a").filter(|&v| v >= 0.0);
+            let b = self.get_prop_f64("ab-loop-b").filter(|&v| v >= 0.0);
+            (a, b)
+        }
+
+        pub fn ab_loop_step(&mut self) -> String {
+            let (a, b) = self.ab_loop_state();
+            let now = self
+                .get_prop_f64("time-pos")
+                .filter(|&v| v >= 0.0)
+                .unwrap_or_else(|| self.position.as_secs_f64());
+            match (a, b) {
+                (None, _) => {
+                    self.set_prop_f64("ab-loop-a", now);
+                    self.set_prop_str("ab-loop-b", "no");
+                    format!("A-B 循环起点已设为 {}", fmt_mm_ss(now))
+                }
+                (Some(start), None) => {
+                    let (lo, hi) = if now >= start + 0.1 {
+                        (start, now)
+                    } else if start >= now + 0.1 {
+                        (now, start)
+                    } else {
+                        self.ab_loop_clear();
+                        return "A-B 区间过短，已清除循环".to_string();
+                    };
+                    self.set_prop_f64("ab-loop-a", lo);
+                    self.set_prop_f64("ab-loop-b", hi);
+                    format!("A-B 循环已开启：{} – {}", fmt_mm_ss(lo), fmt_mm_ss(hi))
+                }
+                (Some(_), Some(_)) => {
+                    self.ab_loop_clear();
+                    "已清除 A-B 循环".to_string()
+                }
+            }
+        }
+
+        pub fn ab_loop_clear(&mut self) {
+            self.set_prop_str("ab-loop-a", "no");
+            self.set_prop_str("ab-loop-b", "no");
+        }
+
         /// Hot-updates `target-colorspace-hint-mode` (`target` vs `source`) without reloading.
         pub fn set_hdr_hint_mode(&mut self, mode: VideoHdrHintMode) -> bool {
             self.set_prop_str_checked("target-colorspace-hint-mode", mode.mpv_value())
@@ -1757,6 +1927,18 @@ mod win_mpv {
                 self.child_hwnd = 0;
             }
         }
+    }
+}
+
+fn fmt_mm_ss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 

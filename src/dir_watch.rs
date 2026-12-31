@@ -1,12 +1,13 @@
 //! Lightweight Win32 `ReadDirectoryChangesW` live folder watcher (zero extra crates).
 //!
-//! Uses a single dedicated OS thread parked in `WaitForMultipleObjects` at 0% CPU while a
-//! folder is open, waking immediately via `CancelIoEx` when the folder changes or on `Drop`.
+//! Spawns a single dedicated OS thread immediately without running `CreateFileW` or `join()`
+//! on the UI thread, so slow disks, network shares, or cloud folders can never stall startup
+//! or context-menu interactions.
 
 use crate::folder::is_supported_media;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Monitors a single directory (non-recursively) for added, removed, renamed, or modified
 /// supported media files, bumping `change_seq()` whenever a rescan is warranted.
@@ -14,8 +15,10 @@ pub struct DirWatcher {
     dir: PathBuf,
     change_seq: Arc<AtomicU64>,
     #[cfg(windows)]
-    stop_event: isize,
+    stopped: Arc<AtomicBool>,
     #[cfg(windows)]
+    stop_event: Arc<parking_lot::Mutex<isize>>,
+    #[cfg(all(windows, test))]
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -39,13 +42,22 @@ impl DirWatcher {
     pub fn change_seq(&self) -> u64 {
         self.change_seq.load(Ordering::Acquire)
     }
+
+    #[cfg(all(windows, test))]
+    fn stop_and_join(mut self) {
+        win::signal_stop(&self.stopped, &self.stop_event);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for DirWatcher {
     fn drop(&mut self) {
         #[cfg(windows)]
         {
-            win::stop_watcher(self.stop_event, self.worker.take());
+            // Signal cancellation non-blockingly so switching folders or exiting never freezes UI.
+            win::signal_stop(&self.stopped, &self.stop_event);
         }
     }
 }
@@ -105,12 +117,13 @@ pub(crate) fn notify_buffer_has_relevant_change(buf: &[u8]) -> bool {
 #[cfg(windows)]
 mod win {
     use super::{DirWatcher, notify_buffer_has_relevant_change};
+    use parking_lot::Mutex;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::ptr::null;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     type Handle = isize;
 
@@ -188,8 +201,53 @@ mod win {
     }
 
     pub fn start_watcher(dir: PathBuf) -> Option<DirWatcher> {
-        if !dir.is_dir() {
-            return None;
+        let change_seq = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(Mutex::new(0isize));
+
+        let seq_bg = Arc::clone(&change_seq);
+        let stopped_bg = Arc::clone(&stopped);
+        let stop_ev_bg = Arc::clone(&stop_event);
+        let dir_bg = dir.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("lumeview-dir-watch".into())
+            .spawn(move || {
+                init_and_watch(dir_bg, stopped_bg, stop_ev_bg, seq_bg);
+            })
+            .ok()?;
+
+        #[cfg(not(test))]
+        drop(worker);
+
+        Some(DirWatcher {
+            dir,
+            change_seq,
+            stopped,
+            stop_event,
+            #[cfg(test)]
+            worker: Some(worker),
+        })
+    }
+
+    pub fn signal_stop(stopped: &AtomicBool, stop_event: &Mutex<Handle>) {
+        stopped.store(true, Ordering::Release);
+        let guard = stop_event.lock();
+        if *guard != 0 {
+            unsafe {
+                let _ = SetEvent(*guard);
+            }
+        }
+    }
+
+    fn init_and_watch(
+        dir: PathBuf,
+        stopped: Arc<AtomicBool>,
+        stop_event_slot: Arc<Mutex<Handle>>,
+        seq: Arc<AtomicU64>,
+    ) {
+        if stopped.load(Ordering::Acquire) || !dir.is_dir() {
+            return;
         }
         let dir_w: Vec<u16> = OsStr::new(&dir)
             .encode_wide()
@@ -207,7 +265,7 @@ mod win {
             )
         };
         if dir_handle == INVALID_HANDLE_VALUE || dir_handle == 0 {
-            return None;
+            return;
         }
 
         let stop_event = unsafe { CreateEventW(null(), 1, 0, null()) };
@@ -215,7 +273,7 @@ mod win {
             unsafe {
                 CloseHandle(dir_handle);
             }
-            return None;
+            return;
         }
         let io_event = unsafe { CreateEventW(null(), 1, 0, null()) };
         if io_event == 0 {
@@ -223,59 +281,53 @@ mod win {
                 CloseHandle(stop_event);
                 CloseHandle(dir_handle);
             }
-            return None;
+            return;
         }
 
-        let change_seq = Arc::new(AtomicU64::new(0));
-        let seq_bg = Arc::clone(&change_seq);
-        let thread_res = std::thread::Builder::new()
-            .name("lumeview-dir-watch".into())
-            .spawn(move || {
-                watch_loop(dir_handle, stop_event, io_event, seq_bg);
-            });
-
-        match thread_res {
-            Ok(worker) => Some(DirWatcher {
-                dir,
-                change_seq,
-                stop_event,
-                worker: Some(worker),
-            }),
-            Err(_) => {
+        {
+            let mut slot = stop_event_slot.lock();
+            if stopped.load(Ordering::Acquire) {
+                drop(slot);
                 unsafe {
                     CloseHandle(io_event);
                     CloseHandle(stop_event);
                     CloseHandle(dir_handle);
                 }
-                None
+                return;
             }
+            *slot = stop_event;
+        }
+
+        watch_loop(dir_handle, stop_event, io_event, seq, &stopped);
+
+        // Clear slot under lock before closing `stop_event` so `signal_stop` never touches a closed handle.
+        let ev = {
+            let mut slot = stop_event_slot.lock();
+            std::mem::replace(&mut *slot, 0)
+        };
+        unsafe {
+            if ev != 0 {
+                CloseHandle(ev);
+            }
+            CloseHandle(io_event);
+            CloseHandle(dir_handle);
         }
     }
 
-    pub fn stop_watcher(stop_event: Handle, worker: Option<std::thread::JoinHandle<()>>) {
-        if stop_event != 0 {
-            unsafe {
-                let _ = SetEvent(stop_event);
-            }
-        }
-        if let Some(handle) = worker {
-            let _ = handle.join();
-        }
-        if stop_event != 0 {
-            unsafe {
-                let _ = CloseHandle(stop_event);
-            }
-        }
-    }
-
-    fn watch_loop(dir_handle: Handle, stop_event: Handle, io_event: Handle, seq: Arc<AtomicU64>) {
+    fn watch_loop(
+        dir_handle: Handle,
+        stop_event: Handle,
+        io_event: Handle,
+        seq: Arc<AtomicU64>,
+        stopped: &AtomicBool,
+    ) {
         // 16 KiB aligned buffer for `FILE_NOTIFY_INFORMATION` records.
         let mut buf = vec![0u32; 4096];
         let handles = [stop_event, io_event];
         let notify_filter =
             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-        loop {
+        while !stopped.load(Ordering::Acquire) {
             unsafe {
                 let _ = ResetEvent(io_event);
             }
@@ -309,7 +361,6 @@ mod win {
             let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
             match wait {
                 WAIT_OBJECT_0 => {
-                    // Cancel pending overlapped I/O and wait so the kernel releases `buf`/`overlapped`.
                     let mut drained: u32 = 0;
                     unsafe {
                         let _ = CancelIoEx(dir_handle, &mut overlapped);
@@ -323,7 +374,6 @@ mod win {
                         GetOverlappedResult(dir_handle, &mut overlapped, &mut bytes, 0)
                     };
                     if ok == 0 {
-                        // Folder removed / unmounted / access revoked.
                         break;
                     }
                     let byte_ptr = buf.as_ptr() as *const u8;
@@ -342,12 +392,6 @@ mod win {
                     break;
                 }
             }
-        }
-
-        // `stop_event` is closed by `stop_watcher` after joining this thread.
-        unsafe {
-            let _ = CloseHandle(io_event);
-            let _ = CloseHandle(dir_handle);
         }
     }
 }
@@ -421,8 +465,8 @@ mod tests {
         let watcher = DirWatcher::start(dir.clone()).expect("start DirWatcher");
         assert_eq!(watcher.change_seq(), 0);
 
-        // Give the background thread a brief moment to arm `ReadDirectoryChangesW`.
-        std::thread::sleep(Duration::from_millis(60));
+        // Give the background thread a brief moment to open the directory and arm I/O.
+        std::thread::sleep(Duration::from_millis(100));
         std::fs::write(dir.join("noise.crdownload"), b"partial").expect("write noise");
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(watcher.change_seq(), 0, "non-media noise must not bump seq");
@@ -435,10 +479,10 @@ mod tests {
         assert!(watcher.change_seq() >= 1, "media creation must bump seq");
 
         let drop_start = Instant::now();
-        drop(watcher);
+        watcher.stop_and_join();
         assert!(
             drop_start.elapsed() < Duration::from_secs(2),
-            "DirWatcher::drop must cancel I/O and join promptly"
+            "DirWatcher must cancel I/O and join promptly"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

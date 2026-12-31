@@ -22,7 +22,8 @@ use crate::folder::{
 use crate::file_assoc;
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
 use crate::mpv::{
-    MpvEnhanceStatus, MpvOpenOptions, MpvPlayer, extract_window_hwnd, find_libmpv,
+    MpvEnhanceStatus, MpvOpenOptions, MpvPlayer, MpvTrack, MpvTrackKind, extract_window_hwnd,
+    find_libmpv,
 };
 use crate::theme::Palette;
 use crate::updater::{
@@ -186,6 +187,48 @@ impl ActiveVideoPlayer {
         }
     }
 
+    pub fn list_tracks(&self) -> Vec<MpvTrack> {
+        match self {
+            Self::Mpv(p) => p.list_tracks(),
+            Self::Ffmpeg(_) => Vec::new(),
+        }
+    }
+
+    pub fn set_audio_track(&mut self, aid: i64) -> bool {
+        match self {
+            Self::Mpv(p) => p.set_audio_track(aid),
+            Self::Ffmpeg(_) => false,
+        }
+    }
+
+    pub fn set_sub_track(&mut self, sid: Option<i64>) -> bool {
+        match self {
+            Self::Mpv(p) => p.set_sub_track(sid),
+            Self::Ffmpeg(_) => false,
+        }
+    }
+
+    pub fn add_external_subtitle(&mut self, path: &Path) -> anyhow::Result<()> {
+        match self {
+            Self::Mpv(p) => p.add_external_subtitle(path),
+            Self::Ffmpeg(_) => Err(anyhow::anyhow!("当前处于 FFmpeg 兜底模式，请启用 libmpv 加载字幕")),
+        }
+    }
+
+    pub fn ab_loop_state(&self) -> (Option<f64>, Option<f64>) {
+        match self {
+            Self::Mpv(p) => p.ab_loop_state(),
+            Self::Ffmpeg(_) => (None, None),
+        }
+    }
+
+    pub fn ab_loop_step(&mut self) -> Option<String> {
+        match self {
+            Self::Mpv(p) => Some(p.ab_loop_step()),
+            Self::Ffmpeg(_) => None,
+        }
+    }
+
     pub fn enhance_status(&self) -> Option<&MpvEnhanceStatus> {
         match self {
             Self::Mpv(p) => Some(p.enhance_status()),
@@ -249,6 +292,11 @@ pub struct LumeView {
     /// Transformed GPU image when user rotates/flips.
     pub transformed_override: Option<(Arc<RenderImage>, u32, u32)>,
     pub transform: ViewTransform,
+    /// Toggleable mass-friendly diagnostic overlays (default all OFF; non-destructive).
+    pub diag: crate::color::DiagOptions,
+    pub diag_override: Option<(Arc<RenderImage>, u32, u32)>,
+    /// Lazily computed quality warning summary (only evaluated when Inspector or diagnostics open).
+    active_quality_note: Option<(PathBuf, u32, u32, Option<String>)>,
     pub load_error: Option<String>,
     pub loading_active: bool,
     pub loading_badge_visible: bool,
@@ -294,6 +342,7 @@ pub struct LumeView {
     pub show_sort_menu: bool,
     pub show_video_enhance_menu: bool,
     pub context_menu_pos: Option<(f32, f32)>,
+    pub context_menu_target: Option<PathBuf>,
     pub ctx_menu_expanded: bool,
     dir_watcher: Option<crate::dir_watch::DirWatcher>,
     dir_watch_seen_seq: u64,
@@ -461,6 +510,9 @@ impl LumeView {
             active_image: None,
             transformed_override: None,
             transform: ViewTransform::default(),
+            diag: crate::color::DiagOptions::default(),
+            diag_override: None,
+            active_quality_note: None,
             load_error: None,
             loading_active: false,
             loading_badge_visible: false,
@@ -506,6 +558,7 @@ impl LumeView {
             show_sort_menu: false,
             show_video_enhance_menu: false,
             context_menu_pos: None,
+            context_menu_target: None,
             ctx_menu_expanded: false,
             dir_watcher: None,
             dir_watch_seen_seq: 0,
@@ -812,6 +865,19 @@ impl LumeView {
             } else {
                 self.video_frame.clone()
             };
+        }
+        if let Some((dov, w, h)) = &self.diag_override {
+            if let Some(d) = &self.active_image {
+                if d.logical_width > 0 && d.logical_height > 0 {
+                    let (lw, lh) = if self.transform.quarter_turns % 2 == 1 {
+                        (d.logical_height, d.logical_width)
+                    } else {
+                        (d.logical_width, d.logical_height)
+                    };
+                    return Some((dov.clone(), lw, lh));
+                }
+            }
+            return Some((dov.clone(), *w, *h));
         }
         if let Some((ov, w, h)) = &self.transformed_override {
             if let Some(d) = &self.active_image {
@@ -1479,12 +1545,30 @@ impl LumeView {
         self.show_sort_menu = false;
         self.show_video_enhance_menu = false;
         self.ctx_menu_expanded = false;
+        self.context_menu_target = None;
+        self.context_menu_pos = Some(pos);
+        cx.notify();
+    }
+
+    pub fn open_context_menu_for_path(
+        &mut self,
+        path: PathBuf,
+        pos: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toolbar_overflow = false;
+        self.show_filter_overflow = false;
+        self.show_sort_menu = false;
+        self.show_video_enhance_menu = false;
+        self.ctx_menu_expanded = false;
+        self.context_menu_target = Some(path);
         self.context_menu_pos = Some(pos);
         cx.notify();
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
         self.ctx_menu_expanded = false;
+        self.context_menu_target = None;
         if self.context_menu_pos.take().is_some() {
             cx.notify();
         }
@@ -3721,6 +3805,9 @@ impl LumeView {
         if let Some((ov, _, _)) = self.transformed_override.take() {
             cx.drop_image(ov, Some(window));
         }
+        if let Some((dov, _, _)) = self.diag_override.take() {
+            cx.drop_image(dov, Some(window));
+        }
         self.transform.reset();
 
         if !self.config.lock_zoom {
@@ -3880,6 +3967,7 @@ impl LumeView {
                 self.loading_badge_visible = false;
                 self.loading_started_at = None;
                 self.active_image = Some(cached);
+                self.rebuild_diag_override(window, cx);
                 self.ensure_animation_loop(window, cx);
             } else {
                 self.active_image = None;
@@ -3931,12 +4019,12 @@ impl LumeView {
 
         if self.loading_active {
             // Give the active image 100% uncontended CPU/L3/RAM bandwidth first;
-            // prefetch will launch immediately once active_image finishes decoding.
+            // prefetch and neighbor thumbnails launch immediately once active_image finishes decoding.
             self.cache.clear_pending_prefetch();
         } else {
             self.schedule_prefetch(index, gen_id);
+            self.request_visible_thumbs(index);
         }
-        self.request_visible_thumbs(index);
         self.center_gallery_on(index);
         self.ensure_poll_loop(window, cx);
         self.update_window_title(window);
@@ -4102,9 +4190,11 @@ impl LumeView {
                                     this.load_error = None;
                                     this.active_image = Some(img);
                                     this.current_frame = 0;
+                                    this.rebuild_diag_override(window, cx);
                                     if let Some(cur_idx) = this.current_index {
                                         let g = this.cache.current_generation();
                                         this.schedule_prefetch(cur_idx, g);
+                                        this.request_visible_thumbs(cur_idx);
                                     }
                                     this.update_window_title(window);
                                     this.ensure_animation_loop(window, cx);
@@ -4133,6 +4223,8 @@ impl LumeView {
                                         this.active_image = Some(upgraded);
                                         if !this.transform.is_identity() {
                                             this.apply_transform_update(window, cx);
+                                        } else {
+                                            this.rebuild_diag_override(window, cx);
                                         }
                                     }
                                 }
@@ -5656,8 +5748,11 @@ impl LumeView {
         if event.button != MouseButton::Left {
             return;
         }
-        if event.click_count >= 2 {
+        if event.click_count == 2 {
             self.compare_reset_view(cx);
+            return;
+        }
+        if event.click_count > 2 {
             return;
         }
         if self.compare_view_mode == CompareViewMode::SplitWipe {
@@ -5902,8 +5997,230 @@ impl LumeView {
             let (new_img, w, h) = apply_view_transform(&base, self.transform);
             self.transformed_override = Some((new_img, w, h));
         }
+        self.rebuild_diag_override(window, cx);
         self.sampled_color = None;
         cx.notify();
+    }
+
+    pub fn active_quality_note(&mut self) -> Option<String> {
+        let path = self.current_entry()?.path.clone();
+        let active = self.active_image.as_ref()?;
+        if active.meta.is_animated {
+            return None;
+        }
+        let (w, h) = (active.width, active.height);
+        if let Some((ref cp, cw, ch, ref cached)) = self.active_quality_note {
+            if cp == &path && cw == w && ch == h {
+                return cached.clone();
+            }
+        }
+        let note = active.render_image.as_bytes(0).and_then(|bytes| {
+            crate::color::analyze_quality_note(bytes, w, h, active.meta.raw_is_preview)
+        });
+        self.active_quality_note = Some((path, w, h, note.clone()));
+        note
+    }
+
+    pub fn rebuild_diag_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((old, _, _)) = self.diag_override.take() {
+            cx.drop_image(old, Some(window));
+        }
+        if !self.diag.is_any() || self.is_active_video() {
+            return;
+        }
+        let (src_img, w, h) = if let Some((ov, w, h)) = &self.transformed_override {
+            (ov.clone(), *w, *h)
+        } else if let Some(d) = &self.active_image {
+            (d.render_image.clone(), d.width, d.height)
+        } else {
+            return;
+        };
+        if let Some(bytes) = src_img.as_bytes(0) {
+            if let Some(ov) = crate::color::render_diagnostic_frame(bytes, w, h, self.diag) {
+                self.diag_override = Some((ov, w, h));
+            }
+        }
+    }
+
+    pub fn toggle_diag_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diag.exposure_warning = !self.diag.exposure_warning;
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.diag.exposure_warning {
+                "已开启曝光预警（红=过曝 · 蓝=死黑）"
+            } else {
+                "已关闭曝光预警"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_diag_focus_peaking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diag.focus_peaking = !self.diag.focus_peaking;
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.diag.focus_peaking {
+                "已开启对焦峰值（绿边=清晰合焦区）"
+            } else {
+                "已关闭对焦峰值"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_diag_shadow_boost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diag.shadow_boost = !self.diag.shadow_boost;
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.diag.shadow_boost {
+                "已开启暗部临时提亮（仅预览，不改原图）"
+            } else {
+                "已关闭暗部临时提亮"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn video_tracks(&self) -> (Vec<MpvTrack>, Vec<MpvTrack>) {
+        let Some(player) = &self.active_video else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut audio = Vec::new();
+        let mut subs = Vec::new();
+        for t in player.list_tracks() {
+            match t.kind {
+                MpvTrackKind::Audio => audio.push(t),
+                MpvTrackKind::Sub => subs.push(t),
+            }
+        }
+        (audio, subs)
+    }
+
+    pub fn video_set_audio_track(&mut self, aid: i64, cx: &mut Context<Self>) {
+        if let Some(player) = self.active_video.as_mut() {
+            if player.set_audio_track(aid) {
+                self.show_toast(format!("已切换音轨 #{aid}"), cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_set_sub_track(&mut self, sid: Option<i64>, cx: &mut Context<Self>) {
+        if let Some(player) = self.active_video.as_mut() {
+            if player.set_sub_track(sid) {
+                let msg = match sid {
+                    Some(id) => format!("已切换字幕 #{id}"),
+                    None => "已关闭字幕".to_string(),
+                };
+                self.show_toast(msg, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn video_open_subtitle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active_mpv() {
+            self.show_toast("请先启用 libmpv 引擎以加载字幕", cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择外挂字幕文件 (.srt / .ass / .vtt)".into()),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(sub_path) = paths.into_iter().next() {
+                    let _ = weak_win.update(cx, |_, _window, cx| {
+                        let _ = this.update(cx, |t, cx| {
+                            if let Some(player) = t.active_video.as_mut() {
+                                match player.add_external_subtitle(&sub_path) {
+                                    Ok(()) => {
+                                        let name = sub_path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        t.show_toast(format!("已加载字幕: {name}"), cx);
+                                    }
+                                    Err(e) => t.show_toast(format!("字幕加载失败: {e}"), cx),
+                                }
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn video_ab_loop_step(&mut self, cx: &mut Context<Self>) {
+        let Some(player) = self.active_video.as_mut() else {
+            return;
+        };
+        if let Some(msg) = player.ab_loop_step() {
+            self.show_toast(msg, cx);
+            cx.notify();
+        } else {
+            self.show_toast("当前处于 FFmpeg 兜底模式，A-B 循环需使用 libmpv", cx);
+        }
+    }
+
+    pub fn video_screenshot_lossless(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.current_entry() else {
+            return;
+        };
+        if !self.is_active_video() {
+            return;
+        }
+        let stem = entry
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video")
+            .to_string();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let parent_dir = entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::temp_dir());
+        let mut out_path = parent_dir.join(format!("{stem}_shot_{ts}.png"));
+        let mut suffix = 1u32;
+        while out_path.exists() && suffix < 100 {
+            out_path = parent_dir.join(format!("{stem}_shot_{ts}_{suffix}.png"));
+            suffix += 1;
+        }
+
+        let res = if let Some(ActiveVideoPlayer::Mpv(mpv)) = self.active_video.as_mut() {
+            mpv.screenshot_lossless(&out_path)
+        } else if let Some((frame, _, _)) = self.video_frame.clone() {
+            save_frame_to_path(&frame, 0, &out_path)
+        } else {
+            Err(anyhow::anyhow!("暂无可截取的视频画面"))
+        };
+
+        match res {
+            Ok(()) => {
+                let name = out_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.show_toast(format!("已无损截帧: {name}"), cx);
+            }
+            Err(e) => {
+                self.show_toast(format!("截帧失败: {e}"), cx);
+            }
+        }
     }
 
     pub fn rotate_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6209,18 +6526,26 @@ impl LumeView {
     }
 
     pub fn copy_path_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.current_entry() else {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
             return;
         };
-        let text = entry.path.to_string_lossy().into_owned();
+        self.copy_path_str(&path, cx);
+    }
+
+    pub fn copy_path_str(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let text = path.to_string_lossy().into_owned();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.show_toast("路径已复制", cx);
     }
 
     pub fn reveal_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(entry) = self.current_entry() {
-            cx.reveal_path(&entry.path);
+        if let Some(path) = self.current_entry().map(|e| e.path.clone()) {
+            self.reveal_path(&path, cx);
         }
+    }
+
+    pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        cx.reveal_path(path);
     }
 
     /// Launches the native Windows "Open With" dialog for the active media file on a
@@ -6229,6 +6554,10 @@ impl LumeView {
         let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
             return;
         };
+        self.open_with_path(path, cx);
+    }
+
+    pub fn open_with_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -6277,11 +6606,18 @@ impl LumeView {
     }
 
     pub fn delete_current_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current_index.and_then(|i| self.entries.get(i)).map(|e| e.path.clone()) else {
+            return;
+        };
+        self.delete_path_to_trash(&path, window, cx);
+    }
+
+    pub fn delete_path_to_trash(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if self.compare_active {
             self.show_toast("对比模式下请先退出对比 (C) 再删除文件", cx);
             return;
         }
-        let Some(idx) = self.current_index else {
+        let Some(idx) = self.entries.iter().position(|e| e.path.as_path() == target) else {
             return;
         };
         let path = self.entries[idx].path.clone();
@@ -6542,8 +6878,20 @@ impl LumeView {
                 self.gallery_select_all(cx);
                 return;
             }
+            "s" if ctrl && alt && !shift => {
+                if self.active_video.is_some() {
+                    self.video_screenshot_lossless(cx);
+                }
+                return;
+            }
             "s" if ctrl && !shift && !alt => {
                 self.save_as_dialog(window, cx);
+                return;
+            }
+            "l" if ctrl && !shift && !alt => {
+                if self.active_video.is_some() {
+                    self.video_ab_loop_step(cx);
+                }
                 return;
             }
             "c" if ctrl && shift && !alt => {
@@ -6769,7 +7117,9 @@ impl LumeView {
 
         if event.click_count >= 2 {
             self.swipe_start_pos = None;
-            self.toggle_fit_actual(Some((vx, vy)), cx);
+            if event.click_count % 2 == 0 {
+                self.toggle_fit_actual(Some((vx, vy)), cx);
+            }
             return;
         }
 
