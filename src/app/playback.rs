@@ -560,9 +560,18 @@ impl LumeView {
                                 .is_some_and(|d| d.is_progressive_proxy)
                         {
                             // Seamless Stage-2 upgrade: swap screen-res proxy for full native resolution in-place.
+                            // Never let a cached camera-JPEG RAW preview overwrite an active True RAW sensor decode.
+                            let active_is_true_raw = this
+                                .active_image
+                                .as_ref()
+                                .is_some_and(|d| !d.meta.raw_is_preview)
+                                && active_path
+                                    .as_deref()
+                                    .is_some_and(crate::folder::is_supported_raw);
                             if let Some(p) = &active_path
                                 && let Some(upgraded) = this.cache.get(p)
                                 && !upgraded.is_progressive_proxy
+                                && !(active_is_true_raw && upgraded.meta.raw_is_preview)
                             {
                                 this.active_image = Some(upgraded);
                                 if !this.transform.is_identity() {

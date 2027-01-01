@@ -357,7 +357,7 @@ pub fn decode_raw_sensor_image(path: &Path, max_dim: Option<u32>) -> Result<Deco
         logical_width,
         logical_height,
         byte_size,
-        is_progressive_proxy: raw.downscaled,
+        is_progressive_proxy: raw.downscaled && max_dim.is_some_and(|m| m < MAX_DISPLAY_DIM),
         meta: ImageMetadata {
             format_name: raw.format_name,
             orig_width: orig_w,

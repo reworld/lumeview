@@ -934,6 +934,13 @@ impl LumeView {
         if !active.is_progressive_proxy {
             return;
         }
+        if !active.meta.raw_is_preview
+            && self
+                .current_entry()
+                .is_some_and(|e| crate::folder::is_supported_raw(&e.path))
+        {
+            return;
+        }
         let drawn_phys_w = self.last_rect.2 * self.device_scale;
         let drawn_phys_h = self.last_rect.3 * self.device_scale;
         let (tex_w, tex_h) = if self.transform.quarter_turns % 2 == 1 {

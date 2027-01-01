@@ -902,10 +902,9 @@ impl LumeView {
                 .as_ref()
                 .is_some_and(|d| !d.meta.raw_is_preview);
         let needs_full_decode = self.active_video.is_none()
-            && self
-                .active_image
-                .as_ref()
-                .is_some_and(|d| d.is_progressive_proxy);
+            && self.active_image.as_ref().is_some_and(|d| {
+                d.is_progressive_proxy || (is_true_raw && d.meta.downscaled_for_gpu)
+            });
         let transform = self.transform;
         let active_lut = if self.is_lut_effect_active() {
             self.active_lut.clone()

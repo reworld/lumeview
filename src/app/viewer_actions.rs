@@ -1053,7 +1053,7 @@ impl LumeView {
                 .background_executor()
                 .spawn(async move {
                     if target_true_raw {
-                        crate::decoder::decode_raw_sensor_image(&path, Some(4096))
+                        crate::decoder::decode_raw_sensor_image(&path, Some(MAX_DISPLAY_DIM))
                             .map(|img| (path, img))
                             .map_err(|e| format!("{e:#}"))
                     } else {
@@ -1857,6 +1857,13 @@ impl LumeView {
             return;
         };
         let src_path = self.current_entry().map(|e| e.path.clone());
+        let is_true_raw = src_path
+            .as_deref()
+            .is_some_and(crate::folder::is_supported_raw)
+            && self
+                .active_image
+                .as_ref()
+                .is_some_and(|d| !d.meta.raw_is_preview);
         let needs_full_decode = self.active_video.is_none()
             && self
                 .active_image
@@ -1870,7 +1877,12 @@ impl LumeView {
                 .spawn(async move {
                     let target_img = if needs_full_decode {
                         if let Some(path) = src_path {
-                            let full = decode_full(&path).map_err(|e| format!("{e:#}"))?;
+                            let full = if is_true_raw {
+                                crate::decoder::decode_raw_sensor_image(&path, None)
+                                    .map_err(|e| format!("{e:#}"))?
+                            } else {
+                                decode_full(&path).map_err(|e| format!("{e:#}"))?
+                            };
                             if transform.is_identity() {
                                 full.render_image
                             } else {

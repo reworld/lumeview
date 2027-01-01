@@ -222,9 +222,10 @@ pub fn decode_raw_sensor(path: &Path, max_dim: Option<u32>) -> Result<DecodedRaw
     let raw = flashraw::FlashRaw::open(bytes)
         .map_err(|e| anyhow!("FlashRaw 无法解析 {ext} 文件: {e}"))?;
     let mut opts = flashraw::DecodeOptions::new(flashraw::OutputFormat::Rgba8);
+    opts.demosaic = flashraw::Demosaic::EdgeAware;
     opts.highlights = flashraw::Highlights::Blend;
     opts.tone = flashraw::Tone::Standard;
-    opts.chroma_noise_reduction = 0.35;
+    opts.chroma_noise_reduction = 0.15;
     let frame = raw
         .decode(opts)
         .map_err(|e| anyhow!("FlashRaw 传感器解码失败 ({ext}): {e}"))?;
@@ -237,6 +238,9 @@ pub fn decode_raw_sensor(path: &Path, max_dim: Option<u32>) -> Result<DecodedRaw
     for px in bgra_vec.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
+    // Gentle luminance-only capture sharpening to compensate for Bayer/OLPF softness
+    // without introducing color fringing or halos.
+    apply_raw_capture_sharpen(&mut bgra_vec, orig_w as usize, orig_h as usize);
     let mut bgra = RgbaImage::from_raw(orig_w, orig_h, bgra_vec)
         .ok_or_else(|| anyhow!("FlashRaw 像素尺寸与缓冲大小不匹配"))?;
     let mut downscaled = false;
@@ -244,7 +248,7 @@ pub fn decode_raw_sensor(path: &Path, max_dim: Option<u32>) -> Result<DecodedRaw
         && orig_w.max(orig_h) > limit
     {
         let (nw, nh) = crate::decoder::cap_dims_preserve_aspect(orig_w, orig_h, limit);
-        bgra = image::imageops::resize(&bgra, nw, nh, image::imageops::FilterType::Triangle);
+        bgra = image::imageops::resize(&bgra, nw, nh, image::imageops::FilterType::CatmullRom);
         downscaled = true;
     }
     let (w, h) = bgra.dimensions();
@@ -262,6 +266,45 @@ pub fn decode_raw_sensor(path: &Path, max_dim: Option<u32>) -> Result<DecodedRaw
         },
         is_embedded_preview: false,
     })
+}
+
+/// Subtle luminance-only 3x3 unsharp mask for freshly demosaiced sensor RAW frames.
+/// Compensates for optical low-pass filter / Bayer interpolation softness while keeping
+/// flat regions noise-free via a small threshold.
+fn apply_raw_capture_sharpen(bgra: &mut [u8], w: usize, h: usize) {
+    if w < 3 || h < 3 || bgra.len() < w * h * 4 {
+        return;
+    }
+    let mut luma = vec![0.0f32; w * h];
+    for (i, px) in bgra.as_chunks::<4>().0.iter().take(w * h).enumerate() {
+        luma[i] = 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+    }
+    const AMOUNT: f32 = 0.32;
+    const THRESHOLD: f32 = 1.2;
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let idx = row + x;
+            let blur = (luma[idx - w - 1]
+                + 2.0 * luma[idx - w]
+                + luma[idx - w + 1]
+                + 2.0 * luma[idx - 1]
+                + 4.0 * luma[idx]
+                + 2.0 * luma[idx + 1]
+                + luma[idx + w - 1]
+                + 2.0 * luma[idx + w]
+                + luma[idx + w + 1])
+                * (1.0 / 16.0);
+            let diff = luma[idx] - blur;
+            if diff.abs() > THRESHOLD {
+                let delta = diff * AMOUNT;
+                let p = idx * 4;
+                bgra[p] = (bgra[p] as f32 + delta).clamp(0.0, 255.0) as u8;
+                bgra[p + 1] = (bgra[p + 1] as f32 + delta).clamp(0.0, 255.0) as u8;
+                bgra[p + 2] = (bgra[p + 2] as f32 + delta).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 /// Fast aspect-fit thumbnail extracted from the most appropriate embedded JPEG preview.
