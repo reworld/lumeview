@@ -128,7 +128,11 @@ pub fn decode_raw_full_with_orientation(
                 orig_width: orig_w,
                 orig_height: orig_h,
                 downscaled,
-                format_name: format!("RAW ({ext}) · 机内预览"),
+                format_name: if crate::i18n::is_en() {
+                    format!("RAW ({ext}) · Preview")
+                } else {
+                    format!("RAW ({ext}) · 机内预览")
+                },
                 is_embedded_preview: true,
             });
         }
@@ -161,7 +165,11 @@ pub fn decode_raw_full_with_orientation(
                     orig_width: orig_w,
                     orig_height: orig_h,
                     downscaled,
-                    format_name: format!("RAW ({ext}) · 机内预览"),
+                    format_name: if crate::i18n::is_en() {
+                        format!("RAW ({ext}) · Preview")
+                    } else {
+                        format!("RAW ({ext}) · 机内预览")
+                    },
                     is_embedded_preview: true,
                 });
             }
@@ -187,7 +195,14 @@ pub fn decode_raw_full_with_orientation(
     }
 
     Err(anyhow!(
-        "无法从 {ext} 文件中提取预览图（可能是暂不支持的压缩 RAW 或文件已损坏）"
+        "{}",
+        if crate::i18n::is_en() {
+            format!(
+                "Could not extract preview from {ext} (unsupported compressed RAW or corrupted file)"
+            )
+        } else {
+            format!("无法从 {ext} 文件中提取预览图（可能是暂不支持的压缩 RAW 或文件已损坏）")
+        }
     ))
 }
 

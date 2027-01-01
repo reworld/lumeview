@@ -254,7 +254,14 @@ impl LumeView {
         } else {
             String::new()
         };
-        self.show_toast(format!("阅读模式: {}{dir_hint}", mode.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Reading mode: {}{dir_hint}", mode.label())
+            } else {
+                format!("阅读模式: {}{dir_hint}", mode.label())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -264,7 +271,16 @@ impl LumeView {
 
     pub fn single_only_toast(&mut self, feature: &str, cx: &mut Context<Self>) {
         if self.compare_active {
-            self.show_toast(format!("{feature}仅在单页模式下可用，请先退出对比模式"), cx);
+            self.show_toast(
+                if is_en() {
+                    format!(
+                        "{feature} is only available in Single Page mode; exit Compare mode first"
+                    )
+                } else {
+                    format!("{feature}仅在单页模式下可用，请先退出对比模式")
+                },
+                cx,
+            );
         } else {
             let key = crate::app::keymap::effective_chord(
                 crate::app::keymap::AppAction::CycleReadingMode,
@@ -272,7 +288,11 @@ impl LumeView {
             )
             .format_label();
             self.show_toast(
-                format!("{feature}仅在单页模式下可用，请通过顶部模式菜单或 {key} 切回单页"),
+                if is_en() {
+                    format!("{feature} is only available in Single Page mode; use the top mode menu or {key} to return")
+                } else {
+                    format!("{feature}仅在单页模式下可用，请通过顶部模式菜单或 {key} 切回单页")
+                },
                 cx,
             );
         }
@@ -435,7 +455,13 @@ impl LumeView {
         {
             let mode_name = self.config.reading_mode.label();
             self.show_toast(
-                format!("{mode_name}模式为纵向浏览，不支持切换左右翻页方向"),
+                if is_en() {
+                    format!(
+                        "{mode_name} mode scrolls vertically and does not use LTR/RTL direction"
+                    )
+                } else {
+                    format!("{mode_name}模式为纵向浏览，不支持切换左右翻页方向")
+                },
                 cx,
             );
             return;
@@ -443,7 +469,14 @@ impl LumeView {
         self.config.reading_direction = self.config.reading_direction.toggle();
         self.config.save();
         self.show_toast(
-            format!("翻页方向: {}", self.config.reading_direction.short_label()),
+            if is_en() {
+                format!(
+                    "Reading direction: {}",
+                    self.config.reading_direction.short_label()
+                )
+            } else {
+                format!("翻页方向: {}", self.config.reading_direction.short_label())
+            },
             cx,
         );
         cx.notify();
@@ -453,7 +486,13 @@ impl LumeView {
         if self.is_reader_multi_mode()
             && self.config.reading_mode != crate::reader_mode::ReadingMode::DoublePage
         {
-            self.show_toast("封面单页对齐仅在双页对开模式下生效", cx);
+            self.show_toast(
+                tr(
+                    "封面单页对齐仅在双页对开模式下生效",
+                    "Single cover page only applies in Two-Page Spread mode",
+                ),
+                cx,
+            );
             return;
         }
         self.config.reader_cover_single = !self.config.reader_cover_single;
@@ -461,9 +500,9 @@ impl LumeView {
         self.reader_prefetch_active(None, cx);
         self.show_toast(
             if self.config.reader_cover_single {
-                "双页封面单页对齐: 开启"
+                tr("双页封面单页对齐: 开启", "Single cover page: On")
             } else {
-                "双页封面单页对齐: 关闭"
+                tr("双页封面单页对齐: 关闭", "Single cover page: Off")
             },
             cx,
         );
@@ -476,9 +515,9 @@ impl LumeView {
         self.reader_prefetch_active(None, cx);
         self.show_toast(
             if self.config.reader_wide_solo {
-                "横向跨页宽图自动独占: 开启"
+                tr("横向跨页宽图自动独占: 开启", "Wide spreads solo: On")
             } else {
-                "横向跨页宽图自动独占: 关闭"
+                tr("横向跨页宽图自动独占: 关闭", "Wide spreads solo: Off")
             },
             cx,
         );
@@ -515,9 +554,9 @@ impl LumeView {
         self.anim_playing = !self.anim_playing;
         if self.anim_playing {
             self.ensure_animation_loop(window, cx);
-            self.show_toast("播放动画", cx);
+            self.show_toast(tr("播放动画", "Playing animation"), cx);
         } else {
-            self.show_toast("已暂停动画", cx);
+            self.show_toast(tr("已暂停动画", "Animation paused"), cx);
         }
         cx.notify();
     }
@@ -582,16 +621,19 @@ impl LumeView {
 
     pub fn toggle_diag_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("曝光预警", cx);
+            self.single_only_toast(tr("曝光预警", "Exposure Warning"), cx);
             return;
         }
         self.diag.exposure_warning = !self.diag.exposure_warning;
         self.rebuild_diag_override(window, cx);
         self.show_toast(
             if self.diag.exposure_warning {
-                "已开启曝光预警（红=过曝 · 蓝=死黑）"
+                tr(
+                    "已开启曝光预警（红=过曝 · 蓝=死黑）",
+                    "Exposure Warning: On (Red = blown · Blue = crushed)",
+                )
             } else {
-                "已关闭曝光预警"
+                tr("已关闭曝光预警", "Exposure Warning: Off")
             },
             cx,
         );
@@ -600,16 +642,19 @@ impl LumeView {
 
     pub fn toggle_diag_focus_peaking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("对焦峰值", cx);
+            self.single_only_toast(tr("对焦峰值", "Focus Peaking"), cx);
             return;
         }
         self.diag.focus_peaking = !self.diag.focus_peaking;
         self.rebuild_diag_override(window, cx);
         self.show_toast(
             if self.diag.focus_peaking {
-                "已开启对焦峰值（绿边=清晰合焦区）"
+                tr(
+                    "已开启对焦峰值（绿边=清晰合焦区）",
+                    "Focus Peaking: On (Green = sharp edges)",
+                )
             } else {
-                "已关闭对焦峰值"
+                tr("已关闭对焦峰值", "Focus Peaking: Off")
             },
             cx,
         );
@@ -618,16 +663,19 @@ impl LumeView {
 
     pub fn toggle_diag_shadow_boost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("暗部提亮", cx);
+            self.single_only_toast(tr("暗部提亮", "Shadow Boost"), cx);
             return;
         }
         self.diag.shadow_boost = !self.diag.shadow_boost;
         self.rebuild_diag_override(window, cx);
         self.show_toast(
             if self.diag.shadow_boost {
-                "已开启暗部临时提亮（仅预览，不改原图）"
+                tr(
+                    "已开启暗部临时提亮（仅预览，不改原图）",
+                    "Shadow Boost: On (preview only)",
+                )
             } else {
-                "已关闭暗部临时提亮"
+                tr("已关闭暗部临时提亮", "Shadow Boost: Off")
             },
             cx,
         );
@@ -652,7 +700,14 @@ impl LumeView {
     pub fn video_set_audio_track(&mut self, aid: i64, cx: &mut Context<Self>) {
         if let Some(player) = self.active_video.as_mut() {
             if player.set_audio_track(aid) {
-                self.show_toast(format!("已切换音轨 #{aid}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Switched to audio track #{aid}")
+                    } else {
+                        format!("已切换音轨 #{aid}")
+                    },
+                    cx,
+                );
             }
             cx.notify();
         }
@@ -662,8 +717,14 @@ impl LumeView {
         if let Some(player) = self.active_video.as_mut() {
             if player.set_sub_track(sid) {
                 let msg = match sid {
-                    Some(id) => format!("已切换字幕 #{id}"),
-                    None => "已关闭字幕".to_string(),
+                    Some(id) => {
+                        if is_en() {
+                            format!("Switched to subtitle #{id}")
+                        } else {
+                            format!("已切换字幕 #{id}")
+                        }
+                    }
+                    None => tr("已关闭字幕", "Subtitles off").to_string(),
                 };
                 self.show_toast(msg, cx);
             }
@@ -673,14 +734,26 @@ impl LumeView {
 
     pub fn video_open_subtitle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_active_mpv() {
-            self.show_toast("请先启用 libmpv 引擎以加载字幕", cx);
+            self.show_toast(
+                tr(
+                    "请先启用 libmpv 引擎以加载字幕",
+                    "Enable libmpv to load subtitles",
+                ),
+                cx,
+            );
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择外挂字幕文件 (.srt / .ass / .vtt)".into()),
+            prompt: Some(
+                tr(
+                    "选择外挂字幕文件 (.srt / .ass / .vtt)",
+                    "Select Subtitle File (.srt / .ass / .vtt)",
+                )
+                .into(),
+            ),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -696,9 +769,23 @@ impl LumeView {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_default();
-                                    t.show_toast(format!("已加载字幕: {name}"), cx);
+                                    t.show_toast(
+                                        if is_en() {
+                                            format!("Loaded subtitle: {name}")
+                                        } else {
+                                            format!("已加载字幕: {name}")
+                                        },
+                                        cx,
+                                    );
                                 }
-                                Err(e) => t.show_toast(format!("字幕加载失败: {e}"), cx),
+                                Err(e) => t.show_toast(
+                                    if is_en() {
+                                        format!("Failed to load subtitle: {e}")
+                                    } else {
+                                        format!("字幕加载失败: {e}")
+                                    },
+                                    cx,
+                                ),
                             }
                             cx.notify();
                         }
@@ -717,7 +804,13 @@ impl LumeView {
             self.show_toast(msg, cx);
             cx.notify();
         } else {
-            self.show_toast("当前处于 FFmpeg 兜底模式，A-B 循环需使用 libmpv", cx);
+            self.show_toast(
+                tr(
+                    "当前处于 FFmpeg 兜底模式，A-B 循环需使用 libmpv",
+                    "Currently in FFmpeg fallback; A-B loop requires libmpv",
+                ),
+                cx,
+            );
         }
     }
 
@@ -756,7 +849,13 @@ impl LumeView {
         } else if let Some((frame, _, _)) = self.video_frame.clone() {
             save_frame_to_path(&frame, 0, &out_path)
         } else {
-            Err(anyhow::anyhow!("暂无可截取的视频画面"))
+            Err(anyhow::anyhow!(
+                "{}",
+                tr(
+                    "暂无可截取的视频画面",
+                    "No video frame available to capture"
+                )
+            ))
         };
 
         match res {
@@ -765,74 +864,96 @@ impl LumeView {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.show_toast(format!("已无损截帧: {name}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Saved screenshot: {name}")
+                    } else {
+                        format!("已无损截帧: {name}")
+                    },
+                    cx,
+                );
             }
             Err(e) => {
-                self.show_toast(format!("截帧失败: {e}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Screenshot failed: {e}")
+                    } else {
+                        format!("截帧失败: {e}")
+                    },
+                    cx,
+                );
             }
         }
     }
 
     pub fn rotate_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("旋转与翻转", cx);
+            self.single_only_toast(tr("旋转与翻转", "Rotate & Flip"), cx);
             return;
         }
         if self.active_image.is_none() {
-            self.show_toast("当前没有可旋转的图片", cx);
+            self.show_toast(tr("当前没有可旋转的图片", "No image to rotate"), cx);
             return;
         }
         self.transform.rotate_cw();
         self.apply_transform_update(window, cx);
         self.show_toast(
-            format!("顺时针旋转 → {}°", self.transform.quarter_turns * 90),
+            if is_en() {
+                format!("Rotated CW → {}°", self.transform.quarter_turns * 90)
+            } else {
+                format!("顺时针旋转 → {}°", self.transform.quarter_turns * 90)
+            },
             cx,
         );
     }
 
     pub fn rotate_ccw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("旋转与翻转", cx);
+            self.single_only_toast(tr("旋转与翻转", "Rotate & Flip"), cx);
             return;
         }
         if self.active_image.is_none() {
-            self.show_toast("当前没有可旋转的图片", cx);
+            self.show_toast(tr("当前没有可旋转的图片", "No image to rotate"), cx);
             return;
         }
         self.transform.rotate_ccw();
         self.apply_transform_update(window, cx);
         self.show_toast(
-            format!("逆时针旋转 → {}°", self.transform.quarter_turns * 90),
+            if is_en() {
+                format!("Rotated CCW → {}°", self.transform.quarter_turns * 90)
+            } else {
+                format!("逆时针旋转 → {}°", self.transform.quarter_turns * 90)
+            },
             cx,
         );
     }
 
     pub fn flip_h(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("旋转与翻转", cx);
+            self.single_only_toast(tr("旋转与翻转", "Rotate & Flip"), cx);
             return;
         }
         if self.active_image.is_none() {
-            self.show_toast("当前没有可翻转的图片", cx);
+            self.show_toast(tr("当前没有可翻转的图片", "No image to flip"), cx);
             return;
         }
         self.transform.flip_h = !self.transform.flip_h;
         self.apply_transform_update(window, cx);
-        self.show_toast("水平翻转", cx);
+        self.show_toast(tr("水平翻转", "Flipped horizontally"), cx);
     }
 
     pub fn flip_v(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("旋转与翻转", cx);
+            self.single_only_toast(tr("旋转与翻转", "Rotate & Flip"), cx);
             return;
         }
         if self.active_image.is_none() {
-            self.show_toast("当前没有可翻转的图片", cx);
+            self.show_toast(tr("当前没有可翻转的图片", "No image to flip"), cx);
             return;
         }
         self.transform.flip_v = !self.transform.flip_v;
         self.apply_transform_update(window, cx);
-        self.show_toast("垂直翻转", cx);
+        self.show_toast(tr("垂直翻转", "Flipped vertically"), cx);
     }
 
     pub fn set_zoom_mode(&mut self, mode: ZoomMode, cx: &mut Context<Self>) {
@@ -902,7 +1023,7 @@ impl LumeView {
             || (self.viewport.mode == ZoomMode::Manual && self.viewport.scale >= 0.98);
         if is_zoomed_in {
             self.set_zoom_mode(ZoomMode::AutoFit, cx);
-            self.show_zoom_hud("适应窗口", cx);
+            self.show_zoom_hud(tr("适应窗口", "Fit Window"), cx);
             return;
         }
 
@@ -933,7 +1054,7 @@ impl LumeView {
         );
         self.show_zoom_hud(
             if (target_scale - 1.0).abs() < 0.01 {
-                "100% · 原始大小"
+                tr("100% · 原始大小", "100% · Actual Size")
             } else {
                 "200%"
             },
@@ -943,16 +1064,16 @@ impl LumeView {
 
     pub fn toggle_lock_zoom(&mut self, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("锁定缩放", cx);
+            self.single_only_toast(tr("锁定缩放", "Lock Zoom"), cx);
             return;
         }
         self.config.lock_zoom = !self.config.lock_zoom;
         self.config.save();
         self.show_toast(
             if self.config.lock_zoom {
-                "已锁定缩放比例"
+                tr("已锁定缩放比例", "Zoom locked")
             } else {
-                "已解除缩放锁定"
+                tr("已解除缩放锁定", "Zoom unlocked")
             },
             cx,
         );
@@ -961,7 +1082,7 @@ impl LumeView {
 
     pub fn toggle_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("幻灯片放映", cx);
+            self.single_only_toast(tr("幻灯片放映", "Slideshow"), cx);
             return;
         }
         self.slideshow_active = !self.slideshow_active;
@@ -971,11 +1092,24 @@ impl LumeView {
         if self.slideshow_active {
             if self.entries.len() <= 1 {
                 self.slideshow_active = false;
-                self.show_toast("需要至少 2 张图片才能播放幻灯片", cx);
+                self.show_toast(
+                    tr(
+                        "需要至少 2 张图片才能播放幻灯片",
+                        "Need at least 2 images for slideshow",
+                    ),
+                    cx,
+                );
                 return;
             }
             let secs = self.config.slideshow_interval_secs.max(0.5);
-            self.show_toast(format!("幻灯片已开始 ({secs:.1}s)"), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Slideshow started ({secs:.1}s)")
+                } else {
+                    format!("幻灯片已开始 ({secs:.1}s)")
+                },
+                cx,
+            );
             let weak_win = window.window_handle();
             cx.spawn(async move |this, cx| {
                 loop {
@@ -998,7 +1132,7 @@ impl LumeView {
             })
             .detach();
         } else {
-            self.show_toast("幻灯片已停止", cx);
+            self.show_toast(tr("幻灯片已停止", "Slideshow stopped"), cx);
         }
         cx.notify();
     }
@@ -1006,14 +1140,28 @@ impl LumeView {
     pub fn cycle_checker(&mut self, cx: &mut Context<Self>) {
         self.config.checker = self.config.checker.next();
         self.config.save();
-        self.show_toast(format!("背景: {}", self.config.checker.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Background: {}", self.config.checker.label())
+            } else {
+                format!("背景: {}", self.config.checker.label())
+            },
+            cx,
+        );
         cx.notify();
     }
 
     pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
         self.config.theme = self.config.theme.next();
         self.config.save();
-        self.show_toast(format!("主题: {}", self.config.theme.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Theme: {}", self.config.theme.label())
+            } else {
+                format!("主题: {}", self.config.theme.label())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1034,15 +1182,23 @@ impl LumeView {
         }
         self.update_window_title(window);
         self.show_toast(
-            format!(
-                "排序: {} ({})",
-                self.config.sort_by.label(),
-                if self.config.sort_desc {
-                    "降序"
-                } else {
-                    "升序"
-                }
-            ),
+            if is_en() {
+                format!(
+                    "Sort: {} ({})",
+                    self.config.sort_by.label(),
+                    if self.config.sort_desc { "Desc" } else { "Asc" }
+                )
+            } else {
+                format!(
+                    "排序: {} ({})",
+                    self.config.sort_by.label(),
+                    if self.config.sort_desc {
+                        "降序"
+                    } else {
+                        "升序"
+                    }
+                )
+            },
             cx,
         );
         cx.notify();
@@ -1066,9 +1222,9 @@ impl LumeView {
         self.update_window_title(window);
         self.show_toast(
             if self.config.sort_desc {
-                "改为降序"
+                tr("改为降序", "Sorted descending")
             } else {
-                "改为升序"
+                tr("改为升序", "Sorted ascending")
             },
             cx,
         );
@@ -1079,7 +1235,13 @@ impl LumeView {
         if !self.compare_active
             && self.config.reading_mode == crate::reader_mode::ReadingMode::GridOverview
         {
-            self.show_toast("网格总览模式已展示全部缩略图，无需打开底部缩略图条", cx);
+            self.show_toast(
+                tr(
+                    "网格总览模式已展示全部缩略图，无需打开底部缩略图条",
+                    "Grid Overview already displays all thumbnails",
+                ),
+                cx,
+            );
             return;
         }
         self.config.show_gallery = !self.config.show_gallery;
@@ -1097,7 +1259,7 @@ impl LumeView {
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("信息与直方图面板", cx);
+            self.single_only_toast(tr("信息与直方图面板", "Inspector & Histogram"), cx);
             return;
         }
         self.config.show_inspector = !self.config.show_inspector;
@@ -1113,7 +1275,11 @@ impl LumeView {
             )
             .format_label();
             self.show_toast(
-                format!("灰度预览仅在单页或对比模式下可用，请通过顶部模式菜单或 {key} 切回单页"),
+                if is_en() {
+                    format!("Grayscale preview is only available in Single Page or Compare mode; use the top mode menu or {key}")
+                } else {
+                    format!("灰度预览仅在单页或对比模式下可用，请通过顶部模式菜单或 {key} 切回单页")
+                },
                 cx,
             );
             return;
@@ -1121,9 +1287,9 @@ impl LumeView {
         self.grayscale = !self.grayscale;
         self.show_toast(
             if self.grayscale {
-                "灰度预览: 开"
+                tr("灰度预览: 开", "Grayscale: On")
             } else {
-                "灰度预览: 关"
+                tr("灰度预览: 关", "Grayscale: Off")
             },
             cx,
         );
@@ -1132,7 +1298,7 @@ impl LumeView {
 
     pub fn toggle_color_picker(&mut self, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("取色器", cx);
+            self.single_only_toast(tr("取色器", "Color Picker"), cx);
             return;
         }
         self.color_picker_active = !self.color_picker_active;
@@ -1141,9 +1307,12 @@ impl LumeView {
         }
         self.show_toast(
             if self.color_picker_active {
-                "取色器已开启 (左键复制 HEX)"
+                tr(
+                    "取色器已开启 (左键复制 HEX)",
+                    "Color Picker: On (click to copy HEX)",
+                )
             } else {
-                "取色器已关闭"
+                tr("取色器已关闭", "Color Picker: Off")
             },
             cx,
         );
@@ -1152,11 +1321,11 @@ impl LumeView {
 
     pub fn copy_image_to_clipboard(&mut self, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.single_only_toast("复制单张图片", cx);
+            self.single_only_toast(tr("复制单张图片", "Copy Image"), cx);
             return;
         }
         let Some((img, _, _)) = self.displayed_image() else {
-            self.show_toast("没有可复制的图片", cx);
+            self.show_toast(tr("没有可复制的图片", "No image to copy"), cx);
             return;
         };
         let src_path = self.current_entry().map(|e| e.path.clone());
@@ -1194,9 +1363,16 @@ impl LumeView {
                         ImageFormat::Png,
                         png_bytes,
                     )));
-                    this.show_toast("图片已复制到剪贴板", cx);
+                    this.show_toast(tr("图片已复制到剪贴板", "Image copied to clipboard"), cx);
                 }
-                Err(e) => this.show_toast(format!("复制失败: {e}"), cx),
+                Err(e) => this.show_toast(
+                    if is_en() {
+                        format!("Copy failed: {e}")
+                    } else {
+                        format!("复制失败: {e}")
+                    },
+                    cx,
+                ),
             });
         })
         .detach();
@@ -1212,7 +1388,7 @@ impl LumeView {
     pub fn copy_path_str(&mut self, path: &Path, cx: &mut Context<Self>) {
         let text = path.to_string_lossy().into_owned();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.show_toast("路径已复制", cx);
+        self.show_toast(tr("路径已复制", "Path copied"), cx);
     }
 
     pub fn reveal_current(&mut self, cx: &mut Context<Self>) {
@@ -1277,7 +1453,7 @@ impl LumeView {
                 }
             }
             self.load_directory_async(dir, cur_path, false, window, cx);
-            self.show_toast("已刷新", cx);
+            self.show_toast(tr("已刷新", "Refreshed"), cx);
             cx.notify();
         }
     }
@@ -1300,7 +1476,13 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         if self.compare_active {
-            self.show_toast("对比模式下请先退出对比 (C) 再删除文件", cx);
+            self.show_toast(
+                tr(
+                    "对比模式下请先退出对比 (C) 再删除文件",
+                    "Exit Compare mode (C) before deleting files",
+                ),
+                cx,
+            );
             return;
         }
         let Some(idx) = self.entries.iter().position(|e| e.path.as_path() == target) else {
@@ -1339,18 +1521,32 @@ impl LumeView {
                     raw_trashed = Some(raw_path);
                 }
                 let raw_note = if raw_trashed.is_some() {
-                    " (+同名 RAW)"
+                    tr(" (+同名 RAW)", " (+paired RAW)")
                 } else {
                     ""
                 };
                 self.remove_paths_from_state(&path, raw_trashed.as_deref(), Some(idx), window, cx);
-                self.show_toast(format!("已移至回收站: {name}{raw_note}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Moved to Trash: {name}{raw_note}")
+                    } else {
+                        format!("已移至回收站: {name}{raw_note}")
+                    },
+                    cx,
+                );
             }
             Err(e) => {
                 if was_active_video {
                     self.select_index(idx, window, cx);
                 }
-                self.show_toast(format!("删除失败: {e}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Delete failed: {e}")
+                    } else {
+                        format!("删除失败: {e}")
+                    },
+                    cx,
+                );
             }
         }
     }

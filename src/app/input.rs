@@ -85,11 +85,19 @@ impl LumeView {
                     self.recording_shortcut = None;
                     self.shortcut_conflict_msg = None;
                     self.show_toast(
-                        format!(
-                            "已将「{}」设为 {}",
-                            target_action.label(),
-                            chord.format_label()
-                        ),
+                        if is_en() {
+                            format!(
+                                "Set \"{}\" to {}",
+                                target_action.label(),
+                                chord.format_label()
+                            )
+                        } else {
+                            format!(
+                                "已将「{}」设为 {}",
+                                target_action.label(),
+                                chord.format_label()
+                            )
+                        },
                         cx,
                     );
                 }
@@ -327,7 +335,11 @@ impl LumeView {
                 {
                     let mode_name = self.config.reading_mode.label();
                     self.show_toast(
-                        format!("{mode_name}模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览"),
+                        if is_en() {
+                            format!("{mode_name} mode does not support left/right page turning; scroll or use ↑/↓ / PageUp/PageDown")
+                        } else {
+                            format!("{mode_name}模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览")
+                        },
                         cx,
                     );
                     return;
@@ -355,7 +367,11 @@ impl LumeView {
                 {
                     let mode_name = self.config.reading_mode.label();
                     self.show_toast(
-                        format!("{mode_name}模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览"),
+                        if is_en() {
+                            format!("{mode_name} mode does not support left/right page turning; scroll or use ↑/↓ / PageUp/PageDown")
+                        } else {
+                            format!("{mode_name}模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览")
+                        },
                         cx,
                     );
                     return;
@@ -543,7 +559,14 @@ impl LumeView {
             if let Some(c) = &self.sampled_color {
                 let hex = c.hex.clone();
                 cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
-                self.show_toast(format!("已复制颜色 {hex}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Copied color {hex}")
+                    } else {
+                        format!("已复制颜色 {hex}")
+                    },
+                    cx,
+                );
             }
             return;
         }

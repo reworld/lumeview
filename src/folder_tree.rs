@@ -196,7 +196,7 @@ impl FolderTreeState {
     /// Display label for the current tree root header.
     pub fn root_label(&self) -> String {
         match &self.root {
-            None => "此电脑".to_string(),
+            None => crate::i18n::tr("此电脑", "This PC").to_string(),
             Some(path) => folder_display_name(path),
         }
     }

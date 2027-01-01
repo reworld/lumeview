@@ -6,9 +6,9 @@ impl LumeView {
         self.config.save();
         self.show_toast(
             if self.config.pair_raw_jpg {
-                "RAW+JPG 同名联动: 开"
+                tr("RAW+JPG 同名联动: 开", "RAW+JPG Pairing: On")
             } else {
-                "RAW+JPG 同名联动: 关"
+                tr("RAW+JPG 同名联动: 关", "RAW+JPG Pairing: Off")
             },
             cx,
         );
@@ -42,14 +42,20 @@ impl LumeView {
     pub fn export_favorites_to_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let items = self.current_dir_favorite_export_items();
         if items.is_empty() {
-            self.show_toast("当前文件夹暂无已收藏项（按 Q 收藏）", cx);
+            self.show_toast(
+                tr(
+                    "当前文件夹暂无已收藏项（按 Q 收藏）",
+                    "No favorites in current folder (press Q to favorite)",
+                ),
+                cx,
+            );
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择收藏导出目标文件夹".into()),
+            prompt: Some(tr("选择收藏导出目标文件夹", "Select Export Destination Folder").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -74,24 +80,46 @@ impl LumeView {
                             String::new()
                         };
                         let skip_part = if s.skipped > 0 {
-                            format!("，跳过 {} 已存在", s.skipped)
+                            if is_en() {
+                                format!(", {} skipped", s.skipped)
+                            } else {
+                                format!("，跳过 {} 已存在", s.skipped)
+                            }
                         } else {
                             String::new()
                         };
                         let fail_part = if s.failed > 0 {
-                            format!("，失败 {}", s.failed)
+                            if is_en() {
+                                format!(", {} failed", s.failed)
+                            } else {
+                                format!("，失败 {}", s.failed)
+                            }
                         } else {
                             String::new()
                         };
                         this.show_toast(
-                            format!(
-                                "已导出 {} 张收藏{raw_part} 至 {dest_label}{skip_part}{fail_part}",
-                                s.transferred
-                            ),
+                            if is_en() {
+                                format!(
+                                    "Exported {} favorite(s){raw_part} to {dest_label}{skip_part}{fail_part}",
+                                    s.transferred
+                                )
+                            } else {
+                                format!(
+                                    "已导出 {} 张收藏{raw_part} 至 {dest_label}{skip_part}{fail_part}",
+                                    s.transferred
+                                )
+                            },
                             cx,
                         );
                     }
-                    Err(e) => this.show_toast(format!("导出失败: {e}"), cx),
+                    Err(e) => this.show_toast(
+                        if is_en() {
+                            format!("Export failed: {e}")
+                        } else {
+                            format!("导出失败: {e}")
+                        },
+                        cx,
+                    ),
                 });
             }
         })
@@ -102,7 +130,13 @@ impl LumeView {
     pub fn write_favorites_xmp(&mut self, cx: &mut Context<Self>) {
         let items = self.current_dir_favorite_export_items();
         if items.is_empty() {
-            self.show_toast("当前文件夹暂无已收藏项（按 Q 收藏）", cx);
+            self.show_toast(
+                tr(
+                    "当前文件夹暂无已收藏项（按 Q 收藏）",
+                    "No favorites in current folder (press Q to favorite)",
+                ),
+                cx,
+            );
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -129,10 +163,21 @@ impl LumeView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if fail_count == 0 {
-                    this.show_toast(format!("已为 {ok_count} 项收藏写入 XMP 5★ 评分文件"), cx);
+                    this.show_toast(
+                        if is_en() {
+                            format!("Wrote XMP 5★ sidecars for {ok_count} favorite(s)")
+                        } else {
+                            format!("已为 {ok_count} 项收藏写入 XMP 5★ 评分文件")
+                        },
+                        cx,
+                    );
                 } else {
                     this.show_toast(
-                        format!("XMP 写入完成：成功 {ok_count}，失败 {fail_count}"),
+                        if is_en() {
+                            format!("XMP write finished: {ok_count} succeeded, {fail_count} failed")
+                        } else {
+                            format!("XMP 写入完成：成功 {ok_count}，失败 {fail_count}")
+                        },
                         cx,
                     );
                 }
@@ -173,7 +218,17 @@ impl LumeView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(format!("为快捷归档槽位 {} 选择目标目录", slot + 1).into()),
+            prompt: Some(
+                if is_en() {
+                    format!(
+                        "Select destination folder for Quick Archive slot {}",
+                        slot + 1
+                    )
+                } else {
+                    format!("为快捷归档槽位 {} 选择目标目录", slot + 1)
+                }
+                .into(),
+            ),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -188,7 +243,14 @@ impl LumeView {
                     }
                     this.config.sanitize();
                     this.config.save();
-                    this.show_toast(format!("已绑定归档槽位 {}", slot + 1), cx);
+                    this.show_toast(
+                        if is_en() {
+                            format!("Bound Quick Archive slot {}", slot + 1)
+                        } else {
+                            format!("已绑定归档槽位 {}", slot + 1)
+                        },
+                        cx,
+                    );
                     cx.notify();
                 });
             }
@@ -211,7 +273,13 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         if self.compare_active {
-            self.show_toast("请先退出对比模式再归档单张文件", cx);
+            self.show_toast(
+                tr(
+                    "请先退出对比模式再归档单张文件",
+                    "Exit Compare mode before archiving",
+                ),
+                cx,
+            );
             return;
         }
         let Some(dest_str) = self.config.quick_archive_dirs.get(slot).cloned() else {
@@ -219,7 +287,10 @@ impl LumeView {
             return;
         };
         let Some(idx) = self.current_index else {
-            self.show_toast("当前没有可归档的媒体文件", cx);
+            self.show_toast(
+                tr("当前没有可归档的媒体文件", "No media file to archive"),
+                cx,
+            );
             return;
         };
         let entry = self.entries[idx].clone();
@@ -257,9 +328,13 @@ impl LumeView {
         );
         match res {
             Ok(s) if s.transferred > 0 => {
-                let verb = if move_files { "已移动" } else { "已复制" };
+                let verb = if move_files {
+                    tr("已移动", "Moved")
+                } else {
+                    tr("已复制", "Copied")
+                };
                 let raw_note = if s.raw_transferred > 0 {
-                    " (+同名 RAW)"
+                    tr(" (+同名 RAW)", " (+paired RAW)")
                 } else {
                     ""
                 };
@@ -278,10 +353,24 @@ impl LumeView {
                 );
             }
             Ok(s) if s.skipped > 0 => {
-                self.show_toast(format!("目标目录已存在同名文件: {}", entry.name), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("File already exists in destination: {}", entry.name)
+                    } else {
+                        format!("目标目录已存在同名文件: {}", entry.name)
+                    },
+                    cx,
+                );
             }
-            Ok(_) => self.show_toast("归档失败", cx),
-            Err(e) => self.show_toast(format!("归档失败: {e}"), cx),
+            Ok(_) => self.show_toast(tr("归档失败", "Archive failed"), cx),
+            Err(e) => self.show_toast(
+                if is_en() {
+                    format!("Archive failed: {e}")
+                } else {
+                    format!("归档失败: {e}")
+                },
+                cx,
+            ),
         }
     }
 
@@ -289,7 +378,13 @@ impl LumeView {
 
     pub fn open_rename_dialog(&mut self, cx: &mut Context<Self>) {
         if self.compare_active {
-            self.show_toast("请先退出对比模式再重命名", cx);
+            self.show_toast(
+                tr(
+                    "请先退出对比模式再重命名",
+                    "Exit Compare mode before renaming",
+                ),
+                cx,
+            );
             return;
         }
         let Some(entry) = self.current_entry() else {
@@ -372,14 +467,21 @@ impl LumeView {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let raw_note = if new_raw.is_some() {
-                    " (+同名 RAW)"
+                    tr(" (+同名 RAW)", " (+paired RAW)")
                 } else {
                     ""
                 };
                 if let Some(dir) = self.current_dir.clone() {
                     self.load_directory_async(dir, Some(new_primary), false, window, cx);
                 }
-                self.show_toast(format!("已重命名为 {new_name}{raw_note}"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Renamed to {new_name}{raw_note}")
+                    } else {
+                        format!("已重命名为 {new_name}{raw_note}")
+                    },
+                    cx,
+                );
                 cx.notify();
             }
             Err(e) => {
@@ -433,7 +535,13 @@ impl LumeView {
             self.current_index = None;
             self.clear_active_image(window, cx);
             self.clear_active_video(window, cx);
-            self.folder_empty_message = Some("此文件夹已无匹配的图片或视频文件".to_string());
+            self.folder_empty_message = Some(
+                tr(
+                    "此文件夹已无匹配的图片或视频文件",
+                    "No matching images or videos left in this folder",
+                )
+                .to_string(),
+            );
             self.update_window_title(window);
             cx.notify();
         } else {
@@ -447,7 +555,14 @@ impl LumeView {
         self.config.max_cache_mb = clamped;
         self.config.save();
         self.cache.set_max_cache_mb(clamped);
-        self.show_toast(format!("缓存上限已设为 {clamped} MB"), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Cache limit set to {clamped} MB")
+            } else {
+                format!("缓存上限已设为 {clamped} MB")
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -470,7 +585,13 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         if !path.is_dir() {
-            self.show_toast("文件夹不存在或无法访问", cx);
+            self.show_toast(
+                tr(
+                    "文件夹不存在或无法访问",
+                    "Folder does not exist or is inaccessible",
+                ),
+                cx,
+            );
             self.folder_tree.refresh();
             cx.notify();
             return;
@@ -516,7 +637,7 @@ impl LumeView {
             let cur_path = self.current_entry().map(|e| e.path.clone());
             self.load_directory_async(dir, cur_path, false, window, cx);
         }
-        self.show_toast("目录已刷新", cx);
+        self.show_toast(tr("目录已刷新", "Folder refreshed"), cx);
         cx.notify();
     }
 
@@ -526,7 +647,13 @@ impl LumeView {
             files: true,
             directories: true,
             multiple: false,
-            prompt: Some("选择 ffmpeg.exe 或所在目录".into()),
+            prompt: Some(
+                tr(
+                    "选择 ffmpeg.exe 或所在目录",
+                    "Select ffmpeg.exe or its folder",
+                )
+                .into(),
+            ),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -558,14 +685,27 @@ impl LumeView {
         self.cache.set_video_tools(tools.clone());
         self.refresh_local_component_status(cx);
         if let Some(t) = tools {
-            self.show_toast(format!("已检测到 FFmpeg: {}", t.ffmpeg.display()), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Detected FFmpeg: {}", t.ffmpeg.display())
+                } else {
+                    format!("已检测到 FFmpeg: {}", t.ffmpeg.display())
+                },
+                cx,
+            );
             if let Some(idx) = self.current_index
                 && self.entries.get(idx).is_some_and(ImageEntry::is_video)
             {
                 self.select_index(idx, window, cx);
             }
         } else {
-            self.show_toast("未在指定路径或系统环境中找到 ffmpeg / ffprobe", cx);
+            self.show_toast(
+                tr(
+                    "未在指定路径或系统环境中找到 ffmpeg / ffprobe",
+                    "ffmpeg / ffprobe not found at the specified path or in PATH",
+                ),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -707,7 +847,7 @@ impl LumeView {
 
     pub fn save_as_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some((disp_img, _, _)) = self.displayed_image() else {
-            self.show_toast("当前没有可保存的图片", cx);
+            self.show_toast(tr("当前没有可保存的图片", "No image to save"), cx);
             return;
         };
         let Some(entry) = self.current_entry() else {
@@ -763,9 +903,23 @@ impl LumeView {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        this.show_toast(format!("已保存: {name}"), cx);
+                        this.show_toast(
+                            if is_en() {
+                                format!("Saved: {name}")
+                            } else {
+                                format!("已保存: {name}")
+                            },
+                            cx,
+                        );
                     }
-                    Err(e) => this.show_toast(format!("保存失败: {e}"), cx),
+                    Err(e) => this.show_toast(
+                        if is_en() {
+                            format!("Save failed: {e}")
+                        } else {
+                            format!("保存失败: {e}")
+                        },
+                        cx,
+                    ),
                 });
             }
         })
@@ -801,7 +955,13 @@ impl LumeView {
             .collect();
         let total = targets.len();
         if total < 2 {
-            self.show_toast("当前列表不足 2 张图片，无需进行连拍/相似分组", cx);
+            self.show_toast(
+                tr(
+                    "当前列表不足 2 张图片，无需进行连拍/相似分组",
+                    "Need at least 2 images to group bursts / similar shots",
+                ),
+                cx,
+            );
             return;
         }
         if let Some(flag) = self.smart_cull_cancel.take() {
@@ -849,14 +1009,24 @@ impl LumeView {
                             this.smart_cull_report = Some(report);
                             if group_cnt == 0 {
                                 this.show_toast(
-                                    format!("已扫描 {scanned} 张图片，未发现连拍或相似重复图"),
+                                    if is_en() {
+                                        format!("Scanned {scanned} images; no bursts or similar duplicates found")
+                                    } else {
+                                        format!("已扫描 {scanned} 张图片，未发现连拍或相似重复图")
+                                    },
                                     cx,
                                 );
                             } else {
                                 this.show_toast(
-                                    format!(
-                                        "已识别 {group_cnt} 组连拍 / 相似图，已标出每组最清晰照片"
-                                    ),
+                                    if is_en() {
+                                        format!(
+                                            "Found {group_cnt} burst / similar groups; sharpest shots highlighted"
+                                        )
+                                    } else {
+                                        format!(
+                                            "已识别 {group_cnt} 组连拍 / 相似图，已标出每组最清晰照片"
+                                        )
+                                    },
                                     cx,
                                 );
                             }
@@ -917,9 +1087,23 @@ impl LumeView {
         };
         if self.favorites.insert(key) {
             save_favorites(&self.favorites);
-            self.show_toast(format!("已收藏组内最佳: {name}"), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Favorited group best: {name}")
+                } else {
+                    format!("已收藏组内最佳: {name}")
+                },
+                cx,
+            );
         } else {
-            self.show_toast(format!("已在收藏中: {name}"), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Already favorited: {name}")
+                } else {
+                    format!("已在收藏中: {name}")
+                },
+                cx,
+            );
         }
         cx.notify();
     }
@@ -938,9 +1122,22 @@ impl LumeView {
         }
         if added > 0 {
             save_favorites(&self.favorites);
-            self.show_toast(format!("已一键收藏 {added} 张组内最清晰照片"), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Favorited {added} sharpest shot(s) across all groups")
+                } else {
+                    format!("已一键收藏 {added} 张组内最清晰照片")
+                },
+                cx,
+            );
         } else {
-            self.show_toast("全部组内最佳照片均已在收藏中", cx);
+            self.show_toast(
+                tr(
+                    "全部组内最佳照片均已在收藏中",
+                    "All group best shots are already favorited",
+                ),
+                cx,
+            );
         }
         cx.notify();
     }

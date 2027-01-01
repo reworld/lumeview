@@ -168,14 +168,20 @@ impl MpvTrack {
         }
         if parts.is_empty() {
             if self.external {
-                format!("外挂 #{}", self.id)
+                if crate::i18n::is_en() {
+                    format!("External #{}", self.id)
+                } else {
+                    format!("外挂 #{}", self.id)
+                }
+            } else if crate::i18n::is_en() {
+                format!("Track #{}", self.id)
             } else {
                 format!("轨道 #{}", self.id)
             }
         } else {
             let mut s = parts.join(" · ");
             if self.external {
-                s.push_str(" (外挂)");
+                s.push_str(crate::i18n::tr(" (外挂)", " (External)"));
             }
             s
         }
@@ -240,8 +246,8 @@ pub fn format_enhance_badge(
         parts.push("HDR");
     }
     match interp_mode {
-        VideoInterpMode::DisplayResample => parts.push("平滑"),
-        VideoInterpMode::PlaceboMotion => parts.push("运动"),
+        VideoInterpMode::DisplayResample => parts.push(crate::i18n::tr("平滑", "Smooth")),
+        VideoInterpMode::PlaceboMotion => parts.push(crate::i18n::tr("运动", "Motion")),
         VideoInterpMode::Off => {}
     }
     if parts.is_empty() {
@@ -995,7 +1001,13 @@ mod win_mpv {
                     applied_vf = vf;
                 } else {
                     d3d11vpp_allowed = false;
-                    push_notice("当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放".to_string());
+                    push_notice(
+                        crate::i18n::tr(
+                            "当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放",
+                            "Current libmpv does not support the d3d11vpp filter; fell back to standard playback",
+                        )
+                        .to_string(),
+                    );
                 }
             }
 
@@ -1008,7 +1020,13 @@ mod win_mpv {
                     {
                         interp_active = true;
                     } else {
-                        push_notice("当前 libmpv 不支持平滑插值选项".to_string());
+                        push_notice(
+                            crate::i18n::tr(
+                                "当前 libmpv 不支持平滑插值选项",
+                                "Current libmpv does not support smooth interpolation options",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
                 VideoInterpMode::PlaceboMotion => {
@@ -1021,14 +1039,26 @@ mod win_mpv {
                         interp_active = true;
                         push_notice(
                             if vo != "gpu-next" {
-                                "当前处于 vo=gpu 回退模式，运动插值已降级为平滑混合"
+                                crate::i18n::tr(
+                                    "当前处于 vo=gpu 回退模式，运动插值已降级为平滑混合",
+                                    "Running in vo=gpu fallback mode; motion interpolation downgraded to smooth blend",
+                                )
                             } else {
-                                "当前 libmpv 不支持 interpolation=motion，已回退平滑混合"
+                                crate::i18n::tr(
+                                    "当前 libmpv 不支持 interpolation=motion，已回退平滑混合",
+                                    "Current libmpv does not support interpolation=motion; fell back to smooth blend",
+                                )
                             }
                             .to_string(),
                         );
                     } else {
-                        push_notice("当前 libmpv 不支持运动插值选项".to_string());
+                        push_notice(
+                            crate::i18n::tr(
+                                "当前 libmpv 不支持运动插值选项",
+                                "Current libmpv does not support motion interpolation options",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
             }
@@ -1305,12 +1335,21 @@ mod win_mpv {
                     }
                 }
                 let is_hdr_standby_notice = self.enhance.notice.as_deref().is_some_and(|n| {
-                    n.contains("未开启 Windows HDR") || n.contains("已是原生 HDR")
+                    n.contains("未开启 Windows HDR")
+                        || n.contains("已是原生 HDR")
+                        || n.contains("Windows HDR is off")
+                        || n.contains("already native HDR")
                 });
                 let desired_notice = if !display_is_hdr && target_luma.is_some() {
-                    Some("显示器未开启 Windows HDR，RTX Video HDR 已待命")
+                    Some(crate::i18n::tr(
+                        "显示器未开启 Windows HDR，RTX Video HDR 已待命",
+                        "Windows HDR is off on this display; RTX Video HDR on standby",
+                    ))
                 } else if !input_is_sdr {
-                    Some("当前视频已是原生 HDR，已跳过 RTX Video HDR")
+                    Some(crate::i18n::tr(
+                        "当前视频已是原生 HDR，已跳过 RTX Video HDR",
+                        "Video is already native HDR; RTX Video HDR skipped",
+                    ))
                 } else {
                     None
                 };
@@ -1391,8 +1430,11 @@ mod win_mpv {
             if !self.applied_vf.is_empty() && self.set_prop_str_checked("vf", "") {
                 self.applied_vf.clear();
             }
-            let note = "RTX d3d11vpp 未激活（需 RTX 20+ 且在 NVIDIA App 开启），已回退普通播放"
-                .to_string();
+            let note = crate::i18n::tr(
+                "RTX d3d11vpp 未激活（需 RTX 20+ 且在 NVIDIA App 开启），已回退普通播放",
+                "RTX d3d11vpp inactive (requires RTX 20+ enabled in NVIDIA App); fell back to standard playback",
+            )
+            .to_string();
             self.enhance.notice = Some(note.clone());
             self.pending_notice = Some(note);
         }
@@ -1439,7 +1481,11 @@ mod win_mpv {
                     MPV_EVENT_END_FILE if !ev.data.is_null() => {
                         let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                         if end.reason == MPV_END_FILE_REASON_ERROR {
-                            let msg = format!("libmpv 播放失败: {}", self.lib.err_str(end.error));
+                            let msg = if crate::i18n::is_en() {
+                                format!("libmpv playback failed: {}", self.lib.err_str(end.error))
+                            } else {
+                                format!("libmpv 播放失败: {}", self.lib.err_str(end.error))
+                            };
                             self.playing = false;
                             self.ended = true;
                             self.pending_start_seek = None;
@@ -1669,7 +1715,11 @@ mod win_mpv {
                 (None, _) => {
                     self.set_prop_f64("ab-loop-a", now);
                     self.set_prop_str("ab-loop-b", "no");
-                    format!("A-B 循环起点已设为 {}", fmt_mm_ss(now))
+                    if crate::i18n::is_en() {
+                        format!("A-B loop start set to {}", fmt_mm_ss(now))
+                    } else {
+                        format!("A-B 循环起点已设为 {}", fmt_mm_ss(now))
+                    }
                 }
                 (Some(start), None) => {
                     let (lo, hi) = if now >= start + 0.1 {
@@ -1678,15 +1728,23 @@ mod win_mpv {
                         (now, start)
                     } else {
                         self.ab_loop_clear();
-                        return "A-B 区间过短，已清除循环".to_string();
+                        return crate::i18n::tr(
+                            "A-B 区间过短，已清除循环",
+                            "A-B interval too short; loop cleared",
+                        )
+                        .to_string();
                     };
                     self.set_prop_f64("ab-loop-a", lo);
                     self.set_prop_f64("ab-loop-b", hi);
-                    format!("A-B 循环已开启：{} – {}", fmt_mm_ss(lo), fmt_mm_ss(hi))
+                    if crate::i18n::is_en() {
+                        format!("A-B loop active: {} – {}", fmt_mm_ss(lo), fmt_mm_ss(hi))
+                    } else {
+                        format!("A-B 循环已开启：{} – {}", fmt_mm_ss(lo), fmt_mm_ss(hi))
+                    }
                 }
                 (Some(_), Some(_)) => {
                     self.ab_loop_clear();
-                    "已清除 A-B 循环".to_string()
+                    crate::i18n::tr("已清除 A-B 循环", "A-B loop cleared").to_string()
                 }
             }
         }
@@ -1760,7 +1818,11 @@ mod win_mpv {
                 } else if want_vpp {
                     self.d3d11vpp_allowed = false;
                     self.true_hdr_applied = false;
-                    let note = "当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放".to_string();
+                    let note = crate::i18n::tr(
+                        "当前 libmpv 不支持 d3d11vpp 滤镜，已回退普通播放",
+                        "Current libmpv does not support the d3d11vpp filter; fell back to standard playback",
+                    )
+                    .to_string();
                     self.enhance.notice = Some(note.clone());
                     self.pending_notice = Some(note);
                 }
@@ -1780,7 +1842,11 @@ mod win_mpv {
                         && self.set_prop_str_checked("tscale", "oversample");
                     self.enhance.interp_active = ok;
                     if !ok {
-                        let note = "当前 libmpv 不支持平滑插值选项".to_string();
+                        let note = crate::i18n::tr(
+                            "当前 libmpv 不支持平滑插值选项",
+                            "Current libmpv does not support smooth interpolation options",
+                        )
+                        .to_string();
                         self.enhance.notice = Some(note.clone());
                         self.pending_notice = Some(note);
                     }
@@ -1796,16 +1862,26 @@ mod win_mpv {
                     } else if self.set_prop_str_checked("interpolation", "yes") {
                         self.enhance.interp_active = true;
                         let note = if self.vo_used != "gpu-next" {
-                            "当前处于 vo=gpu 回退模式，运动插值已降级为平滑混合"
+                            crate::i18n::tr(
+                                "当前处于 vo=gpu 回退模式，运动插值已降级为平滑混合",
+                                "Running in vo=gpu fallback mode; motion interpolation downgraded to smooth blend",
+                            )
                         } else {
-                            "当前 libmpv 不支持 interpolation=motion，已回退平滑混合"
+                            crate::i18n::tr(
+                                "当前 libmpv 不支持 interpolation=motion，已回退平滑混合",
+                                "Current libmpv does not support interpolation=motion; fell back to smooth blend",
+                            )
                         }
                         .to_string();
                         self.enhance.notice = Some(note.clone());
                         self.pending_notice = Some(note);
                     } else {
                         self.enhance.interp_active = false;
-                        let note = "当前 libmpv 不支持运动插值选项".to_string();
+                        let note = crate::i18n::tr(
+                            "当前 libmpv 不支持运动插值选项",
+                            "Current libmpv does not support motion interpolation options",
+                        )
+                        .to_string();
                         self.enhance.notice = Some(note.clone());
                         self.pending_notice = Some(note);
                     }
@@ -1916,7 +1992,7 @@ mod win_mpv {
                 extras.push(self.enhance.interp_requested.short_label());
             }
             if self.meta.is_hdr() && self.hdr_passthrough {
-                extras.push("HDR直通");
+                extras.push(crate::i18n::tr("HDR直通", "HDR Passthrough"));
             }
             if extras.is_empty() {
                 format!("libmpv ({} · {hw})", self.vo_used)

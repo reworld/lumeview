@@ -56,7 +56,7 @@
 
 ### `v0.6.5` — 大文件治理、中英双语（i18n） & WinGet 官方源
 - [x] **E5. 大文件按需拆分（先拆再翻）**：已将 `src/ui/settings.rs`（2,839 行）+ `settings_shortcuts.rs` 拆分为 `src/ui/settings/`（`mod / components / general / shortcuts / file_assoc / video / about` 7 个模块），并将 `src/ui_compare.rs`（1,886 行）归位至 `src/ui/compare.rs`，大幅降低后续 i18n 与迭代回归面。
-- [ ] **E2b. 全量中英双语（i18n）**：在结构拆稳后，系统抽离 37 个文件约 1,069 行硬编码中文文案（重点 `ui/settings`、`ui/overlays`、`updater`、`ui/inspector` 及底层错误提示），接入语言切换与设置持久化。
+- [x] **E2b. 全量中英双语（i18n）**：在结构拆稳后，新增零外部依赖的 `src/i18n.rs`（支持 `自动（跟随系统）` / `简体中文` / `English` 实时切换与 `config.json` 持久化，通过 Win32 `GetUserDefaultUILanguage` 自动识别系统语言），完成全部设置页、主界面、弹窗/帮助、对比视图、信息面板、交互 Toast 及底层模块文案的中英双语化。
 - [ ] **E1b. WinGet 官方便携源上架**：在英文界面与文档就绪后提交 `microsoft/winget-pkgs`（`InstallerType: zip` + `NestedInstallerType: portable`），承接国际用户安装与留存。
 
 ### `v0.7.0` — 轻量 3D LUT 滤镜预览与导出

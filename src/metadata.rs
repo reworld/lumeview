@@ -222,26 +222,27 @@ fn parse_exif_summary_from_exif(exif: &exif::Exif) -> ExifSummary {
         _ => None,
     };
 
-    let tags: &[(exif::Tag, &str)] = &[
-        (exif::Tag::Make, "相机品牌"),
-        (exif::Tag::Model, "相机型号"),
-        (exif::Tag::LensModel, "镜头"),
-        (exif::Tag::DateTimeOriginal, "拍摄时间"),
-        (exif::Tag::FocalLength, "焦距"),
-        (exif::Tag::FocalLengthIn35mmFilm, "等效焦距"),
-        (exif::Tag::FNumber, "光圈"),
-        (exif::Tag::ExposureTime, "快门"),
-        (exif::Tag::PhotographicSensitivity, "ISO"),
-        (exif::Tag::ExposureBiasValue, "曝光补偿"),
-        (exif::Tag::Flash, "闪光灯"),
-        (exif::Tag::WhiteBalance, "白平衡"),
-        (exif::Tag::ColorSpace, "色彩空间"),
-        (exif::Tag::Software, "软件"),
-        (exif::Tag::Orientation, "方向"),
+    let tags: &[(exif::Tag, &str, &str)] = &[
+        (exif::Tag::Make, "相机品牌", "Make"),
+        (exif::Tag::Model, "相机型号", "Model"),
+        (exif::Tag::LensModel, "镜头", "Lens"),
+        (exif::Tag::DateTimeOriginal, "拍摄时间", "Date Taken"),
+        (exif::Tag::FocalLength, "焦距", "Focal Length"),
+        (exif::Tag::FocalLengthIn35mmFilm, "等效焦距", "35mm Equiv"),
+        (exif::Tag::FNumber, "光圈", "Aperture"),
+        (exif::Tag::ExposureTime, "快门", "Shutter"),
+        (exif::Tag::PhotographicSensitivity, "ISO", "ISO"),
+        (exif::Tag::ExposureBiasValue, "曝光补偿", "Exposure Bias"),
+        (exif::Tag::Flash, "闪光灯", "Flash"),
+        (exif::Tag::WhiteBalance, "白平衡", "White Balance"),
+        (exif::Tag::ColorSpace, "色彩空间", "Color Space"),
+        (exif::Tag::Software, "软件", "Software"),
+        (exif::Tag::Orientation, "方向", "Orientation"),
     ];
 
     let mut fields = Vec::new();
-    for &(tag, label) in tags {
+    for &(tag, zh, en) in tags {
+        let label = crate::i18n::tr(zh, en);
         if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
             let val = field
                 .display_value()

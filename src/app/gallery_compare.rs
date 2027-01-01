@@ -10,10 +10,17 @@ impl LumeView {
             self.gallery_selection.insert(e.path.clone());
         }
         self.show_toast(
-            format!(
-                "已全选 {} 项（拖动任意缩略图到桌面或文件夹：同盘移动 / 跨盘复制）",
-                self.gallery_selection.len()
-            ),
+            if is_en() {
+                format!(
+                    "Selected all {} items (drag thumbnails to desktop/folder: move on same drive, copy across drives)",
+                    self.gallery_selection.len()
+                )
+            } else {
+                format!(
+                    "已全选 {} 项（拖动任意缩略图到桌面或文件夹：同盘移动 / 跨盘复制）",
+                    self.gallery_selection.len()
+                )
+            },
             cx,
         );
         cx.notify();
@@ -112,9 +119,23 @@ impl LumeView {
                         Ok(crate::drag_out::DragOutOutcome::Dropped { effect }) => {
                             let moved = t.reconcile_moved_paths(&drag_paths, window, cx);
                             if moved > 0 {
-                                t.show_toast(format!("已移动 {moved} 个文件"), cx);
+                                t.show_toast(
+                                    if is_en() {
+                                        format!("Moved {moved} file(s)")
+                                    } else {
+                                        format!("已移动 {moved} 个文件")
+                                    },
+                                    cx,
+                                );
                             } else if effect == 1 {
-                                t.show_toast(format!("已复制 {} 个文件", drag_paths.len()), cx);
+                                t.show_toast(
+                                    if is_en() {
+                                        format!("Copied {} file(s)", drag_paths.len())
+                                    } else {
+                                        format!("已复制 {} 个文件", drag_paths.len())
+                                    },
+                                    cx,
+                                );
                             } else {
                                 // Windows Explorer may complete an optimized shell move asynchronously.
                                 need_delayed_recheck = true;
@@ -122,7 +143,14 @@ impl LumeView {
                         }
                         Ok(crate::drag_out::DragOutOutcome::Cancelled) => {}
                         Err(e) => {
-                            t.show_toast(format!("拖出文件失败: {e:#}"), cx);
+                            t.show_toast(
+                                if is_en() {
+                                    format!("Drag-out failed: {e:#}")
+                                } else {
+                                    format!("拖出文件失败: {e:#}")
+                                },
+                                cx,
+                            );
                         }
                     }
                     // Restore video playback if we paused it for drag and it wasn't moved away.
@@ -145,7 +173,14 @@ impl LumeView {
                     let _ = this.update(cx, |t, cx| {
                         let moved = t.reconcile_moved_paths(&drag_paths, window, cx);
                         if moved > 0 {
-                            t.show_toast(format!("已移动 {moved} 个文件"), cx);
+                            t.show_toast(
+                                if is_en() {
+                                    format!("Moved {moved} file(s)")
+                                } else {
+                                    format!("已移动 {moved} 个文件")
+                                },
+                                cx,
+                            );
                         } else if let Some(dir) =
                             drag_dir.filter(|d| t.current_dir.as_ref() == Some(d))
                         {
@@ -225,13 +260,20 @@ impl LumeView {
                 }
                 self.selection_anchor = Some(target);
                 if self.gallery_selection.is_empty() {
-                    self.show_toast("已取消多选", cx);
+                    self.show_toast(tr("已取消多选", "Selection cleared"), cx);
                 } else {
                     self.show_toast(
-                        format!(
-                            "已选 {} 项（拖动缩略图到桌面/文件夹：同盘移动 / 跨盘复制）",
-                            self.gallery_selection.len()
-                        ),
+                        if is_en() {
+                            format!(
+                                "Selected {} items (drag thumbnails to desktop/folder: move on same drive, copy across drives)",
+                                self.gallery_selection.len()
+                            )
+                        } else {
+                            format!(
+                                "已选 {} 项（拖动缩略图到桌面/文件夹：同盘移动 / 跨盘复制）",
+                                self.gallery_selection.len()
+                            )
+                        },
                         cx,
                     );
                 }
@@ -263,10 +305,17 @@ impl LumeView {
                     self.selection_anchor = Some(target);
                 }
                 self.show_toast(
-                    format!(
-                        "已选 {} 项（拖动缩略图到桌面/文件夹：同盘移动 / 跨盘复制）",
-                        self.gallery_selection.len()
-                    ),
+                    if is_en() {
+                        format!(
+                            "Selected {} items (drag thumbnails to desktop/folder: move on same drive, copy across drives)",
+                            self.gallery_selection.len()
+                        )
+                    } else {
+                        format!(
+                            "已选 {} 项（拖动缩略图到桌面/文件夹：同盘移动 / 跨盘复制）",
+                            self.gallery_selection.len()
+                        )
+                    },
                     cx,
                 );
                 cx.notify();
@@ -283,7 +332,14 @@ impl LumeView {
             if self.compare_selection.contains(&target) {
                 self.compare_selection.remove(&target);
             } else if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
-                self.show_toast(format!("最多支持同时对比 {MAX_COMPARE_ITEMS} 项"), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Up to {MAX_COMPARE_ITEMS} items can be compared at once")
+                    } else {
+                        format!("最多支持同时对比 {MAX_COMPARE_ITEMS} 项")
+                    },
+                    cx,
+                );
                 return;
             } else {
                 self.compare_selection.add(target.clone());
@@ -292,7 +348,14 @@ impl LumeView {
             if self.compare_active {
                 self.compare_sync_resources(window, cx);
             }
-            self.show_toast(format!("对比选区: {} 项", self.compare_selection.len()), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Compare selection: {} items", self.compare_selection.len())
+                } else {
+                    format!("对比选区: {} 项", self.compare_selection.len())
+                },
+                cx,
+            );
             cx.notify();
         } else if modifiers.shift {
             let anchor = self
@@ -328,14 +391,28 @@ impl LumeView {
             }
             if capped {
                 self.show_toast(
-                    format!(
-                        "选区已达上限 {MAX_COMPARE_ITEMS} 项（当前 {} 项）",
-                        self.compare_selection.len()
-                    ),
+                    if is_en() {
+                        format!(
+                            "Compare limit reached ({MAX_COMPARE_ITEMS} max; {} selected)",
+                            self.compare_selection.len()
+                        )
+                    } else {
+                        format!(
+                            "选区已达上限 {MAX_COMPARE_ITEMS} 项（当前 {} 项）",
+                            self.compare_selection.len()
+                        )
+                    },
                     cx,
                 );
             } else {
-                self.show_toast(format!("对比选区: {} 项", self.compare_selection.len()), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Compare selection: {} items", self.compare_selection.len())
+                    } else {
+                        format!("对比选区: {} 项", self.compare_selection.len())
+                    },
+                    cx,
+                );
             }
             cx.notify();
         } else {
@@ -358,7 +435,14 @@ impl LumeView {
         if self.compare_selection.contains(path) {
             self.compare_selection.remove(path);
         } else if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
-            self.show_toast(format!("最多支持同时对比 {MAX_COMPARE_ITEMS} 项"), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Up to {MAX_COMPARE_ITEMS} items can be compared at once")
+                } else {
+                    format!("最多支持同时对比 {MAX_COMPARE_ITEMS} 项")
+                },
+                cx,
+            );
             return;
         } else {
             self.compare_selection.add(path.to_path_buf());
@@ -367,7 +451,14 @@ impl LumeView {
         if self.compare_active {
             self.compare_sync_resources(window, cx);
         }
-        self.show_toast(format!("对比选区: {} 项", self.compare_selection.len()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Compare selection: {} items", self.compare_selection.len())
+            } else {
+                format!("对比选区: {} 项", self.compare_selection.len())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -396,15 +487,26 @@ impl LumeView {
         }
         if self.entries.len() > MAX_COMPARE_ITEMS {
             self.show_toast(
-                format!(
-                    "媒体较多，已保留上限 {MAX_COMPARE_ITEMS} 项（共 {} 项，新增 {added} 项）",
-                    self.entries.len()
-                ),
+                if is_en() {
+                    format!(
+                        "Too many items; kept up to {MAX_COMPARE_ITEMS} ({} total, +{added} added)",
+                        self.entries.len()
+                    )
+                } else {
+                    format!(
+                        "媒体较多，已保留上限 {MAX_COMPARE_ITEMS} 项（共 {} 项，新增 {added} 项）",
+                        self.entries.len()
+                    )
+                },
                 cx,
             );
         } else {
             self.show_toast(
-                format!("已加入对比选区（共 {} 项）", self.compare_selection.len()),
+                if is_en() {
+                    format!("Added to Compare ({} items)", self.compare_selection.len())
+                } else {
+                    format!("已加入对比选区（共 {} 项）", self.compare_selection.len())
+                },
                 cx,
             );
         }
@@ -417,7 +519,7 @@ impl LumeView {
         if self.compare_active {
             self.compare_sync_resources(window, cx);
         }
-        self.show_toast("已清空对比选区", cx);
+        self.show_toast(tr("已清空对比选区", "Compare selection cleared"), cx);
         cx.notify();
     }
 
@@ -471,7 +573,13 @@ impl LumeView {
             }
         }
         if self.compare_selection.is_empty() {
-            self.show_toast("请先打开至少 1 个图片或视频", cx);
+            self.show_toast(
+                tr(
+                    "请先打开至少 1 个图片或视频",
+                    "Open at least 1 image or video first",
+                ),
+                cx,
+            );
             return;
         }
         self.promote_to_enhanced(window, cx);
@@ -486,7 +594,14 @@ impl LumeView {
         }
         self.compare_sync_resources(window, cx);
         self.show_toast(
-            format!("已进入对比模式 ({} 项)", self.compare_selection.len()),
+            if is_en() {
+                format!(
+                    "Entered Compare mode ({} items)",
+                    self.compare_selection.len()
+                )
+            } else {
+                format!("已进入对比模式 ({} 项)", self.compare_selection.len())
+            },
             cx,
         );
         cx.notify();
@@ -510,7 +625,13 @@ impl LumeView {
             }
         }
         if self.compare_selection.is_empty() {
-            self.show_toast("没有可用于对比的图片或视频", cx);
+            self.show_toast(
+                tr(
+                    "没有可用于对比的图片或视频",
+                    "No supported images or videos to compare",
+                ),
+                cx,
+            );
             return;
         }
         self.selection_anchor = self.compare_selection.paths().first().cloned();
@@ -526,12 +647,23 @@ impl LumeView {
         self.compare_sync_resources(window, cx);
         if total_valid > MAX_COMPARE_ITEMS {
             self.show_toast(
-                format!("已进入对比模式：已载入前 {MAX_COMPARE_ITEMS} 项（共 {total_valid} 项）"),
+                if is_en() {
+                    format!("Entered Compare mode: loaded first {MAX_COMPARE_ITEMS} of {total_valid} items")
+                } else {
+                    format!("已进入对比模式：已载入前 {MAX_COMPARE_ITEMS} 项（共 {total_valid} 项）")
+                },
                 cx,
             );
         } else {
             self.show_toast(
-                format!("已进入对比模式 ({} 项)", self.compare_selection.len()),
+                if is_en() {
+                    format!(
+                        "Entered Compare mode ({} items)",
+                        self.compare_selection.len()
+                    )
+                } else {
+                    format!("已进入对比模式 ({} 项)", self.compare_selection.len())
+                },
                 cx,
             );
         }
@@ -561,7 +693,7 @@ impl LumeView {
             }
         }
         self.update_window_title(window);
-        self.show_toast("已退出对比模式", cx);
+        self.show_toast(tr("已退出对比模式", "Exited Compare mode"), cx);
         cx.notify();
     }
 
@@ -954,7 +1086,11 @@ impl LumeView {
         self.compare_layout_mode = self.compare_layout_mode.next();
         self.compare_reset_view_internal();
         self.show_toast(
-            format!("对比布局: {}", self.compare_layout_mode.label()),
+            if is_en() {
+                format!("Compare layout: {}", self.compare_layout_mode.label())
+            } else {
+                format!("对比布局: {}", self.compare_layout_mode.label())
+            },
             cx,
         );
         cx.notify();
@@ -963,7 +1099,14 @@ impl LumeView {
     pub fn compare_set_layout(&mut self, mode: CompareLayoutMode, cx: &mut Context<Self>) {
         self.compare_layout_mode = mode;
         self.compare_reset_view_internal();
-        self.show_toast(format!("对比布局: {}", mode.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Compare layout: {}", mode.label())
+            } else {
+                format!("对比布局: {}", mode.label())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -977,13 +1120,26 @@ impl LumeView {
 
     pub fn compare_set_view_mode(&mut self, mode: CompareViewMode, cx: &mut Context<Self>) {
         if mode.is_ab_mode() && self.compare_selection.len() < 2 {
-            self.show_toast("卷帘/叠图对比至少需要选中 2 项", cx);
+            self.show_toast(
+                tr(
+                    "卷帘/叠图对比至少需要选中 2 项",
+                    "Swipe / Overlay compare requires at least 2 items",
+                ),
+                cx,
+            );
             return;
         }
         self.compare_view_mode = mode;
         self.compare_wipe_dragging = false;
         self.compare_reset_view_internal();
-        self.show_toast(format!("对比视图: {}", self.compare_view_mode.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Compare view: {}", self.compare_view_mode.label())
+            } else {
+                format!("对比视图: {}", self.compare_view_mode.label())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1095,9 +1251,9 @@ impl LumeView {
             self.compare_anim_deadlines.clear();
             self.ensure_compare_poll_loop(window, cx);
             self.ensure_compare_anim_loop(window, cx);
-            self.show_toast("对比播放中", cx);
+            self.show_toast(tr("对比播放中", "Compare playing"), cx);
         } else {
-            self.show_toast("对比已暂停", cx);
+            self.show_toast(tr("对比已暂停", "Compare paused"), cx);
         }
         cx.notify();
     }
@@ -1180,9 +1336,9 @@ impl LumeView {
         }
         self.show_toast(
             if self.compare_looping {
-                "对比循环: 开"
+                tr("对比循环: 开", "Compare loop: On")
             } else {
-                "对比循环: 关"
+                tr("对比循环: 关", "Compare loop: Off")
             },
             cx,
         );
@@ -1195,7 +1351,14 @@ impl LumeView {
         for player in self.compare_players.values_mut() {
             player.set_speed(next);
         }
-        self.show_toast(format!("对比倍速: {next:.1}x"), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Compare speed: {next:.1}x")
+            } else {
+                format!("对比倍速: {next:.1}x")
+            },
+            cx,
+        );
         cx.notify();
     }
 

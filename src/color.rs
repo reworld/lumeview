@@ -66,7 +66,7 @@ pub fn classify_icc_profile(icc_bytes: &[u8]) -> IccKind {
                 .as_ref()
                 .map(profile_text_string)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "嵌入 ICC".to_string());
+                .unwrap_or_else(|| crate::i18n::tr("嵌入 ICC", "Embedded ICC").to_string());
             if is_srgb_profile_name(&desc) {
                 CachedIccEntry {
                     len: icc_bytes.len(),
@@ -328,12 +328,21 @@ pub fn analyze_quality_note(bgra: &[u8], w: u32, h: u32, is_raw_preview: bool) -
     let mean = luma_sum as f64 / total as f64;
     let variance = (luma_sq_sum as f64 / total as f64 - mean * mean).max(0.0);
 
+    let en = crate::i18n::is_en();
     let mut parts: Vec<String> = Vec::new();
     if over_pct >= 2.5 {
-        parts.push(format!("高光过曝 {over_pct:.1}%"));
+        if en {
+            parts.push(format!("Blown highlights {over_pct:.1}%"));
+        } else {
+            parts.push(format!("高光过曝 {over_pct:.1}%"));
+        }
     }
     if under_pct >= 8.0 {
-        parts.push(format!("暗部偏死 {under_pct:.1}%"));
+        if en {
+            parts.push(format!("Crushed shadows {under_pct:.1}%"));
+        } else {
+            parts.push(format!("暗部偏死 {under_pct:.1}%"));
+        }
     }
 
     // Coarse edge-sharpness check on a subsampled grid (only flag when scene has real contrast
@@ -369,7 +378,7 @@ pub fn analyze_quality_note(bgra: &[u8], w: u32, h: u32, is_raw_preview: bool) -
             let lmean = lap_sum / count as f64;
             let lvar = (lap_sq / count as f64 - lmean * lmean).max(0.0);
             if lvar < 45.0 {
-                parts.push("疑似偏糊".to_string());
+                parts.push(crate::i18n::tr("疑似偏糊", "Possibly soft").to_string());
             }
         }
     }
@@ -379,7 +388,7 @@ pub fn analyze_quality_note(bgra: &[u8], w: u32, h: u32, is_raw_preview: bool) -
     }
     let mut note = parts.join(" · ");
     if is_raw_preview {
-        note.push_str("（机内预览）");
+        note.push_str(crate::i18n::tr("（机内预览）", " (embedded preview)"));
     }
     Some(note)
 }

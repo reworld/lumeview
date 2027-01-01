@@ -142,7 +142,14 @@ impl LumeView {
                 self.show_video_enhance_menu = false;
                 if let Some(tools) = self.video_tools.clone() {
                     if let Some(reason) = mpv_fallback_reason {
-                        self.show_toast(format!("libmpv 启动失败，已回退 FFmpeg: {reason}"), cx);
+                        self.show_toast(
+                            if is_en() {
+                                format!("libmpv failed to start, fell back to FFmpeg: {reason}")
+                            } else {
+                                format!("libmpv 启动失败，已回退 FFmpeg: {reason}")
+                            },
+                            cx,
+                        );
                     }
                     self.loading_active = true;
                     let vp_longest = (self.viewport_size.0.max(self.viewport_size.1)
@@ -493,7 +500,14 @@ impl LumeView {
                                     .file_name()
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_default();
-                                this.show_toast(format!("对比图片加载失败: {name}: {msg}"), cx);
+                                this.show_toast(
+                                    if is_en() {
+                                        format!("Failed to load compare image: {name}: {msg}")
+                                    } else {
+                                        format!("对比图片加载失败: {name}: {msg}")
+                                    },
+                                    cx,
+                                );
                             }
                         }
 
@@ -734,9 +748,9 @@ impl LumeView {
                 self.video_awaiting_frame = true;
             }
             self.ensure_video_poll_loop(window, cx);
-            self.show_toast("播放视频", cx);
+            self.show_toast(tr("播放视频", "Playing video"), cx);
         } else {
-            self.show_toast("已暂停视频", cx);
+            self.show_toast(tr("已暂停视频", "Video paused"), cx);
         }
         cx.notify();
     }
@@ -806,7 +820,14 @@ impl LumeView {
         if let Some(player) = self.active_video.as_mut() {
             player.set_speed(next);
         }
-        self.show_toast(format!("倍速: {next:.1}x"), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Speed: {next:.1}x")
+            } else {
+                format!("倍速: {next:.1}x")
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -816,7 +837,14 @@ impl LumeView {
         if let Some(player) = self.active_video.as_mut() {
             player.set_speed(next);
         }
-        self.show_toast(format!("倍速: {next:.1}x"), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Speed: {next:.1}x")
+            } else {
+                format!("倍速: {next:.1}x")
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -828,9 +856,9 @@ impl LumeView {
         }
         self.show_toast(
             if self.config.video_loop {
-                "循环播放: 开"
+                tr("循环播放: 开", "Loop: On")
             } else {
-                "循环播放: 关"
+                tr("循环播放: 关", "Loop: Off")
             },
             cx,
         );
@@ -847,9 +875,9 @@ impl LumeView {
             self.config.save();
             self.show_toast(
                 if next_muted {
-                    "已静音"
+                    tr("已静音", "Muted")
                 } else {
-                    "已开启声音"
+                    tr("已开启声音", "Unmuted")
                 },
                 cx,
             );
@@ -858,7 +886,10 @@ impl LumeView {
         }
         self.config.video_muted = true;
         self.show_toast(
-            "FFmpeg 兜底模式为静音播放；安装 libmpv 组件即可启用原声与 HDR",
+            tr(
+                "FFmpeg 兜底模式为静音播放；安装 libmpv 组件即可启用原声与 HDR",
+                "FFmpeg fallback is muted; install libmpv for audio & HDR",
+            ),
             cx,
         );
         cx.notify();
@@ -877,7 +908,14 @@ impl LumeView {
             player.set_volume(next);
             player.set_muted(self.config.video_muted);
         }
-        self.show_toast(format!("音量: {next}%"), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Volume: {next}%")
+            } else {
+                format!("音量: {next}%")
+            },
+            cx,
+        );
         cx.notify();
     }
 

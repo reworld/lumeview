@@ -175,7 +175,10 @@ pub fn probe_ffmpeg_capabilities(ffmpeg_path: &Path) -> FfmpegCapabilities {
 
 /// User-facing guidance displayed when `ffmpeg` / `ffprobe` cannot be located.
 pub fn missing_video_tools_message() -> &'static str {
-    "未找到视频引擎（libmpv 或 ffmpeg / ffprobe）。你可以在「设置 → 视频与组件」中一键下载安装，或将其加入系统 PATH / 环境变量 LUMEVIEW_FFMPEG / FFMPEG_PATH。"
+    crate::i18n::tr(
+        "未找到视频引擎（libmpv 或 ffmpeg / ffprobe）。你可以在「设置 → 视频与组件」中一键下载安装，或将其加入系统 PATH / 环境变量 LUMEVIEW_FFMPEG / FFMPEG_PATH。",
+        "No video engine found (libmpv or ffmpeg / ffprobe). Install one in Settings → Video & Components, or add it to PATH / LUMEVIEW_FFMPEG / FFMPEG_PATH.",
+    )
 }
 
 /// Discovers `ffmpeg` and `ffprobe` without hardcoded personal paths.
@@ -1603,9 +1606,14 @@ impl VideoPlayer {
         let hw = self.shared.hwaccel_active.load(Ordering::Relaxed);
         let tm = self.shared.tonemap_active.load(Ordering::Relaxed);
         match (hw, tm) {
-            (true, true) => "FFmpeg (D3D11VA · HDR映射)",
+            (true, true) => crate::i18n::tr(
+                "FFmpeg (D3D11VA · HDR映射)",
+                "FFmpeg (D3D11VA · HDR Tone-Map)",
+            ),
             (true, false) => "FFmpeg (D3D11VA)",
-            (false, true) => "FFmpeg (CPU · HDR映射)",
+            (false, true) => {
+                crate::i18n::tr("FFmpeg (CPU · HDR映射)", "FFmpeg (CPU · HDR Tone-Map)")
+            }
             (false, false) => "FFmpeg (CPU)",
         }
     }

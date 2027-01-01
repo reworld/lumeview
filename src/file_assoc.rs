@@ -756,22 +756,22 @@ pub fn register_context_menu() -> Result<()> {
     let entries = [
         (
             r"Software\Classes\SystemFileAssociations\image\shell\LumeView",
-            "用 LumeView 查看",
+            crate::i18n::tr("用 LumeView 查看", "View with LumeView"),
             open_file_cmd.as_str(),
         ),
         (
             r"Software\Classes\SystemFileAssociations\video\shell\LumeView",
-            "用 LumeView 播放",
+            crate::i18n::tr("用 LumeView 播放", "Play with LumeView"),
             open_file_cmd.as_str(),
         ),
         (
             r"Software\Classes\Directory\shell\LumeView",
-            "用 LumeView 浏览此文件夹",
+            crate::i18n::tr("用 LumeView 浏览此文件夹", "Browse folder in LumeView"),
             open_file_cmd.as_str(),
         ),
         (
             r"Software\Classes\Directory\Background\shell\LumeView",
-            "用 LumeView 浏览此文件夹",
+            crate::i18n::tr("用 LumeView 浏览此文件夹", "Browse folder in LumeView"),
             open_bg_cmd.as_str(),
         ),
     ];
@@ -867,16 +867,16 @@ pub fn query_format_statuses(
                 std::path::Path::new(&exe)
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("其他应用")
+                    .unwrap_or_else(|| crate::i18n::tr("其他应用", "Other App"))
                     .to_string()
             } else if let Some(pid) = user_choice_prog_id {
                 if pid.starts_with("AppX") {
-                    "系统应用".to_string()
+                    crate::i18n::tr("系统应用", "System App").to_string()
                 } else {
                     pid
                 }
             } else {
-                "未设置".to_string()
+                crate::i18n::tr("未设置", "Not Set").to_string()
             };
 
             FormatAssocStatus {
@@ -929,10 +929,23 @@ pub fn register_file_associations(
     let icon = format!("\"{exe_str}\",0");
 
     // 1. Register dedicated ProgIDs per media category (with FTA_OpenIsSafe & "%L" long path).
+    let app_desc = crate::i18n::tr(
+        "轻量 GPU 图片、RAW 与视频浏览器",
+        "Lightweight GPU image, RAW, and video viewer",
+    );
     for (prog_id, doc_name) in [
-        (PROG_ID_IMAGE, "LumeView 图片"),
-        (PROG_ID_RAW, "LumeView 相机 RAW"),
-        (PROG_ID_VIDEO, "LumeView 视频"),
+        (
+            PROG_ID_IMAGE,
+            crate::i18n::tr("LumeView 图片", "LumeView Image"),
+        ),
+        (
+            PROG_ID_RAW,
+            crate::i18n::tr("LumeView 相机 RAW", "LumeView Camera RAW"),
+        ),
+        (
+            PROG_ID_VIDEO,
+            crate::i18n::tr("LumeView 视频", "LumeView Video"),
+        ),
     ] {
         let prog_rel = format!(r"Software\Classes\{prog_id}");
         let root_k = win_reg::RegKey::create_hkcu(&prog_rel)?;
@@ -946,10 +959,7 @@ pub fn register_file_associations(
             .set_sz(None, &command)?;
         let app_key = win_reg::RegKey::create_hkcu(&format!(r"{prog_rel}\Application"))?;
         app_key.set_sz(Some("ApplicationName"), "LumeView")?;
-        app_key.set_sz(
-            Some("ApplicationDescription"),
-            "轻量 GPU 图片、RAW 与视频浏览器",
-        )?;
+        app_key.set_sz(Some("ApplicationDescription"), app_desc)?;
         app_key.set_sz(Some("ApplicationIcon"), &icon)?;
     }
 
@@ -986,10 +996,7 @@ pub fn register_file_associations(
     // 3. Rewrite Capabilities\FileAssociations cleanly (delete stale entries first!).
     let cap_key = win_reg::RegKey::create_hkcu(CAPABILITIES_REL)?;
     cap_key.set_sz(Some("ApplicationName"), "LumeView")?;
-    cap_key.set_sz(
-        Some("ApplicationDescription"),
-        "轻量 GPU 图片、RAW 与视频浏览器",
-    )?;
+    cap_key.set_sz(Some("ApplicationDescription"), app_desc)?;
     cap_key.set_sz(Some("ApplicationIcon"), &icon)?;
 
     win_reg::RegKey::create_hkcu(REGISTERED_APPS_REL)?
@@ -1028,7 +1035,14 @@ pub fn register_file_associations(
 
     // 4. Create per-user Start Menu shortcut so Windows Search & Settings index LumeView cleanly.
     if let Some(lnk) = win_reg::start_menu_shortcut_path() {
-        let _ = win_reg::create_shortcut(&exe, &lnk, "LumeView 图片、RAW 与视频浏览器");
+        let _ = win_reg::create_shortcut(
+            &exe,
+            &lnk,
+            crate::i18n::tr(
+                "LumeView 图片、RAW 与视频浏览器",
+                "LumeView Image, RAW & Video Viewer",
+            ),
+        );
     }
 
     win_reg::notify_assoc_changed();

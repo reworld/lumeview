@@ -39,7 +39,7 @@ impl LumeView {
 
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !path.exists() {
-            self.show_toast("路径不存在", cx);
+            self.show_toast(tr("路径不存在", "Path does not exist"), cx);
             return;
         }
         if self.compare_active {
@@ -55,12 +55,12 @@ impl LumeView {
             return;
         }
         if !is_supported_media(&path) {
-            self.show_toast("不支持此文件格式", cx);
+            self.show_toast(tr("不支持此文件格式", "Unsupported file format"), cx);
             return;
         }
 
         let Some(parent) = path.parent().map(Path::to_path_buf) else {
-            self.show_toast("无法定位所在文件夹", cx);
+            self.show_toast(tr("无法定位所在文件夹", "Cannot locate parent folder"), cx);
             return;
         };
 
@@ -159,7 +159,7 @@ impl LumeView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开图片或视频".into()),
+            prompt: Some(tr("打开图片或视频", "Open Image or Video").into()),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -181,7 +181,13 @@ impl LumeView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("选择多个图片或视频进行对比".into()),
+            prompt: Some(
+                tr(
+                    "选择多个图片或视频进行对比",
+                    "Select Multiple Files to Compare",
+                )
+                .into(),
+            ),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -203,7 +209,7 @@ impl LumeView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("打开文件夹".into()),
+            prompt: Some(tr("打开文件夹", "Open Folder").into()),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -563,9 +569,9 @@ impl LumeView {
         }
         self.show_toast(
             if added {
-                "已加入收藏 ★"
+                tr("已加入收藏 ★", "Added to Favorites ★")
             } else {
-                "已取消收藏"
+                tr("已取消收藏", "Removed from Favorites")
             },
             cx,
         );
@@ -584,9 +590,12 @@ impl LumeView {
         self.apply_entries_filter(cur_path, window, cx);
         self.show_toast(
             if self.favorites_only {
-                "筛选: 仅收藏 ★"
+                tr("筛选: 仅收藏 ★", "Filter: Favorites ★")
             } else {
-                "显示全部（取消收藏筛选）"
+                tr(
+                    "显示全部（取消收藏筛选）",
+                    "Showing all (favorites filter off)",
+                )
             },
             cx,
         );
@@ -612,9 +621,9 @@ impl LumeView {
         self.apply_entries_filter(cur_path, window, cx);
         self.show_toast(
             if next {
-                "已显示 RAW 文件"
+                tr("已显示 RAW 文件", "Showing RAW files")
             } else {
-                "已隐藏 RAW 文件"
+                tr("已隐藏 RAW 文件", "Hiding RAW files")
             },
             cx,
         );
@@ -627,7 +636,7 @@ impl LumeView {
         self.favorites_only = false;
         self.config.save();
         self.apply_entries_filter(cur_path, window, cx);
-        self.show_toast("已重置筛选", cx);
+        self.show_toast(tr("已重置筛选", "Filters reset"), cx);
     }
 
     /// Re-filters and re-sorts `all_entries` into `entries` with zero disk I/O.
@@ -659,9 +668,19 @@ impl LumeView {
                     .map(|d| self.folder_tree.immediate_subdir_count(d))
                     .unwrap_or(0);
                 if subdir_count > 0 {
-                    format!("此文件夹暂无直接图片或视频，左侧可切换 {subdir_count} 个子文件夹")
+                    if is_en() {
+                        format!(
+                            "No images or videos directly in this folder; {subdir_count} subfolders available on the left"
+                        )
+                    } else {
+                        format!("此文件夹暂无直接图片或视频，左侧可切换 {subdir_count} 个子文件夹")
+                    }
                 } else {
-                    "此文件夹中没有找到支持的图片、RAW 或视频文件".to_string()
+                    tr(
+                        "此文件夹中没有找到支持的图片、RAW 或视频文件",
+                        "No supported images, RAW files, or videos found in this folder",
+                    )
+                    .to_string()
                 }
             } else {
                 let raw_hidden =
@@ -671,13 +690,20 @@ impl LumeView {
                     && self.config.media_filter == MediaFilter::All
                     && raw_hidden
                 {
-                    format!(
-                        "此文件夹仅包含 {} 个 RAW 文件（已默认隐藏 RAW，可点“显示 RAW”或“仅RAW”查看）",
-                        self.all_entries.len()
-                    )
+                    if is_en() {
+                        format!(
+                            "This folder contains {} RAW files (RAW is hidden by default — click \"Show RAW\" or \"RAW Only\" to view)",
+                            self.all_entries.len()
+                        )
+                    } else {
+                        format!(
+                            "此文件夹仅包含 {} 个 RAW 文件（已默认隐藏 RAW，可点“显示 RAW”或“仅RAW”查看）",
+                            self.all_entries.len()
+                        )
+                    }
                 } else {
                     let desc = if self.favorites_only {
-                        "仅收藏".to_string()
+                        tr("仅收藏", "Favorites").to_string()
                     } else {
                         self.ext_filter
                             .as_deref()
@@ -685,14 +711,21 @@ impl LumeView {
                             .unwrap_or_else(|| self.config.media_filter.label().to_string())
                     };
                     let suffix = if raw_hidden {
-                        "，已默认隐藏 RAW"
+                        tr("，已默认隐藏 RAW", ", RAW hidden")
                     } else {
                         ""
                     };
-                    format!(
-                        "当前筛选（{desc}{suffix}）下没有匹配文件，共 {} 项",
-                        self.all_entries.len()
-                    )
+                    if is_en() {
+                        format!(
+                            "No files match current filter ({desc}{suffix}); {} total items",
+                            self.all_entries.len()
+                        )
+                    } else {
+                        format!(
+                            "当前筛选（{desc}{suffix}）下没有匹配文件，共 {} 项",
+                            self.all_entries.len()
+                        )
+                    }
                 }
             };
             self.folder_empty_message = Some(msg);
@@ -733,7 +766,14 @@ impl LumeView {
         self.ext_filter = None;
         self.config.save();
         self.apply_entries_filter(cur_path, window, cx);
-        self.show_toast(format!("筛选: {}", filter.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Filter: {}", filter.label())
+            } else {
+                format!("筛选: {}", filter.label())
+            },
+            cx,
+        );
     }
 
     pub fn set_ext_filter(
@@ -773,15 +813,23 @@ impl LumeView {
         }
         self.update_window_title(window);
         self.show_toast(
-            format!(
-                "排序: {} ({})",
-                self.config.sort_by.label(),
-                if self.config.sort_desc {
-                    "倒序"
-                } else {
-                    "正序"
-                }
-            ),
+            if is_en() {
+                format!(
+                    "Sort: {} ({})",
+                    self.config.sort_by.label(),
+                    if self.config.sort_desc { "Desc" } else { "Asc" }
+                )
+            } else {
+                format!(
+                    "排序: {} ({})",
+                    self.config.sort_by.label(),
+                    if self.config.sort_desc {
+                        "倒序"
+                    } else {
+                        "正序"
+                    }
+                )
+            },
             cx,
         );
         cx.notify();

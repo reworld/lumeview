@@ -467,7 +467,11 @@ pub fn install_component(
         set_stage(
             progress,
             TransferPhase::Downloading,
-            format!("正在下载 {}…", release.asset_name),
+            if crate::i18n::is_en() {
+                format!("Downloading {}…", release.asset_name)
+            } else {
+                format!("正在下载 {}…", release.asset_name)
+            },
             0,
             release.asset_size,
         );
@@ -479,41 +483,54 @@ pub fn install_component(
             cancel,
         )?;
         if cancel.load(AtomicOrdering::Relaxed) {
-            return Err(anyhow!("下载已取消"));
+            return Err(anyhow!(
+                "{}",
+                crate::i18n::tr("下载已取消", "Download cancelled")
+            ));
         }
 
         set_stage(
             progress,
             TransferPhase::Verifying,
-            "正在校验 SHA-256 完整性…".to_string(),
+            crate::i18n::tr("正在校验 SHA-256 完整性…", "Verifying SHA-256 integrity…").to_string(),
             0,
             0,
         );
         let actual_sha = sha256_file(&archive_path)?;
         if let Some(cs_url) = &release.checksum_url {
-            let cs_text = http_get_text(cs_url).context(
+            let cs_text = http_get_text(cs_url).context(crate::i18n::tr(
                 "拉取官方 SHA-256 校验文件失败，为保障安全已中止安装（请检查网络后重试）",
-            )?;
+                "Failed to fetch official SHA-256 checksum file; installation aborted for safety (check network and retry)",
+            ))?;
             let expected = extract_sha256_from_text(&cs_text, Some(&release.asset_name))
                 .ok_or_else(|| {
-                    anyhow!(
-                        "校验文件中未找到 {} 对应的 SHA-256 摘要，已中止安装",
-                        release.asset_name
-                    )
+                    if crate::i18n::is_en() {
+                        anyhow!(
+                            "SHA-256 digest for {} not found in checksum file; installation aborted",
+                            release.asset_name
+                        )
+                    } else {
+                        anyhow!(
+                            "校验文件中未找到 {} 对应的 SHA-256 摘要，已中止安装",
+                            release.asset_name
+                        )
+                    }
                 })?;
             if !actual_sha.eq_ignore_ascii_case(&expected) {
-                return Err(anyhow!(
-                    "SHA-256 校验失败（期望 {}…，实际 {}…）",
-                    &expected[..12.min(expected.len())],
-                    &actual_sha[..12.min(actual_sha.len())]
-                ));
+                let exp_short = &expected[..12.min(expected.len())];
+                let act_short = &actual_sha[..12.min(actual_sha.len())];
+                return Err(if crate::i18n::is_en() {
+                    anyhow!("SHA-256 mismatch (expected {exp_short}…, got {act_short}…)")
+                } else {
+                    anyhow!("SHA-256 校验失败（期望 {exp_short}…，实际 {act_short}…）")
+                });
             }
         }
 
         set_stage(
             progress,
             TransferPhase::Extracting,
-            "正在解压组件文件…".to_string(),
+            crate::i18n::tr("正在解压组件文件…", "Extracting component files…").to_string(),
             0,
             0,
         );
@@ -524,7 +541,11 @@ pub fn install_component(
         set_stage(
             progress,
             TransferPhase::Installing,
-            format!("正在安装 {} 文件…", release.kind.display_name()),
+            if crate::i18n::is_en() {
+                format!("Installing {} files…", release.kind.display_name())
+            } else {
+                format!("正在安装 {} 文件…", release.kind.display_name())
+            },
             0,
             0,
         );
@@ -612,7 +633,13 @@ pub fn install_component(
             published_at: release.published_at.clone(),
         };
         write_component_manifest(release.kind, &manifest)?;
-        set_stage(progress, TransferPhase::Done, "安装完成".to_string(), 0, 0);
+        set_stage(
+            progress,
+            TransferPhase::Done,
+            crate::i18n::tr("安装完成", "Installation complete").to_string(),
+            0,
+            0,
+        );
         Ok(installed_target)
     })();
 
@@ -670,7 +697,11 @@ pub fn download_and_stage_app_update(
     set_stage(
         progress,
         TransferPhase::Downloading,
-        format!("正在下载 {asset_name}…"),
+        if crate::i18n::is_en() {
+            format!("Downloading {asset_name}…")
+        } else {
+            format!("正在下载 {asset_name}…")
+        },
         0,
         release.asset_size,
     );
@@ -683,13 +714,16 @@ pub fn download_and_stage_app_update(
     )?;
     if cancel.load(AtomicOrdering::Relaxed) {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err(anyhow!("下载已取消"));
+        return Err(anyhow!(
+            "{}",
+            crate::i18n::tr("下载已取消", "Download cancelled")
+        ));
     }
 
     set_stage(
         progress,
         TransferPhase::Verifying,
-        "正在校验安装包 SHA-256…".to_string(),
+        crate::i18n::tr("正在校验安装包 SHA-256…", "Verifying package SHA-256…").to_string(),
         0,
         0,
     );
@@ -698,17 +732,19 @@ pub fn download_and_stage_app_update(
         && !actual_sha.eq_ignore_ascii_case(expected)
     {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err(anyhow!(
-            "安装包 SHA-256 校验失败（期望 {}…，实际 {}…）",
-            &expected[..12.min(expected.len())],
-            &actual_sha[..12.min(actual_sha.len())]
-        ));
+        let exp_short = &expected[..12.min(expected.len())];
+        let act_short = &actual_sha[..12.min(actual_sha.len())];
+        return Err(if crate::i18n::is_en() {
+            anyhow!("Package SHA-256 mismatch (expected {exp_short}…, got {act_short}…)")
+        } else {
+            anyhow!("安装包 SHA-256 校验失败（期望 {exp_short}…，实际 {act_short}…）")
+        });
     }
 
     set_stage(
         progress,
         TransferPhase::Extracting,
-        "正在解压新版本…".to_string(),
+        crate::i18n::tr("正在解压新版本…", "Extracting new release…").to_string(),
         0,
         0,
     );
@@ -720,12 +756,19 @@ pub fn download_and_stage_app_update(
     set_stage(
         progress,
         TransferPhase::Installing,
-        "正在准备更新文件…".to_string(),
+        crate::i18n::tr("正在准备更新文件…", "Preparing update files…").to_string(),
         0,
         0,
     );
-    let new_exe = find_file_recursive(&extract_dir, &["lumeview.exe"])
-        .ok_or_else(|| anyhow!("更新包中未找到 lumeview.exe"))?;
+    let new_exe = find_file_recursive(&extract_dir, &["lumeview.exe"]).ok_or_else(|| {
+        anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "更新包中未找到 lumeview.exe",
+                "lumeview.exe not found in update package"
+            )
+        )
+    })?;
 
     let current_exe = std::env::current_exe().context("无法获取当前程序路径")?;
     let exe_dir = current_exe

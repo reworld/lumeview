@@ -19,6 +19,7 @@ use crate::folder::{
     scan_directory, sort_entries, summarize_extensions,
 };
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
+use crate::i18n::{is_en, tr};
 use crate::mpv::{
     MpvEnhanceStatus, MpvOpenOptions, MpvPlayer, MpvTrack, MpvTrackKind, extract_window_hwnd,
     find_libmpv,
@@ -220,7 +221,11 @@ impl ActiveVideoPlayer {
         match self {
             Self::Mpv(p) => p.add_external_subtitle(path),
             Self::Ffmpeg(_) => Err(anyhow::anyhow!(
-                "当前处于 FFmpeg 兜底模式，请启用 libmpv 加载字幕"
+                "{}",
+                tr(
+                    "当前处于 FFmpeg 兜底模式，请启用 libmpv 加载字幕",
+                    "Currently in FFmpeg fallback mode; enable libmpv to load subtitles",
+                )
             )),
         }
     }
@@ -1077,10 +1082,15 @@ impl LumeView {
 
     pub fn update_window_title(&self, window: &mut Window) {
         if self.compare_active {
-            window.set_window_title(&format!(
-                "对比模式 ({} 项) — LumeView",
-                self.compare_selection.len()
-            ));
+            let title = if is_en() {
+                format!(
+                    "Compare Mode ({} items) — LumeView",
+                    self.compare_selection.len()
+                )
+            } else {
+                format!("对比模式 ({} 项) — LumeView", self.compare_selection.len())
+            };
+            window.set_window_title(&title);
             return;
         }
         if let Some(entry) = self.current_entry() {

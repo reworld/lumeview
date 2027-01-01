@@ -160,15 +160,27 @@ fn update_xmp_rating_text(content: &str, rating: u8) -> String {
 pub fn validate_new_stem(raw: &str) -> Result<String> {
     let stem = raw.trim();
     if stem.is_empty() {
-        return Err(anyhow!("文件名不能为空"));
+        return Err(anyhow!(
+            "{}",
+            crate::i18n::tr("文件名不能为空", "Filename cannot be empty")
+        ));
     }
     if stem.ends_with('.') || stem.ends_with(' ') {
-        return Err(anyhow!("文件名不能以空格或句点结尾"));
+        return Err(anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "文件名不能以空格或句点结尾",
+                "Filename cannot end with a space or period",
+            )
+        ));
     }
     if stem.chars().any(|c| {
         matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
     }) {
-        return Err(anyhow!("文件名包含非法字符"));
+        return Err(anyhow!(
+            "{}",
+            crate::i18n::tr("文件名包含非法字符", "Filename contains invalid characters")
+        ));
     }
     let upper = stem.to_ascii_uppercase();
     if matches!(
@@ -196,7 +208,13 @@ pub fn validate_new_stem(raw: &str) -> Result<String> {
             | "LPT8"
             | "LPT9"
     ) {
-        return Err(anyhow!("文件名不能使用系统保留名称"));
+        return Err(anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "文件名不能使用系统保留名称",
+                "Filename cannot use a Windows reserved name",
+            )
+        ));
     }
     Ok(stem.to_string())
 }
@@ -217,15 +235,22 @@ pub fn rename_media_with_companion(
         _ => parent.join(&new_stem),
     };
     if same_path_ci(primary, &new_primary) {
-        return Err(anyhow!("新文件名与当前名称相同"));
+        return Err(anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "新文件名与当前名称相同",
+                "New filename is the same as the current one"
+            )
+        ));
     }
     if new_primary.exists() {
+        let fname = new_primary
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         return Err(anyhow!(
-            "目标文件已存在: {}",
-            new_primary
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+            "{}: {fname}",
+            crate::i18n::tr("目标文件已存在", "Target file already exists")
         ));
     }
 
@@ -236,12 +261,16 @@ pub fn rename_media_with_companion(
             .unwrap_or("raw");
         let raw_dst = parent.join(format!("{new_stem}.{raw_ext}"));
         if raw_dst.exists() && !same_path_ci(raw_src, &raw_dst) {
+            let fname = raw_dst
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             return Err(anyhow!(
-                "同名 RAW 目标文件已存在: {}",
-                raw_dst
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                "{}: {fname}",
+                crate::i18n::tr(
+                    "同名 RAW 目标文件已存在",
+                    "Paired RAW target already exists"
+                )
             ));
         }
         Some((raw_src.to_path_buf(), raw_dst))
@@ -249,14 +278,22 @@ pub fn rename_media_with_companion(
         None
     };
 
-    fs::rename(primary, &new_primary)
-        .with_context(|| format!("重命名失败: {}", primary.display()))?;
+    fs::rename(primary, &new_primary).with_context(|| {
+        format!(
+            "{}: {}",
+            crate::i18n::tr("重命名失败", "Rename failed"),
+            primary.display()
+        )
+    })?;
 
     let renamed_raw = if let Some((raw_src, raw_dst)) = companion_plan {
         if let Err(err) = fs::rename(&raw_src, &raw_dst) {
             // Roll back primary rename if companion rename failed.
             let _ = fs::rename(&new_primary, primary);
-            return Err(anyhow!("同步重命名 RAW 失败: {err}"));
+            return Err(anyhow!(
+                "{}: {err}",
+                crate::i18n::tr("同步重命名 RAW 失败", "Failed to rename paired RAW")
+            ));
         }
         Some(raw_dst)
     } else {

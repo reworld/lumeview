@@ -165,7 +165,14 @@ impl LumeView {
             self.show_video_enhance_menu = false;
         }
         self.config.save();
-        self.show_toast(format!("视频引擎: {}", engine.label()), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Video engine: {}", engine.label())
+            } else {
+                format!("视频引擎: {}", engine.label())
+            },
+            cx,
+        );
         self.reload_active_video_if_any(window, cx);
         cx.notify();
     }
@@ -175,9 +182,9 @@ impl LumeView {
         self.config.save();
         self.show_toast(
             if self.config.video_hwdec {
-                "硬件解码 (D3D11VA): 开"
+                tr("硬件解码 (D3D11VA): 开", "Hardware decode (D3D11VA): On")
             } else {
-                "硬件解码 (D3D11VA): 关"
+                tr("硬件解码 (D3D11VA): 关", "Hardware decode (D3D11VA): Off")
             },
             cx,
         );
@@ -190,9 +197,12 @@ impl LumeView {
         self.config.save();
         self.show_toast(
             if self.config.video_hdr_passthrough {
-                "libmpv HDR 原生直通: 开"
+                tr("libmpv HDR 原生直通: 开", "libmpv HDR passthrough: On")
             } else {
-                "libmpv HDR 原生直通: 关（统一映射 SDR）"
+                tr(
+                    "libmpv HDR 原生直通: 关（统一映射 SDR）",
+                    "libmpv HDR passthrough: Off (SDR tone-mapping)",
+                )
             },
             cx,
         );
@@ -216,9 +226,22 @@ impl LumeView {
             applied_ok = mpv.set_hdr_hint_mode(mode);
         }
         if applied_ok {
-            self.show_toast(format!("HDR 输出模式: {}", mode.label()), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("HDR output mode: {}", mode.label())
+                } else {
+                    format!("HDR 输出模式: {}", mode.label())
+                },
+                cx,
+            );
         } else {
-            self.show_toast("当前 libmpv 不支持 target-colorspace-hint-mode 选项", cx);
+            self.show_toast(
+                tr(
+                    "当前 libmpv 不支持 target-colorspace-hint-mode 选项",
+                    "Current libmpv does not support target-colorspace-hint-mode",
+                ),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -292,11 +315,17 @@ impl LumeView {
         self.config.save();
 
         let msg = if turning_on && !self.config.video_hwdec {
-            "已开启 RTX VSR 2× 超分（建议开启 D3D11VA 硬解以获零拷贝性能）"
+            tr(
+                "已开启 RTX VSR 2× 超分（建议开启 D3D11VA 硬解以获零拷贝性能）",
+                "RTX VSR 2× enabled (enable D3D11VA hwdec for zero-copy performance)",
+            )
         } else if turning_on {
-            "已开启 RTX VSR 2× 超分（后续播放默认开启）"
+            tr(
+                "已开启 RTX VSR 2× 超分（后续播放默认开启）",
+                "RTX VSR 2× enabled (saved as default)",
+            )
         } else {
-            "已关闭 RTX VSR 2× 超分"
+            tr("已关闭 RTX VSR 2× 超分", "RTX VSR 2× disabled")
         };
         self.show_toast(msg, cx);
         self.apply_video_enhance_change(window, cx);
@@ -308,11 +337,17 @@ impl LumeView {
         self.config.save();
 
         let msg = if turning_on && !self.config.video_hwdec {
-            "已开启 RTX Video HDR（建议开启 D3D11VA 硬解，且需 Windows HDR 开启）"
+            tr(
+                "已开启 RTX Video HDR（建议开启 D3D11VA 硬解，且需 Windows HDR 开启）",
+                "RTX Video HDR enabled (requires Windows HDR; D3D11VA recommended)",
+            )
         } else if turning_on {
-            "已开启 RTX Video HDR（需 Windows HDR 开启，后续默认开启）"
+            tr(
+                "已开启 RTX Video HDR（需 Windows HDR 开启，后续默认开启）",
+                "RTX Video HDR enabled (requires Windows HDR; saved as default)",
+            )
         } else {
-            "已关闭 RTX Video HDR"
+            tr("已关闭 RTX Video HDR", "RTX Video HDR disabled")
         };
         self.show_toast(msg, cx);
         self.apply_video_enhance_change(window, cx);
@@ -331,9 +366,15 @@ impl LumeView {
         self.config.save();
 
         let msg = match mode {
-            VideoInterpMode::Off => "已关闭视频补帧/平滑",
-            VideoInterpMode::DisplayResample => "已开启平滑混合（消除顿挫，后续默认开启）",
-            VideoInterpMode::PlaceboMotion => "已开启运动插值（libplacebo，后续默认开启）",
+            VideoInterpMode::Off => tr("已关闭视频补帧/平滑", "Frame interpolation disabled"),
+            VideoInterpMode::DisplayResample => tr(
+                "已开启平滑混合（消除顿挫，后续默认开启）",
+                "Smooth Blend enabled (eliminates judder; saved as default)",
+            ),
+            VideoInterpMode::PlaceboMotion => tr(
+                "已开启运动插值（libplacebo，后续默认开启）",
+                "Motion Interpolation enabled (libplacebo; saved as default)",
+            ),
         };
         self.show_toast(msg, cx);
         self.apply_video_enhance_change(window, cx);
@@ -344,7 +385,13 @@ impl LumeView {
             files: true,
             directories: true,
             multiple: false,
-            prompt: Some("选择 libmpv-2.dll 或所在目录".into()),
+            prompt: Some(
+                tr(
+                    "选择 libmpv-2.dll 或所在目录",
+                    "Select libmpv-2.dll or its folder",
+                )
+                .into(),
+            ),
         });
         let weak_win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -375,10 +422,23 @@ impl LumeView {
         self.mpv_dll_path = found.clone();
         self.refresh_local_component_status(cx);
         if let Some(p) = found {
-            self.show_toast(format!("已检测到 libmpv: {}", p.display()), cx);
+            self.show_toast(
+                if is_en() {
+                    format!("Detected libmpv: {}", p.display())
+                } else {
+                    format!("已检测到 libmpv: {}", p.display())
+                },
+                cx,
+            );
             self.reload_active_video_if_any(window, cx);
         } else {
-            self.show_toast("未在指定路径或托管目录中找到 libmpv-2.dll", cx);
+            self.show_toast(
+                tr(
+                    "未在指定路径或托管目录中找到 libmpv-2.dll",
+                    "libmpv-2.dll not found at the specified path or managed directory",
+                ),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -401,7 +461,13 @@ impl LumeView {
                 match res {
                     Ok(info) => {
                         let msg = if info.is_newer {
-                            format!("发现新版本 {}！", info.tag_name)
+                            if is_en() {
+                                format!("New version {} available!", info.tag_name)
+                            } else {
+                                format!("发现新版本 {}！", info.tag_name)
+                            }
+                        } else if is_en() {
+                            format!("Up to date ({})", info.tag_name)
                         } else {
                             format!("当前已是最新版本 ({})", info.tag_name)
                         };
@@ -461,7 +527,13 @@ impl LumeView {
                                         m.tag == info.tag_name && m.asset_name == info.asset_name
                                     });
                                 let msg = if up_to_date {
-                                    format!("libmpv 已是最新版本 ({})", info.tag_name)
+                                    if is_en() {
+                                        format!("libmpv is up to date ({})", info.tag_name)
+                                    } else {
+                                        format!("libmpv 已是最新版本 ({})", info.tag_name)
+                                    }
+                                } else if is_en() {
+                                    format!("Found libmpv build {}", info.tag_name)
                                 } else {
                                     format!("检测到 libmpv 构建版本 {}", info.tag_name)
                                 };
@@ -481,7 +553,13 @@ impl LumeView {
                                         m.tag == info.tag_name && m.asset_name == info.asset_name
                                     });
                                 let msg = if up_to_date {
-                                    format!("FFmpeg 已是最新版本 ({})", info.tag_name)
+                                    if is_en() {
+                                        format!("FFmpeg is up to date ({})", info.tag_name)
+                                    } else {
+                                        format!("FFmpeg 已是最新版本 ({})", info.tag_name)
+                                    }
+                                } else if is_en() {
+                                    format!("Found FFmpeg build {}", info.tag_name)
                                 } else {
                                     format!("检测到 FFmpeg 构建版本 {}", info.tag_name)
                                 };
@@ -506,7 +584,13 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         if self.active_transfer_label.is_some() {
-            self.show_toast("已有下载任务进行中，请稍候或先取消", cx);
+            self.show_toast(
+                tr(
+                    "已有下载任务进行中，请稍候或先取消",
+                    "A download is already in progress; wait or cancel it first",
+                ),
+                cx,
+            );
             return;
         }
         let prev_video_error = self.video_error.clone();
@@ -522,12 +606,20 @@ impl LumeView {
             ComponentKind::Mpv => self.mpv_release.clone(),
             ComponentKind::Ffmpeg => self.ffmpeg_release.clone(),
         };
-        self.active_transfer_label = Some(format!("正在安装 {}", kind.display_name()));
+        self.active_transfer_label = Some(if is_en() {
+            format!("Installing {}", kind.display_name())
+        } else {
+            format!("正在安装 {}", kind.display_name())
+        });
         self.active_transfer_component = Some(kind);
         {
             let mut g = self.transfer_progress.lock();
             g.phase = TransferPhase::Preparing;
-            g.stage = format!("正在获取 {} 最新版本信息…", kind.display_name());
+            g.stage = if is_en() {
+                format!("Fetching latest {} release info…", kind.display_name())
+            } else {
+                format!("正在获取 {} 最新版本信息…", kind.display_name())
+            };
             g.downloaded = 0;
             g.total = 0;
         }
@@ -575,7 +667,14 @@ impl LumeView {
                                 }
                             }
                             t.refresh_local_component_status(cx);
-                            t.show_toast(format!("{} 安装完成，已生效！", kind.display_name()), cx);
+                            t.show_toast(
+                                if is_en() {
+                                    format!("{} installed and active!", kind.display_name())
+                                } else {
+                                    format!("{} 安装完成，已生效！", kind.display_name())
+                                },
+                                cx,
+                            );
                             if t.compare_active {
                                 if kind == ComponentKind::Ffmpeg {
                                     t.compare_video_errors.clear();
@@ -590,7 +689,14 @@ impl LumeView {
                                 ComponentKind::Mpv => t.mpv_check_error = Some(e.clone()),
                                 ComponentKind::Ffmpeg => t.ffmpeg_check_error = Some(e.clone()),
                             }
-                            t.show_toast(format!("{} 安装未完成: {e}", kind.display_name()), cx);
+                            t.show_toast(
+                                if is_en() {
+                                    format!("{} installation incomplete: {e}", kind.display_name())
+                                } else {
+                                    format!("{} 安装未完成: {e}", kind.display_name())
+                                },
+                                cx,
+                            );
                         }
                     }
                     cx.notify();
@@ -616,7 +722,14 @@ impl LumeView {
                 self.video_tools = tools.clone();
                 self.cache.set_video_tools(tools);
                 self.refresh_local_component_status(cx);
-                self.show_toast(format!("已清理托管的 {}", kind.display_name()), cx);
+                self.show_toast(
+                    if is_en() {
+                        format!("Removed managed {}", kind.display_name())
+                    } else {
+                        format!("已清理托管的 {}", kind.display_name())
+                    },
+                    cx,
+                );
             }
             Err(e) => {
                 self.show_toast(format!("{e:#}"), cx);
@@ -627,21 +740,35 @@ impl LumeView {
 
     pub fn start_app_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_transfer_label.is_some() {
-            self.show_toast("已有下载任务进行中，请稍候或先取消", cx);
+            self.show_toast(
+                tr(
+                    "已有下载任务进行中，请稍候或先取消",
+                    "A download is already in progress; wait or cancel it first",
+                ),
+                cx,
+            );
             return;
         }
         let Some(rel) = self.app_release.clone() else {
             self.check_app_update(cx);
             return;
         };
-        self.active_transfer_label = Some(format!("正在下载 LumeView {}", rel.tag_name));
+        self.active_transfer_label = Some(if is_en() {
+            format!("Downloading LumeView {}", rel.tag_name)
+        } else {
+            format!("正在下载 LumeView {}", rel.tag_name)
+        });
         self.active_transfer_component = None;
         self.staged_app_update = None;
         self.app_update_error = None;
         {
             let mut g = self.transfer_progress.lock();
             g.phase = TransferPhase::Preparing;
-            g.stage = format!("准备下载 {}…", rel.tag_name);
+            g.stage = if is_en() {
+                format!("Preparing download {}…", rel.tag_name)
+            } else {
+                format!("准备下载 {}…", rel.tag_name)
+            };
             g.downloaded = 0;
             g.total = rel.asset_size;
         }
@@ -664,19 +791,28 @@ impl LumeView {
                 match res {
                     Ok(staged) => {
                         let msg = match &staged {
-                            StagedAppUpdate::ReadyToRestart { .. } => {
-                                "新版本已校验就绪，点击「立即替换并重启」生效"
-                            }
-                            StagedAppUpdate::ManualFolder { .. } => {
-                                "当前程序目录只读，新版本已解压至临时目录"
-                            }
+                            StagedAppUpdate::ReadyToRestart { .. } => tr(
+                                "新版本已校验就绪，点击「立即替换并重启」生效",
+                                "Update verified and ready — click \"Replace & Restart\" to apply",
+                            ),
+                            StagedAppUpdate::ManualFolder { .. } => tr(
+                                "当前程序目录只读，新版本已解压至临时目录",
+                                "App folder is read-only; update extracted to temp folder",
+                            ),
                         };
                         t.staged_app_update = Some(staged);
                         t.show_toast(msg, cx);
                     }
                     Err(e) => {
                         t.app_update_error = Some(e.clone());
-                        t.show_toast(format!("更新下载失败: {e}"), cx);
+                        t.show_toast(
+                            if is_en() {
+                                format!("Update download failed: {e}")
+                            } else {
+                                format!("更新下载失败: {e}")
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -699,7 +835,14 @@ impl LumeView {
                     cx.quit();
                 }
                 Err(e) => {
-                    self.show_toast(format!("启动更新替换程序失败: {e:#}"), cx);
+                    self.show_toast(
+                        if is_en() {
+                            format!("Failed to launch updater: {e:#}")
+                        } else {
+                            format!("启动更新替换程序失败: {e:#}")
+                        },
+                        cx,
+                    );
                 }
             },
             StagedAppUpdate::ManualFolder { folder_path } => {
@@ -721,7 +864,7 @@ impl LumeView {
 
     pub fn cancel_active_transfer(&mut self, cx: &mut Context<Self>) {
         self.transfer_cancel.store(true, AtomicOrdering::Relaxed);
-        self.show_toast("正在取消下载…", cx);
+        self.show_toast(tr("正在取消下载…", "Cancelling download…"), cx);
         cx.notify();
     }
 
@@ -917,14 +1060,34 @@ impl LumeView {
                 match (removing, res) {
                     (true, Ok(())) => {
                         t.context_menu_registered = false;
-                        t.show_toast("已移除资源管理器右键菜单", cx);
+                        t.show_toast(
+                            tr("已移除资源管理器右键菜单", "Removed Explorer context menu"),
+                            cx,
+                        );
                     }
-                    (true, Err(e)) => t.show_toast(format!("移除右键菜单失败: {e}"), cx),
+                    (true, Err(e)) => t.show_toast(
+                        if is_en() {
+                            format!("Failed to remove context menu: {e}")
+                        } else {
+                            format!("移除右键菜单失败: {e}")
+                        },
+                        cx,
+                    ),
                     (false, Ok(())) => {
                         t.context_menu_registered = true;
-                        t.show_toast("已开启资源管理器右键菜单", cx);
+                        t.show_toast(
+                            tr("已开启资源管理器右键菜单", "Added Explorer context menu"),
+                            cx,
+                        );
                     }
-                    (false, Err(e)) => t.show_toast(format!("开启右键菜单失败: {e}"), cx),
+                    (false, Err(e)) => t.show_toast(
+                        if is_en() {
+                            format!("Failed to add context menu: {e}")
+                        } else {
+                            format!("开启右键菜单失败: {e}")
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -960,12 +1123,35 @@ impl LumeView {
                         t.refresh_file_assoc_status(cx);
                         if open_settings {
                             t.schedule_file_assoc_recheck(cx);
-                            t.show_toast(format!("已注册 {n} 种格式并打开系统默认应用"), cx);
+                            t.show_toast(
+                                if is_en() {
+                                    format!(
+                                        "Registered {n} formats and opened Windows Default Apps"
+                                    )
+                                } else {
+                                    format!("已注册 {n} 种格式并打开系统默认应用")
+                                },
+                                cx,
+                            );
                         } else {
-                            t.show_toast(format!("已更新注册表列表（共 {n} 种格式）"), cx);
+                            t.show_toast(
+                                if is_en() {
+                                    format!("Updated registry associations ({n} formats)")
+                                } else {
+                                    format!("已更新注册表列表（共 {n} 种格式）")
+                                },
+                                cx,
+                            );
                         }
                     }
-                    Err(e) => t.show_toast(format!("注册失败: {e}"), cx),
+                    Err(e) => t.show_toast(
+                        if is_en() {
+                            format!("Registration failed: {e}")
+                        } else {
+                            format!("注册失败: {e}")
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -990,9 +1176,22 @@ impl LumeView {
                 match res {
                     Ok(()) => {
                         t.refresh_file_assoc_status(cx);
-                        t.show_toast("已取消 LumeView 文件关联注册", cx);
+                        t.show_toast(
+                            tr(
+                                "已取消 LumeView 文件关联注册",
+                                "Unregistered LumeView file associations",
+                            ),
+                            cx,
+                        );
                     }
-                    Err(e) => t.show_toast(format!("取消失败: {e}"), cx),
+                    Err(e) => t.show_toast(
+                        if is_en() {
+                            format!("Unregister failed: {e}")
+                        } else {
+                            format!("取消失败: {e}")
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -1009,9 +1208,22 @@ impl LumeView {
             let _ = this.update(cx, |t, cx| match res {
                 Ok(()) => {
                     t.schedule_file_assoc_recheck(cx);
-                    t.show_toast("已打开 Windows 默认应用设置", cx);
+                    t.show_toast(
+                        tr(
+                            "已打开 Windows 默认应用设置",
+                            "Opened Windows Default Apps settings",
+                        ),
+                        cx,
+                    );
                 }
-                Err(e) => t.show_toast(format!("打开失败: {e}"), cx),
+                Err(e) => t.show_toast(
+                    if is_en() {
+                        format!("Failed to open: {e}")
+                    } else {
+                        format!("打开失败: {e}")
+                    },
+                    cx,
+                ),
             });
         })
         .detach();
@@ -1020,7 +1232,14 @@ impl LumeView {
     pub fn set_slideshow_interval(&mut self, secs: f32, cx: &mut Context<Self>) {
         self.config.slideshow_interval_secs = secs.clamp(0.5, 60.0);
         self.config.save();
-        self.show_toast(format!("幻灯片间隔: {secs:.1}s"), cx);
+        self.show_toast(
+            if is_en() {
+                format!("Slideshow interval: {secs:.1}s")
+            } else {
+                format!("幻灯片间隔: {secs:.1}s")
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1116,11 +1335,23 @@ impl LumeView {
             self.color_picker_active = false;
             self.sampled_color = None;
             self.gallery_selection.clear();
-            self.show_toast("已切换至极简模式（按 E 展开专业模式）", cx);
+            self.show_toast(
+                tr(
+                    "已切换至极简模式（按 E 展开专业模式）",
+                    "Switched to Minimal Mode (press E for Pro Mode)",
+                ),
+                cx,
+            );
             cx.notify();
         } else {
             self.promote_to_enhanced(window, cx);
-            self.show_toast("已切换至专业模式（按 E 返回极简模式）", cx);
+            self.show_toast(
+                tr(
+                    "已切换至专业模式（按 E 返回极简模式）",
+                    "Switched to Pro Mode (press E for Minimal Mode)",
+                ),
+                cx,
+            );
         }
     }
 

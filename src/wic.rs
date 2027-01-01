@@ -220,16 +220,27 @@ mod win {
         if hr == WINCODEC_ERR_COMPONENTNOTFOUND || hr == WINCODEC_ERR_UNKNOWNIMAGEFORMAT {
             if ext == "avif" {
                 return anyhow!(
-                    "系统缺少 AVIF 解码组件，请在 Microsoft Store 安装免费的「AV1 Video Extension」后重试"
+                    "{}",
+                    crate::i18n::tr(
+                        "系统缺少 AVIF 解码组件，请在 Microsoft Store 安装免费的「AV1 Video Extension」后重试",
+                        "Missing Windows AVIF codec: install the free \"AV1 Video Extension\" from Microsoft Store and retry",
+                    )
                 );
             }
             if matches!(ext.as_str(), "heic" | "heif" | "hif") {
                 return anyhow!(
-                    "系统缺少 HEIC/HEIF 解码组件，请在 Microsoft Store 安装「HEIF 图像扩展」与「来自设备制造商的 HEVC 视频扩展」后重试"
+                    "{}",
+                    crate::i18n::tr(
+                        "系统缺少 HEIC/HEIF 解码组件，请在 Microsoft Store 安装「HEIF 图像扩展」与「来自设备制造商的 HEVC 视频扩展」后重试",
+                        "Missing Windows HEIC/HEIF codec: install \"HEIF Image Extensions\" and \"HEVC Video Extensions\" from Microsoft Store and retry",
+                    )
                 );
             }
         }
-        anyhow!("Windows WIC 解码失败 (HRESULT {hr:#010x})")
+        anyhow!(
+            "{} (HRESULT {hr:#010x})",
+            crate::i18n::tr("Windows WIC 解码失败", "Windows WIC decode failed")
+        )
     }
 
     pub fn decode_wic(
