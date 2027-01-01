@@ -1303,6 +1303,9 @@ impl LumeView {
             } else {
                 self.folder_tree.sync_to_dir(&dir);
             }
+            if self.config.show_folder_tree {
+                self.schedule_folder_tree_loads(cx);
+            }
         }
         if self.config.show_gallery
             && let Some(idx) = self.current_index

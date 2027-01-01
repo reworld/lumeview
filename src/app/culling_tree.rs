@@ -566,15 +566,47 @@ impl LumeView {
         cx.notify();
     }
 
+    /// Spawns background directory enumeration for any expanded uncached folder-tree nodes so
+    /// switching to Pro Mode or expanding large/network folders never blocks the UI thread.
+    pub fn schedule_folder_tree_loads(&mut self, cx: &mut Context<Self>) {
+        let (gen_id, pending) = self.folder_tree.take_pending_loads();
+        if pending.is_empty() {
+            return;
+        }
+        for dir in pending {
+            cx.spawn(async move |this, cx| {
+                let dir_bg = dir.clone();
+                let children = cx
+                    .background_executor()
+                    .spawn(async move { crate::folder_tree::list_subdirectories(&dir_bg) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .folder_tree
+                        .apply_loaded_children(gen_id, dir, children)
+                    {
+                        this.schedule_folder_tree_loads(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub fn toggle_folder_tree(&mut self, cx: &mut Context<Self>) {
         self.folder_tree_resizing = false;
         self.config.show_folder_tree = !self.config.show_folder_tree;
+        if self.config.show_folder_tree {
+            self.schedule_folder_tree_loads(cx);
+        }
         self.config.save();
         cx.notify();
     }
 
     pub fn folder_tree_toggle_expand(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.folder_tree.toggle_expand(&path);
+        self.schedule_folder_tree_loads(cx);
         cx.notify();
     }
 
@@ -611,6 +643,7 @@ impl LumeView {
 
     pub fn folder_tree_go_up(&mut self, cx: &mut Context<Self>) {
         self.folder_tree.go_up();
+        self.schedule_folder_tree_loads(cx);
         cx.notify();
     }
 
@@ -631,6 +664,7 @@ impl LumeView {
 
     pub fn folder_tree_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.folder_tree.refresh();
+        self.schedule_folder_tree_loads(cx);
         if let Some(dir) = self.current_dir.clone()
             && dir.is_dir()
         {
