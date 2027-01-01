@@ -16,7 +16,7 @@ pub(super) fn render_inspector(
     let img_meta = this.active_image.as_ref().map(|i| &i.meta);
     let cur_tab = this.inspector_tab;
     let is_lut_tab = cur_tab == crate::app::InspectorTab::Lut;
-    let lut_live = this.active_lut.is_some() && this.lut_enabled;
+    let lut_live = this.is_grading_or_lut_active();
     let tab_active_bg = Rgba {
         r: p.accent.r,
         g: p.accent.g,
@@ -795,10 +795,18 @@ fn render_lut_section(
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let active_lut = this.active_lut.clone();
+    let grading = this.color_grading;
+    let grading_count = grading.active_count();
+    let has_any = active_lut.is_some() || (!is_video && grading_count > 0);
     let lut_on = this.lut_enabled;
     let split_on = this.lut_split_compare;
     let strength_pct = (this.lut_strength * 100.0).round() as i32;
     let active_preset = active_lut.as_ref().and_then(|l| l.preset);
+    let sub_tab = if is_video {
+        crate::app::LutSubTab::Lut
+    } else {
+        this.lut_sub_tab
+    };
     let mpv_lut_active = is_video
         && this
             .active_video
@@ -806,24 +814,30 @@ fn render_lut_section(
             .is_some_and(|v| v.image_lut_active());
     let is_mpv = is_video && this.is_active_mpv();
 
-    let status_badge = if let Some(lut) = &active_lut {
-        if is_video {
-            if mpv_lut_active {
-                tr("libmpv 生效中", "libmpv Live").to_string()
-            } else if !lut_on {
-                tr("已暂停", "Bypassed").to_string()
-            } else {
-                tr("未激活", "Inactive").to_string()
-            }
+    let status_badge = if !has_any {
+        tr("未调整", "Default").to_string()
+    } else if is_video {
+        if mpv_lut_active {
+            tr("libmpv 生效中", "libmpv Live").to_string()
         } else if !lut_on {
-            tr("原图对比", "Original").to_string()
-        } else if split_on {
-            format!("{}% · {}", strength_pct, tr("分屏", "Split"))
+            tr("已暂停", "Bypassed").to_string()
         } else {
-            format!("{}³ · {}%", lut.size, strength_pct)
+            tr("未激活", "Inactive").to_string()
         }
+    } else if !lut_on {
+        tr("原图对比", "Original").to_string()
     } else {
-        tr("未加载", "None").to_string()
+        let mut parts = Vec::new();
+        if let Some(lut) = &active_lut {
+            parts.push(format!("{}³ {}%", lut.size, strength_pct));
+        }
+        if grading_count > 0 {
+            parts.push(format!("{}{}", grading_count, tr(" 项调色", " adj")));
+        }
+        if split_on {
+            parts.push(tr("分屏", "Split").to_string());
+        }
+        parts.join(" · ")
     };
 
     let active_bg = Rgba {
@@ -970,7 +984,7 @@ fn render_lut_section(
                     ),
             )
         })
-        // 1. Active LUT Status & Controls Card
+        // 1. Active Grading & LUT Status / Compare / Export Card
         .child(
             div()
                 .flex()
@@ -987,12 +1001,12 @@ fn render_lut_section(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.accent)
-                                .child(tr("当前滤镜", "Active Filter")),
+                                .child(tr("当前调色与滤镜", "Active Look & Grading")),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(if active_lut.is_some() && lut_on {
+                                .text_color(if has_any && lut_on {
                                     p.accent
                                 } else {
                                     p.text_dim
@@ -1010,19 +1024,39 @@ fn render_lut_section(
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .when(active_lut.is_none(), |el| {
+                        .when(!has_any, |el| {
                             el.child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(p.text_dim)
-                                    .child(tr(
-                                        "尚未套用滤镜，可在下方上传 .cube / Hald 或直接点选内置预设。",
-                                        "No LUT active. Upload .cube / Hald below or pick a built-in preset.",
-                                    )),
+                                    .child(if is_video {
+                                        tr(
+                                            "尚未套用滤镜，可在下方上传 .cube / Hald 或直接点选内置预设。",
+                                            "No LUT active. Upload .cube / Hald below or pick a built-in preset.",
+                                        )
+                                    } else {
+                                        tr(
+                                            "尚未调整画面，可在下方「LUT 滤镜」套用预设，或切至「调色·曲线·锐度」精调。",
+                                            "No look active. Pick a LUT below or switch to Grade·Curve·Sharp.",
+                                        )
+                                    }),
                             )
                         })
-                        .when_some(active_lut.clone(), |el, lut| {
-                            let lut_title = format!("{} ({}³)", lut.display_name(), lut.size);
+                        .when(has_any, |el| {
+                            let summary_title = match (&active_lut, grading_count) {
+                                (Some(lut), 0) => format!("{} ({}³)", lut.display_name(), lut.size),
+                                (Some(lut), n) => format!(
+                                    "{} + {}{}",
+                                    lut.display_name(),
+                                    n,
+                                    tr(" 项调色", " adj")
+                                ),
+                                (None, n) => format!(
+                                    "{}{n}{}",
+                                    tr("自定义调色 · ", "Custom Grading · "),
+                                    tr(" 项生效", " active")
+                                ),
+                            };
                             el.child(
                                 div()
                                     .flex()
@@ -1037,7 +1071,7 @@ fn render_lut_section(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text)
                                             .truncate()
-                                            .child(lut_title),
+                                            .child(summary_title),
                                     )
                                     .child(
                                         div()
@@ -1059,13 +1093,12 @@ fn render_lut_section(
                                             })
                                             .on_click(cx.listener(|t, _, w, cx| {
                                                 cx.stop_propagation();
-                                                t.clear_lut(w, cx);
+                                                t.reset_all_grading_and_lut(w, cx);
                                             }))
-                                            .child(tr("清除", "Clear")),
+                                            .child(tr("全部重置", "Reset All")),
                                     ),
                             )
                             .child(
-                                // Enable / Split Compare toggle row
                                 div()
                                     .flex()
                                     .flex_row()
@@ -1106,7 +1139,7 @@ fn render_lut_section(
                                                 t.toggle_lut_enabled(w, cx);
                                             }))
                                             .child(if lut_on {
-                                                tr("滤镜开启", "LUT On")
+                                                tr("效果开启", "Effect On")
                                             } else {
                                                 tr("原图对比", "Original")
                                             }),
@@ -1151,7 +1184,7 @@ fn render_lut_section(
                                         )
                                     }),
                             )
-                            .when(!is_video, |el| {
+                            .when(!is_video && active_lut.is_some(), |el| {
                                 let steps: [(i32, &'static str); 4] =
                                     [(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
                                 el.child(
@@ -1169,13 +1202,40 @@ fn render_lut_section(
                                                     div()
                                                         .text_size(px(11.0))
                                                         .text_color(p.text_dim)
-                                                        .child(tr("滤镜强度", "Intensity")),
+                                                        .child(tr("LUT 强度", "LUT Intensity")),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(p.text)
-                                                        .child(format!("{strength_pct}%")),
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(p.text)
+                                                                .child(format!("{strength_pct}%")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("insp-lut-clear-only")
+                                                                .px(px(5.0))
+                                                                .rounded(px(4.0))
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.text_dim)
+                                                                .cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    s.bg(p.surface_hover)
+                                                                        .text_color(p.text)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |t, _, w, cx| {
+                                                                        cx.stop_propagation();
+                                                                        t.clear_lut(w, cx);
+                                                                    },
+                                                                ))
+                                                                .child(tr("移去 LUT", "Remove LUT")),
+                                                        ),
                                                 ),
                                         )
                                         .child(
@@ -1284,7 +1344,9 @@ fn render_lut_section(
                                                 ),
                                         ),
                                 )
-                                .child(
+                            })
+                            .when(!is_video, |el| {
+                                el.child(
                                     div()
                                         .id("insp-lut-export")
                                         .h(px(26.0))
@@ -1303,8 +1365,8 @@ fn render_lut_section(
                                         .hover(move |s| s.bg(p.surface_hover))
                                         .tooltip(icons::build_tooltip(
                                             tr(
-                                                "按原图完整分辨率应用当前 LUT 并另存副本（绝不覆盖原图/RAW）",
-                                                "Apply current LUT at full native resolution and save as a new copy (never overwrites original/RAW)",
+                                                "按原图完整分辨率应用当前调色、曲线、锐度与 LUT 并另存副本（绝不覆盖原图/RAW）",
+                                                "Apply grading, curve, sharpness & LUT at full native resolution and save a new copy (never overwrites original/RAW)",
                                             ),
                                             p.panel_bg,
                                             p.border,
@@ -1314,7 +1376,7 @@ fn render_lut_section(
                                             cx.stop_propagation();
                                             t.save_as_dialog(w, cx);
                                         }))
-                                        .child(tr("另存滤镜副本…", "Save Filtered Copy…")),
+                                        .child(tr("另存调色副本…", "Save Graded Copy…")),
                                 )
                             })
                             .when(is_video, |el| {
@@ -1338,155 +1400,653 @@ fn render_lut_section(
                         }),
                 ),
         )
-        // 2. Uploaded / Custom LUT Library Section
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent)
-                                .child(tr("我的 LUT", "My LUTs")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(p.text_dim)
-                                .child(if is_en() {
-                                    format!("{custom_count} uploaded")
+        // Sub-tab switcher for images: LUT Filters | Grade · Curve · Sharp
+        .when(!is_video, |el| {
+            let is_lut_sub = sub_tab == crate::app::LutSubTab::Lut;
+            let is_adj_sub = sub_tab == crate::app::LutSubTab::Adjust;
+            el.child(
+                div()
+                    .p(px(3.0))
+                    .rounded(px(8.0))
+                    .bg(p.glass_control)
+                    .border_1()
+                    .border_color(p.glass_border_outer)
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("insp-lut-sub-lut")
+                            .flex_1()
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .bg(if is_lut_sub { active_bg } else { rgba(0x00000000) })
+                            .border_1()
+                            .border_color(if is_lut_sub {
+                                p.accent
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(if is_lut_sub {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_lut_sub { p.accent } else { p.text_muted })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if is_lut_sub {
+                                    active_bg
                                 } else {
-                                    format!("已上传 {custom_count} 个")
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(p.glass_control)
-                        .border_1()
-                        .border_color(p.glass_border_outer)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("insp-lut-load")
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover))
-                                .tooltip(icons::build_tooltip(
-                                    tr(
-                                        "上传一个或多个 Adobe .cube / Hald CLUT PNG 文件到此面板，随后点击套用",
-                                        "Upload one or more Adobe .cube / Hald CLUT PNG files to this panel and click to apply",
-                                    ),
-                                    p.panel_bg,
-                                    p.border,
-                                    p.text,
-                                ))
-                                .on_click(cx.listener(|t, _, w, cx| {
-                                    cx.stop_propagation();
-                                    t.open_lut_dialog(w, cx);
-                                }))
-                                .child(tr("+ 上传 .cube / Hald LUT…", "+ Upload .cube / Hald LUT…")),
-                        )
-                        .when(custom_luts.is_empty(), |el| {
-                            el.child(
+                                    p.surface_hover
+                                })
+                            })
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                cx.stop_propagation();
+                                t.set_lut_sub_tab(crate::app::LutSubTab::Lut, cx);
+                            }))
+                            .child(tr("LUT 滤镜", "LUT Filters"))
+                            .when(active_lut.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(p.accent),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("insp-lut-sub-adjust")
+                            .flex_1()
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .bg(if is_adj_sub { active_bg } else { rgba(0x00000000) })
+                            .border_1()
+                            .border_color(if is_adj_sub {
+                                p.accent
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(if is_adj_sub {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_adj_sub { p.accent } else { p.text_muted })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if is_adj_sub {
+                                    active_bg
+                                } else {
+                                    p.surface_hover
+                                })
+                            })
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                cx.stop_propagation();
+                                t.set_lut_sub_tab(crate::app::LutSubTab::Adjust, cx);
+                            }))
+                            .child(tr("调色·曲线·锐度", "Grade·Curve·Sharp"))
+                            .when(grading_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(p.accent),
+                                )
+                            }),
+                    ),
+            )
+        })
+        // 2 & 3. LUT Library + Built-in Presets (shown on LUT sub-tab or for video)
+        .when(sub_tab == crate::app::LutSubTab::Lut, |el| {
+            let current_cat = this.lut_preset_category;
+            let active_cat = active_preset.map(|pr| pr.category());
+            let cat_presets = current_cat.presets();
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                                    .child(tr("我的 LUT", "My LUTs")),
+                            )
+                            .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(p.text_dim)
+                                    .child(if is_en() {
+                                        format!("{custom_count} uploaded")
+                                    } else {
+                                        format!("已上传 {custom_count} 个")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(p.glass_control)
+                            .border_1()
+                            .border_color(p.glass_border_outer)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("insp-lut-load")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .tooltip(icons::build_tooltip(
+                                        tr(
+                                            "上传一个或多个 Adobe .cube / Hald CLUT PNG 文件到此面板，随后点击套用",
+                                            "Upload one or more Adobe .cube / Hald CLUT PNG files to this panel and click to apply",
+                                        ),
+                                        p.panel_bg,
+                                        p.border,
+                                        p.text,
+                                    ))
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.open_lut_dialog(w, cx);
+                                    }))
                                     .child(tr(
-                                        "支持多选上传，上传后保留在此列表中随时点击套用。",
-                                        "Multi-select supported. Uploaded LUTs stay here for one-click apply.",
+                                        "+ 上传 .cube / Hald LUT…",
+                                        "+ Upload .cube / Hald LUT…",
                                     )),
                             )
-                        })
-                        .children(custom_luts.into_iter().enumerate().map(|(idx, lut)| {
-                            let is_active = active_lut
-                                .as_ref()
-                                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &lut));
-                            let name = lut.display_name();
-                            let size_lbl = format!("{}³", lut.size);
-                            div()
-                                .id(("insp-custom-lut-row", idx))
-                                .h(px(26.0))
-                                .px(px(7.0))
-                                .rounded(px(5.0))
-                                .bg(if is_active { active_bg } else { p.surface })
-                                .border_1()
-                                .border_color(if is_active { p.accent } else { p.border })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(if is_active {
-                                        active_bg
-                                    } else {
-                                        p.surface_hover
-                                    })
-                                })
-                                .on_click(cx.listener(move |t, _, w, cx| {
-                                    cx.stop_propagation();
-                                    t.apply_custom_lut(idx, w, cx);
-                                }))
-                                .child(
+                            .when(custom_luts.is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .flex_1()
-                                        .text_size(px(11.0))
-                                        .text_color(if is_active { p.accent } else { p.text })
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
+                                        .text_size(px(10.5))
                                         .text_color(p.text_dim)
-                                        .child(size_lbl),
+                                        .child(tr(
+                                            "支持多选上传，上传后保留在此列表中随时点击套用。",
+                                            "Multi-select supported. Uploaded LUTs stay here for one-click apply.",
+                                        )),
                                 )
-                                .child(
-                                    div()
-                                        .id(("insp-custom-lut-del", idx))
-                                        .px(px(4.0))
-                                        .rounded(px(4.0))
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_dim)
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(p.glass_control_hover).text_color(p.text)
+                            })
+                            .children(custom_luts.into_iter().enumerate().map(|(idx, lut)| {
+                                let is_active = active_lut
+                                    .as_ref()
+                                    .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &lut));
+                                let name = lut.display_name();
+                                let size_lbl = format!("{}³", lut.size);
+                                div()
+                                    .id(("insp-custom-lut-row", idx))
+                                    .h(px(26.0))
+                                    .px(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(if is_active { active_bg } else { p.surface })
+                                    .border_1()
+                                    .border_color(if is_active { p.accent } else { p.border })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if is_active {
+                                            active_bg
+                                        } else {
+                                            p.surface_hover
                                         })
-                                        .on_click(cx.listener(move |t, _, w, cx| {
-                                            cx.stop_propagation();
-                                            t.remove_custom_lut(idx, w, cx);
-                                        }))
-                                        .child("×"),
-                                )
-                        })),
+                                    })
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.apply_custom_lut(idx, w, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(11.0))
+                                            .text_color(if is_active { p.accent } else { p.text })
+                                            .truncate()
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(p.text_dim)
+                                            .child(size_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("insp-custom-lut-del", idx))
+                                            .px(px(4.0))
+                                            .rounded(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_dim)
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(p.glass_control_hover).text_color(p.text)
+                                            })
+                                            .on_click(cx.listener(move |t, _, w, cx| {
+                                                cx.stop_propagation();
+                                                t.remove_custom_lut(idx, w, cx);
+                                            }))
+                                            .child("×"),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                                    .child(tr("内置品牌与胶片预设", "Built-in Brand & Film Presets")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_dim)
+                                    .child(tr("27 套", "27 presets")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(p.glass_control)
+                            .border_1()
+                            .border_color(p.glass_border_outer)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(3.0))
+                                    .children(crate::lut::LutCategory::ALL.into_iter().map(
+                                        |cat| {
+                                            let is_cur = cat == current_cat;
+                                            let has_active = active_cat == Some(cat);
+                                            div()
+                                                .id(("insp-lut-cat", cat as usize))
+                                                .flex_1()
+                                                .h(px(23.0))
+                                                .px(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(if is_cur { active_bg } else { p.surface })
+                                                .border_1()
+                                                .border_color(if is_cur || has_active {
+                                                    p.accent
+                                                } else {
+                                                    p.border
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .font_weight(if is_cur {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_cur || has_active {
+                                                    p.accent
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(if is_cur {
+                                                        active_bg
+                                                    } else {
+                                                        p.surface_hover
+                                                    })
+                                                })
+                                                .on_click(cx.listener(move |t, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    t.lut_preset_category = cat;
+                                                    cx.notify();
+                                                }))
+                                                .child(cat.label())
+                                        },
+                                    )),
+                            )
+                            .children(cat_presets.chunks(2).map(|row| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(5.0))
+                                    .children(row.iter().copied().map(|preset| {
+                                        let selected = active_preset == Some(preset);
+                                        div()
+                                            .id(("insp-lut-preset", preset as usize))
+                                            .flex_1()
+                                            .h(px(26.0))
+                                            .px(px(6.0))
+                                            .rounded(px(5.0))
+                                            .bg(if selected { active_bg } else { p.surface })
+                                            .border_1()
+                                            .border_color(if selected {
+                                                p.accent
+                                            } else {
+                                                p.border
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.5))
+                                            .text_color(if selected {
+                                                p.accent
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(if selected {
+                                                    active_bg
+                                                } else {
+                                                    p.surface_hover
+                                                })
+                                            })
+                                            .tooltip(icons::build_tooltip(
+                                                preset.tooltip(),
+                                                p.panel_bg,
+                                                p.border,
+                                                p.text,
+                                            ))
+                                            .on_click(cx.listener(move |t, _, w, cx| {
+                                                cx.stop_propagation();
+                                                t.apply_lut_preset(preset, w, cx);
+                                            }))
+                                            .child(preset.label())
+                                    }))
+                            })),
+                    ),
+            )
+        })
+        // 4. Basic Color Grading + 5-Point Tone Curve + Luminance Sharpness (Adjust sub-tab)
+        .when(sub_tab == crate::app::LutSubTab::Adjust, |el| {
+            el.child(render_grading_and_curve_section(grading, active_bg, p, cx))
+        })
+}
+
+fn render_grading_and_curve_section(
+    grading: crate::lut::ColorGrading,
+    active_bg: Rgba,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let curve_changed = !grading.is_curve_identity();
+    let basic_changed = !grading.is_basic_identity();
+    let curve_accent = p.accent;
+    let curve_grid = Rgba {
+        r: p.text_dim.r,
+        g: p.text_dim.g,
+        b: p.text_dim.b,
+        a: 0.18,
+    };
+    let curve_diag = Rgba {
+        r: p.text_dim.r,
+        g: p.text_dim.g,
+        b: p.text_dim.b,
+        a: 0.34,
+    };
+    let curve_dot = Rgba {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 0.95,
+    };
+
+    let curve_labels: [&'static str; 5] = [
+        tr("黑位", "Blacks"),
+        tr("暗部", "Shadows"),
+        tr("中间调", "Mids"),
+        tr("亮部", "Highs"),
+        tr("白位", "Whites"),
+    ];
+
+    #[allow(clippy::too_many_arguments)]
+    fn adjust_row(
+        id_prefix: &'static str,
+        label: &'static str,
+        value_text: String,
+        norm: f32,
+        bipolar: bool,
+        is_changed: bool,
+        p: Palette,
+        on_minus: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+        on_plus: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+        on_reset: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+        cx: &mut Context<LumeView>,
+    ) -> Div {
+        let clamped = if bipolar {
+            norm.clamp(-1.0, 1.0)
+        } else {
+            norm.clamp(0.0, 1.0)
+        };
+        let bar_bg = Rgba {
+            r: p.text_dim.r,
+            g: p.text_dim.g,
+            b: p.text_dim.b,
+            a: 0.16,
+        };
+        let bar_fill = p.accent;
+        let bar_center = Rgba {
+            r: p.text_dim.r,
+            g: p.text_dim.g,
+            b: p.text_dim.b,
+            a: 0.45,
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(23.0))
+            .child(
+                div()
+                    .w(px(50.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .text_color(if is_changed { p.text } else { p.text_muted })
+                    .truncate()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id((id_prefix, 1usize))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        cx.stop_propagation();
+                        on_minus(t, w, cx);
+                    }))
+                    .child("−"),
+            )
+            .child(
+                div().flex_1().h(px(14.0)).flex().items_center().child(
+                    canvas(
+                        move |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let h = f32::from(bounds.size.height).max(1.0);
+                            let track_h = 4.0f32;
+                            let ty = f32::from(bounds.origin.y) + (h - track_h) * 0.5;
+                            let ox = f32::from(bounds.origin.x);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(ox), px(ty)),
+                                    size: size(px(w), px(track_h)),
+                                },
+                                Corners::all(px(2.0)),
+                                bar_bg,
+                                Edges::default(),
+                                rgba(0x00000000),
+                                BorderStyle::Solid,
+                            ));
+                            if bipolar {
+                                let mid = ox + w * 0.5;
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(px(mid - 0.5), px(ty - 2.0)),
+                                        size: size(px(1.0), px(track_h + 4.0)),
+                                    },
+                                    Corners::default(),
+                                    bar_center,
+                                    Edges::default(),
+                                    rgba(0x00000000),
+                                    BorderStyle::Solid,
+                                ));
+                                if clamped.abs() > 1e-4 {
+                                    let fill_w = (clamped.abs() * w * 0.5).max(2.0);
+                                    let fx = if clamped >= 0.0 { mid } else { mid - fill_w };
+                                    window.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(px(fx), px(ty)),
+                                            size: size(px(fill_w), px(track_h)),
+                                        },
+                                        Corners::all(px(2.0)),
+                                        bar_fill,
+                                        Edges::default(),
+                                        rgba(0x00000000),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                            } else if clamped > 1e-4 {
+                                let fill_w = (clamped * w).max(2.0);
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(px(ox), px(ty)),
+                                        size: size(px(fill_w), px(track_h)),
+                                    },
+                                    Corners::all(px(2.0)),
+                                    bar_fill,
+                                    Edges::default(),
+                                    rgba(0x00000000),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                        },
+                    )
+                    .size_full(),
                 ),
-        )
-        // 3. Categorized Built-in Presets Section
+            )
+            .child(
+                div()
+                    .id((id_prefix, 2usize))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        cx.stop_propagation();
+                        on_plus(t, w, cx);
+                    }))
+                    .child("+"),
+            )
+            .child(
+                div()
+                    .id((id_prefix, 3usize))
+                    .w(px(34.0))
+                    .h(px(20.0))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px(px(3.0))
+                    .text_size(px(10.5))
+                    .text_color(if is_changed { p.accent } else { p.text_dim })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.surface_hover))
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        cx.stop_propagation();
+                        on_reset(t, w, cx);
+                    }))
+                    .child(value_text),
+            )
+    }
+
+    let fmt_signed_i32 = |v: i32| -> String {
+        if v > 0 {
+            format!("+{v}")
+        } else {
+            format!("{v}")
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        // Card A: 5-Point Monotone Tone Curve
         .child(
             div()
                 .flex()
@@ -1503,19 +2063,28 @@ fn render_lut_section(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.accent)
-                                .child(tr("内置品牌与胶片预设", "Built-in Brand & Film Presets")),
+                                .child(tr("色调曲线", "Tone Curve")),
                         )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(p.text_dim)
-                                .child(tr("27 套", "27 presets")),
-                        ),
+                        .when(curve_changed, |el| {
+                            el.child(
+                                div()
+                                    .id("insp-curve-reset")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.reset_grading_curve(w, cx);
+                                    }))
+                                    .child(tr("重置", "Reset")),
+                            )
+                        }),
                 )
-                .child({
-                    let current_cat = this.lut_preset_category;
-                    let active_cat = active_preset.map(|pr| pr.category());
-                    let cat_presets = current_cat.presets();
+                .child(
                     div()
                         .p(px(10.0))
                         .rounded(px(10.0))
@@ -1524,67 +2093,146 @@ fn render_lut_section(
                         .border_color(p.glass_border_outer)
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        // Live Tone Curve Graph Canvas
                         .child(
-                            // Category tabs: Sony / Fuji / Nikon / Canon / Film
                             div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(3.0))
-                                .children(crate::lut::LutCategory::ALL.into_iter().map(|cat| {
-                                    let is_cur = cat == current_cat;
-                                    let has_active = active_cat == Some(cat);
-                                    div()
-                                        .id(("insp-lut-cat", cat as usize))
-                                        .flex_1()
-                                        .h(px(23.0))
-                                        .px(px(2.0))
-                                        .rounded(px(5.0))
-                                        .bg(if is_cur { active_bg } else { p.surface })
-                                        .border_1()
-                                        .border_color(if is_cur || has_active {
-                                            p.accent
-                                        } else {
-                                            p.border
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.5))
-                                        .font_weight(if is_cur {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_cur || has_active {
-                                            p.accent
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(if is_cur { active_bg } else { p.surface_hover })
-                                        })
-                                        .on_click(cx.listener(move |t, _, _, cx| {
-                                            cx.stop_propagation();
-                                            t.lut_preset_category = cat;
-                                            cx.notify();
-                                        }))
-                                        .child(cat.label())
-                                })),
+                                .w_full()
+                                .h(px(110.0))
+                                .rounded(px(7.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .overflow_hidden()
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| bounds,
+                                        move |bounds, _, window, _| {
+                                            let pad = 6.0f32;
+                                            let ox = f32::from(bounds.origin.x) + pad;
+                                            let oy = f32::from(bounds.origin.y) + pad;
+                                            let w =
+                                                (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
+                                            let h = (f32::from(bounds.size.height) - pad * 2.0)
+                                                .max(1.0);
+
+                                            for i in 1..4 {
+                                                let frac = i as f32 * 0.25;
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ox + w * frac), px(oy)),
+                                                        size: size(px(1.0), px(h)),
+                                                    },
+                                                    Corners::default(),
+                                                    curve_grid,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ox), px(oy + h * frac)),
+                                                        size: size(px(w), px(1.0)),
+                                                    },
+                                                    Corners::default(),
+                                                    curve_grid,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+
+                                            for i in 0..24 {
+                                                let t = i as f32 / 23.0;
+                                                let dx = ox + t * w;
+                                                let dy = oy + (1.0 - t) * h;
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(dx - 0.75), px(dy - 0.75)),
+                                                        size: size(px(1.5), px(1.5)),
+                                                    },
+                                                    Corners::default(),
+                                                    curve_diag,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+
+                                            let samples = 64usize;
+                                            let mut prev_x = ox;
+                                            let mut prev_y = oy + (1.0 - grading.eval_curve(0.0)) * h;
+                                            for i in 1..=samples {
+                                                let t = i as f32 / samples as f32;
+                                                let cx_p = ox + t * w;
+                                                let cy_p = oy + (1.0 - grading.eval_curve(t)) * h;
+                                                let min_x = prev_x.min(cx_p);
+                                                let min_y = prev_y.min(cy_p);
+                                                let seg_w = (cx_p - prev_x).abs().max(2.2);
+                                                let seg_h = (cy_p - prev_y).abs().max(2.2);
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(
+                                                            px(min_x - 0.5),
+                                                            px(min_y - 0.5),
+                                                        ),
+                                                        size: size(px(seg_w), px(seg_h)),
+                                                    },
+                                                    Corners::all(px(1.0)),
+                                                    curve_accent,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                                prev_x = cx_p;
+                                                prev_y = cy_p;
+                                            }
+
+                                            let ys = grading.curve_ys();
+                                            for (i, &yv) in ys.iter().enumerate() {
+                                                let ax = ox + (i as f32 * 0.25) * w;
+                                                let ay = oy + (1.0 - yv) * h;
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ax - 3.5), px(ay - 3.5)),
+                                                        size: size(px(7.0), px(7.0)),
+                                                    },
+                                                    Corners::all(px(3.5)),
+                                                    curve_accent,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ax - 1.5), px(ay - 1.5)),
+                                                        size: size(px(3.0), px(3.0)),
+                                                    },
+                                                    Corners::all(px(1.5)),
+                                                    curve_dot,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
                         )
-                        .children(cat_presets.chunks(2).map(|row| {
+                        // 5 Curve Presets
+                        .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(5.0))
-                                .children(row.iter().copied().map(|preset| {
-                                    let selected = active_preset == Some(preset);
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(crate::lut::CurvePreset::ALL.into_iter().map(|preset| {
+                                    let selected = grading.curve == preset.points();
                                     div()
-                                        .id(("insp-lut-preset", preset as usize))
-                                        .flex_1()
-                                        .h(px(26.0))
-                                        .px(px(6.0))
+                                        .id(("insp-curve-preset", preset as usize))
+                                        .h(px(22.0))
+                                        .px(px(7.0))
                                         .rounded(px(5.0))
                                         .bg(if selected { active_bg } else { p.surface })
                                         .border_1()
@@ -1592,7 +2240,7 @@ fn render_lut_section(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.0))
                                         .text_color(if selected { p.accent } else { p.text_muted })
                                         .cursor_pointer()
                                         .hover(move |s| {
@@ -1602,20 +2250,365 @@ fn render_lut_section(
                                                 p.surface_hover
                                             })
                                         })
-                                        .tooltip(icons::build_tooltip(
-                                            preset.tooltip(),
-                                            p.panel_bg,
-                                            p.border,
-                                            p.text,
-                                        ))
                                         .on_click(cx.listener(move |t, _, w, cx| {
                                             cx.stop_propagation();
-                                            t.apply_lut_preset(preset, w, cx);
+                                            t.update_grading(
+                                                |g| g.curve = preset.points(),
+                                                w,
+                                                cx,
+                                            );
                                         }))
                                         .child(preset.label())
-                                }))
-                        }))
-                }),
+                                })),
+                        )
+                        // 5 Tone Curve Point Controls
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .children((0..5usize).map(|idx| {
+                                    let v = grading.curve[idx];
+                                    let id_prefix: &'static str = match idx {
+                                        0 => "insp-curve-0",
+                                        1 => "insp-curve-1",
+                                        2 => "insp-curve-2",
+                                        3 => "insp-curve-3",
+                                        _ => "insp-curve-4",
+                                    };
+                                    adjust_row(
+                                        id_prefix,
+                                        curve_labels[idx],
+                                        fmt_signed_i32(v),
+                                        v as f32 / 30.0,
+                                        true,
+                                        v != 0,
+                                        p,
+                                        move |t, w, cx| {
+                                            t.update_grading(
+                                                |g| {
+                                                    g.curve[idx] =
+                                                        (g.curve[idx] - 3).clamp(-30, 30)
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        move |t, w, cx| {
+                                            t.update_grading(
+                                                |g| {
+                                                    g.curve[idx] =
+                                                        (g.curve[idx] + 3).clamp(-30, 30)
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        move |t, w, cx| {
+                                            t.update_grading(|g| g.curve[idx] = 0, w, cx);
+                                        },
+                                        cx,
+                                    )
+                                })),
+                        ),
+                ),
+        )
+        // Card B: Basic Light, Color & Luminance Sharpness
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child(tr("基础调色与锐度", "Light, Color & Sharpness")),
+                        )
+                        .when(basic_changed, |el| {
+                            el.child(
+                                div()
+                                    .id("insp-basic-reset")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.reset_grading_basic(w, cx);
+                                    }))
+                                    .child(tr("重置", "Reset")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(p.glass_control)
+                        .border_1()
+                        .border_color(p.glass_border_outer)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(adjust_row(
+                            "insp-adj-exp",
+                            tr("曝光", "Exposure"),
+                            if grading.exposure.abs() < 0.05 {
+                                "0.0".to_string()
+                            } else {
+                                format!("{:+.1}", grading.exposure)
+                            },
+                            grading.exposure / 2.0,
+                            true,
+                            grading.exposure.abs() >= 1e-3,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| {
+                                        g.exposure =
+                                            ((g.exposure - 0.1).clamp(-2.0, 2.0) * 10.0).round()
+                                                / 10.0;
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| {
+                                        g.exposure =
+                                            ((g.exposure + 0.1).clamp(-2.0, 2.0) * 10.0).round()
+                                                / 10.0;
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.exposure = 0.0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-con",
+                            tr("对比度", "Contrast"),
+                            fmt_signed_i32(grading.contrast),
+                            grading.contrast as f32 / 50.0,
+                            true,
+                            grading.contrast != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.contrast = (g.contrast - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.contrast = (g.contrast + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.contrast = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-hi",
+                            tr("高光", "Highlights"),
+                            fmt_signed_i32(grading.highlights),
+                            grading.highlights as f32 / 50.0,
+                            true,
+                            grading.highlights != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.highlights = (g.highlights - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.highlights = (g.highlights + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.highlights = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-sh",
+                            tr("阴影", "Shadows"),
+                            fmt_signed_i32(grading.shadows),
+                            grading.shadows as f32 / 50.0,
+                            true,
+                            grading.shadows != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.shadows = (g.shadows - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.shadows = (g.shadows + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.shadows = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-tmp",
+                            tr("色温", "Temp"),
+                            fmt_signed_i32(grading.temperature),
+                            grading.temperature as f32 / 50.0,
+                            true,
+                            grading.temperature != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.temperature = (g.temperature - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.temperature = (g.temperature + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.temperature = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-tnt",
+                            tr("色调", "Tint"),
+                            fmt_signed_i32(grading.tint),
+                            grading.tint as f32 / 50.0,
+                            true,
+                            grading.tint != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.tint = (g.tint - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.tint = (g.tint + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.tint = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-vib",
+                            tr("自然饱和", "Vibrance"),
+                            fmt_signed_i32(grading.vibrance),
+                            grading.vibrance as f32 / 50.0,
+                            true,
+                            grading.vibrance != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.vibrance = (g.vibrance - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.vibrance = (g.vibrance + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.vibrance = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-sat",
+                            tr("饱和度", "Saturation"),
+                            fmt_signed_i32(grading.saturation),
+                            grading.saturation as f32 / 50.0,
+                            true,
+                            grading.saturation != 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.saturation = (g.saturation - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.saturation = (g.saturation + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.saturation = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-shp",
+                            tr("锐度", "Sharpness"),
+                            format!("{}", grading.sharpness),
+                            grading.sharpness as f32 / 100.0,
+                            false,
+                            grading.sharpness > 0,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.sharpness = (g.sharpness - 10).clamp(0, 100),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.sharpness = (g.sharpness + 10).clamp(0, 100),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| t.update_grading(|g| g.sharpness = 0, w, cx),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .pt(px(4.0))
+                                .text_size(px(10.0))
+                                .text_color(p.text_dim)
+                                .child(tr(
+                                    "提示：点击右侧数值可单项归零；处理顺序为 基础调色 → 曲线 → 3D LUT → 亮度锐化。",
+                                    "Tip: click any value on the right to reset. Pipeline: Basic → Curve → 3D LUT → Luma Sharpness.",
+                                )),
+                        ),
+                ),
         )
 }
 

@@ -912,6 +912,11 @@ impl LumeView {
         } else {
             None
         };
+        let active_grading = if self.lut_enabled && !self.color_grading.is_identity() {
+            Some(self.color_grading)
+        } else {
+            None
+        };
         let lut_strength = self.lut_strength;
         let dir = entry
             .path
@@ -925,6 +930,8 @@ impl LumeView {
             .unwrap_or_else(|| "image".to_string());
         let suggested = if let Some(lut) = &active_lut {
             format!("{stem}_lut_{}.png", lut.export_slug())
+        } else if active_grading.is_some() {
+            format!("{stem}_graded.png")
         } else if self.transform.is_identity() {
             format!("{stem}_export.png")
         } else {
@@ -965,15 +972,16 @@ impl LumeView {
                             base_img
                         };
                         let mut out_frame = frame_idx;
-                        if let Some(lut) = active_lut {
-                            target_img = crate::lut::apply_lut_to_render_image(
+                        if active_lut.is_some() || active_grading.is_some() {
+                            target_img = crate::lut::apply_grading_and_lut_to_render_image(
                                 &target_img,
                                 frame_idx,
-                                &lut,
+                                &active_grading.unwrap_or_default(),
+                                active_lut.as_deref(),
                                 lut_strength,
                             )
                             .ok_or_else(|| {
-                                tr("应用 3D LUT 滤镜失败", "Failed to apply 3D LUT filter")
+                                tr("应用调色与 LUT 失败", "Failed to apply grading & LUT")
                                     .to_string()
                             })?;
                             out_frame = 0;

@@ -592,7 +592,7 @@ pub(super) fn render_toolbar(
             let lut_active_btn = (lut_enabled_mode
                 && this.config.show_inspector
                 && this.inspector_tab == crate::app::InspectorTab::Lut)
-                || (this.active_lut.is_some() && this.lut_enabled);
+                || this.is_grading_or_lut_active();
             glass_icon_btn(
                 "tb-lut",
                 icons::SLIDERS,

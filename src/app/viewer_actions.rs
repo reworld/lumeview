@@ -602,6 +602,14 @@ impl LumeView {
         self.active_lut.is_some() && self.lut_enabled && self.lut_strength > 1e-4
     }
 
+    pub fn has_any_grading_or_lut(&self) -> bool {
+        self.active_lut.is_some() || !self.color_grading.is_identity()
+    }
+
+    pub fn is_grading_or_lut_active(&self) -> bool {
+        self.lut_enabled && (self.is_lut_effect_active() || !self.color_grading.is_identity())
+    }
+
     pub fn active_video_cube_lut_path(&self) -> Option<String> {
         if !self.lut_enabled {
             return None;
@@ -616,9 +624,9 @@ impl LumeView {
         if let Some((old, _, _)) = self.diag_override.take() {
             cx.drop_image(old, Some(window));
         }
-        let lut_active = self.is_lut_effect_active();
+        let grade_or_lut_active = self.is_grading_or_lut_active();
         if !self.is_single_pro_mode()
-            || (!self.diag.is_any() && !lut_active)
+            || (!self.diag.is_any() && !grade_or_lut_active)
             || self.is_active_video()
         {
             return;
@@ -633,9 +641,17 @@ impl LumeView {
         let Some(bytes) = src_img.as_bytes(0) else {
             return;
         };
-        let lut_buf = if lut_active && let Some(lut) = &self.active_lut {
+        let lut_buf = if grade_or_lut_active {
             let split = self.lut_split_compare.then_some(0.5);
-            crate::lut::apply_lut_to_bgra_copy(bytes, w, h, lut, self.lut_strength, split)
+            crate::lut::apply_grading_and_lut_to_bgra_copy(
+                bytes,
+                w,
+                h,
+                &self.color_grading,
+                self.active_lut.as_deref(),
+                self.lut_strength,
+                split,
+            )
         } else {
             None
         };
@@ -877,8 +893,73 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn set_lut_sub_tab(&mut self, tab: LutSubTab, cx: &mut Context<Self>) {
+        if self.lut_sub_tab != tab {
+            self.lut_sub_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn update_grading(
+        &mut self,
+        f: impl FnOnce(&mut crate::lut::ColorGrading),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        f(&mut self.color_grading);
+        if !self.color_grading.is_identity() {
+            self.lut_enabled = true;
+        } else if self.active_lut.is_none() {
+            self.lut_split_compare = false;
+        }
+        self.rebuild_diag_override(window, cx);
+        cx.notify();
+    }
+
+    pub fn reset_grading_basic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.color_grading.is_basic_identity() {
+            return;
+        }
+        self.color_grading.reset_basic();
+        if !self.has_any_grading_or_lut() {
+            self.lut_split_compare = false;
+        }
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            tr("已重置基础调色与锐度", "Basic grading & sharpness reset"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn reset_grading_curve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.color_grading.is_curve_identity() {
+            return;
+        }
+        self.color_grading.reset_curve();
+        if !self.has_any_grading_or_lut() {
+            self.lut_split_compare = false;
+        }
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(tr("已重置色调曲线", "Tone curve reset"), cx);
+        cx.notify();
+    }
+
+    pub fn reset_all_grading_and_lut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_any_grading_or_lut() {
+            return;
+        }
+        self.active_lut = None;
+        self.color_grading = crate::lut::ColorGrading::default();
+        self.lut_split_compare = false;
+        self.rebuild_diag_override(window, cx);
+        self.sync_active_video_lut(cx);
+        self.show_toast(tr("已重置全部调色与 LUT", "All grading & LUT reset"), cx);
+        cx.notify();
+    }
+
     pub fn toggle_lut_enabled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_lut.is_none() {
+        if !self.has_any_grading_or_lut() {
             return;
         }
         self.lut_enabled = !self.lut_enabled;
@@ -886,11 +967,11 @@ impl LumeView {
         self.sync_active_video_lut(cx);
         self.show_toast(
             if self.lut_enabled {
-                tr("已启用 3D LUT 预览", "3D LUT Preview: On")
+                tr("已启用调色与 LUT 预览", "Grading & LUT Preview: On")
             } else {
                 tr(
-                    "已切换为原图对比（LUT 暂停）",
-                    "Original Preview (LUT bypassed)",
+                    "已切换为原图对比（调色/LUT 暂停）",
+                    "Original Preview (Grading & LUT bypassed)",
                 )
             },
             cx,
@@ -899,7 +980,7 @@ impl LumeView {
     }
 
     pub fn toggle_lut_split_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_lut.is_none() {
+        if !self.has_any_grading_or_lut() {
             return;
         }
         self.lut_split_compare = !self.lut_split_compare;
@@ -910,11 +991,11 @@ impl LumeView {
         self.show_toast(
             if self.lut_split_compare {
                 tr(
-                    "已开启 LUT 分屏对比（左=原图 · 右=滤镜）",
-                    "LUT Split Compare: On (Left = Original · Right = LUT)",
+                    "已开启分屏对比（左=原图 · 右=调色后）",
+                    "Split Compare: On (Left = Original · Right = Graded)",
                 )
             } else {
-                tr("已关闭 LUT 分屏对比", "LUT Split Compare: Off")
+                tr("已关闭分屏对比", "Split Compare: Off")
             },
             cx,
         );
@@ -1043,7 +1124,9 @@ impl LumeView {
             return;
         }
         self.active_lut = None;
-        self.lut_split_compare = false;
+        if self.color_grading.is_identity() {
+            self.lut_split_compare = false;
+        }
         self.rebuild_diag_override(window, cx);
         self.sync_active_video_lut(cx);
         self.show_toast(tr("已清除 3D LUT 滤镜", "3D LUT cleared"), cx);

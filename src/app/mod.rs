@@ -294,6 +294,13 @@ pub enum InspectorTab {
     Lut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LutSubTab {
+    #[default]
+    Lut,
+    Adjust,
+}
+
 #[derive(Clone, Debug)]
 pub struct SampledColor {
     pub x: u32,
@@ -338,6 +345,8 @@ pub struct LumeView {
     pub lut_strength: f32,
     pub lut_preset_category: crate::lut::LutCategory,
     pub lut_split_compare: bool,
+    pub color_grading: crate::lut::ColorGrading,
+    pub lut_sub_tab: LutSubTab,
     pub inspector_tab: InspectorTab,
     /// True while a background true-RAW sensor decode (`flashraw`) is in flight.
     pub raw_sensor_decoding: bool,
@@ -586,6 +595,8 @@ impl LumeView {
             lut_strength: 1.0,
             lut_preset_category: crate::lut::LutCategory::Sony,
             lut_split_compare: false,
+            color_grading: crate::lut::ColorGrading::default(),
+            lut_sub_tab: LutSubTab::Lut,
             inspector_tab: InspectorTab::Info,
             raw_sensor_decoding: false,
             active_quality_note: None,

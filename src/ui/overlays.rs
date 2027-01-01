@@ -1321,13 +1321,13 @@ pub(super) fn render_context_menu(
                 t.open_lut_panel(cx);
             })),
         ))
-        .when(this.active_lut.is_some(), |el| {
+        .when(this.has_any_grading_or_lut(), |el| {
             el.child(item(
                 "ctx-lut-toggle",
                 if this.lut_enabled {
-                    tr("暂停 LUT（看原图）", "Bypass LUT (Original)").into()
+                    tr("暂停调色/LUT（看原图）", "Bypass Grading/LUT (Original)").into()
                 } else {
-                    tr("恢复 LUT 预览", "Enable LUT Preview").into()
+                    tr("恢复调色/LUT 预览", "Enable Grading/LUT Preview").into()
                 },
                 "",
                 false,

@@ -1226,6 +1226,7 @@ fn parse_rgb_triplet(s: &str) -> Result<[f32; 3]> {
 }
 
 /// Applies `lut` in-place to a BGRA8 pixel buffer (`[B, G, R, A]`) with blend `strength` (`0.0..=1.0`).
+#[cfg(test)]
 pub fn apply_lut_to_bgra_in_place(bgra: &mut [u8], lut: &Lut3D, strength: f32) {
     let s = strength.clamp(0.0, 1.0);
     if s <= 1e-4 {
@@ -1251,6 +1252,7 @@ pub fn apply_lut_to_bgra_in_place(bgra: &mut [u8], lut: &Lut3D, strength: f32) {
 /// When `split_before_ratio` is `Some(ratio)` (e.g. `0.5`), pixels to the left of `ratio * w`
 /// remain untouched (Before), pixels to the right receive the LUT (After), and a crisp 2px vertical
 /// divider marks the boundary.
+#[cfg(test)]
 pub fn apply_lut_to_bgra_copy(
     src_bgra: &[u8],
     w: u32,
@@ -1305,19 +1307,453 @@ pub fn apply_lut_to_bgra_copy(
     Some(out)
 }
 
-/// Applies `lut` to a specific frame of a GPUI `RenderImage` and returns a new `Arc<RenderImage>`
-/// suitable for full-resolution export or canvas preview.
-pub fn apply_lut_to_render_image(
+/// Built-in 5-point tone curve presets (`[blacks, shadows, midtones, highlights, whites]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurvePreset {
+    Linear,
+    SoftS,
+    HardS,
+    MatteFade,
+    HighKey,
+}
+
+impl CurvePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Linear,
+        Self::SoftS,
+        Self::HardS,
+        Self::MatteFade,
+        Self::HighKey,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => tr("线性", "Linear"),
+            Self::SoftS => tr("柔和 S", "Soft S"),
+            Self::HardS => tr("高反差", "Hard S"),
+            Self::MatteFade => tr("胶片褪色", "Matte"),
+            Self::HighKey => tr("通透提亮", "High Key"),
+        }
+    }
+
+    pub fn points(self) -> [i32; 5] {
+        match self {
+            Self::Linear => [0, 0, 0, 0, 0],
+            Self::SoftS => [0, -6, 0, 6, 0],
+            Self::HardS => [-6, -14, 0, 14, 6],
+            Self::MatteFade => [12, -3, 0, 4, -4],
+            Self::HighKey => [4, 10, 10, 6, 0],
+        }
+    }
+}
+
+/// Quantifiable, reversible basic visual adjustments + 5-point monotone tone curve + sharpness.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColorGrading {
+    /// Exposure compensation in EV (`-2.0 ..= +2.0`).
+    pub exposure: f32,
+    /// Contrast (`-50 ..= +50`).
+    pub contrast: i32,
+    /// Highlights recovery / boost (`-50 ..= +50`).
+    pub highlights: i32,
+    /// Shadows lift / deepen (`-50 ..= +50`).
+    pub shadows: i32,
+    /// White-balance temperature: negative = cool, positive = warm (`-50 ..= +50`).
+    pub temperature: i32,
+    /// White-balance tint: negative = green, positive = magenta (`-50 ..= +50`).
+    pub tint: i32,
+    /// Vibrance: boosts muted colors while protecting skin/already-saturated tones (`-50 ..= +50`).
+    pub vibrance: i32,
+    /// Global saturation (`-50 ..= +50`).
+    pub saturation: i32,
+    /// Luminance-only unsharp mask sharpening (`0 ..= 100`).
+    pub sharpness: i32,
+    /// 5-point tone curve offsets (`-30 ..= +30`) at X = `[0.0, 0.25, 0.50, 0.75, 1.0]`:
+    /// `[blacks, shadows, midtones, highlights, whites]`.
+    pub curve: [i32; 5],
+}
+
+impl ColorGrading {
+    pub fn is_basic_identity(&self) -> bool {
+        self.exposure.abs() < 1e-3
+            && self.contrast == 0
+            && self.highlights == 0
+            && self.shadows == 0
+            && self.temperature == 0
+            && self.tint == 0
+            && self.vibrance == 0
+            && self.saturation == 0
+            && self.sharpness == 0
+    }
+
+    pub fn is_curve_identity(&self) -> bool {
+        self.curve == [0, 0, 0, 0, 0]
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.is_basic_identity() && self.is_curve_identity()
+    }
+
+    pub fn reset_basic(&mut self) {
+        self.exposure = 0.0;
+        self.contrast = 0;
+        self.highlights = 0;
+        self.shadows = 0;
+        self.temperature = 0;
+        self.tint = 0;
+        self.vibrance = 0;
+        self.saturation = 0;
+        self.sharpness = 0;
+    }
+
+    pub fn reset_curve(&mut self) {
+        self.curve = [0, 0, 0, 0, 0];
+    }
+
+    pub fn active_count(&self) -> usize {
+        let mut n = 0;
+        if self.exposure.abs() >= 1e-3 {
+            n += 1;
+        }
+        for v in [
+            self.contrast,
+            self.highlights,
+            self.shadows,
+            self.temperature,
+            self.tint,
+            self.vibrance,
+            self.saturation,
+            self.sharpness,
+        ] {
+            if v != 0 {
+                n += 1;
+            }
+        }
+        if !self.is_curve_identity() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Returns the 5 tone curve Y anchor values in `[0.0, 1.0]` at X = `[0.0, 0.25, 0.50, 0.75, 1.0]`.
+    pub fn curve_ys(&self) -> [f32; 5] {
+        const BASE_X: [f32; 5] = [0.0, 0.25, 0.50, 0.75, 1.0];
+        let mut ys = [0.0f32; 5];
+        for i in 0..5 {
+            // Each unit = 0.008 in [0, 1], so ±30 shifts up to ±0.24 cleanly.
+            ys[i] = (BASE_X[i] + self.curve[i] as f32 * 0.008).clamp(0.0, 1.0);
+        }
+        // Keep anchor Y non-decreasing so Fritsch-Carlson spline is always strictly monotone.
+        for i in 1..5 {
+            if ys[i] < ys[i - 1] {
+                ys[i] = ys[i - 1];
+            }
+        }
+        ys
+    }
+
+    /// Evaluates the Fritsch-Carlson monotone cubic Hermite tone curve at `x` in `[0.0, 1.0]`.
+    pub fn eval_curve(&self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        if self.is_curve_identity() {
+            return x;
+        }
+        let ys = self.curve_ys();
+        let h = 0.25f32;
+        let mut d = [0.0f32; 4];
+        for i in 0..4 {
+            d[i] = (ys[i + 1] - ys[i]) / h;
+        }
+        let mut m = [0.0f32; 5];
+        m[0] = d[0];
+        m[4] = d[3];
+        for i in 1..4 {
+            if d[i - 1] * d[i] <= 0.0 {
+                m[i] = 0.0;
+            } else {
+                m[i] = 0.5 * (d[i - 1] + d[i]);
+            }
+        }
+        for i in 0..4 {
+            if d[i].abs() < 1e-6 {
+                m[i] = 0.0;
+                m[i + 1] = 0.0;
+            } else {
+                let a = m[i] / d[i];
+                let b = m[i + 1] / d[i];
+                let s = a * a + b * b;
+                if s > 9.0 {
+                    let tau = 3.0 / s.sqrt();
+                    m[i] = tau * a * d[i];
+                    m[i + 1] = tau * b * d[i];
+                }
+            }
+        }
+        let seg = ((x * 4.0).floor() as usize).min(3);
+        let x0 = seg as f32 * h;
+        let t = ((x - x0) / h).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        (h00 * ys[seg] + h10 * h * m[seg] + h01 * ys[seg + 1] + h11 * h * m[seg + 1])
+            .clamp(0.0, 1.0)
+    }
+
+    /// Precomputes a 256-entry 1D tone curve LUT for fast pixel lookup.
+    pub fn build_curve_lut(&self) -> [f32; 256] {
+        let mut lut = [0.0f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = self.eval_curve(i as f32 / 255.0);
+        }
+        lut
+    }
+}
+
+#[inline]
+fn sample_curve_lut(lut: &[f32; 256], v: f32) -> f32 {
+    let f = v.clamp(0.0, 1.0) * 255.0;
+    let i0 = (f as usize).min(255);
+    let i1 = (i0 + 1).min(255);
+    let frac = f - i0 as f32;
+    lut[i0] + (lut[i1] - lut[i0]) * frac
+}
+
+/// Applies `ColorGrading` (basic light/color + 5-point tone curve + luminance sharpness) and an
+/// optional `Lut3D` in one unified non-destructive pipeline on a BGRA8 buffer.
+///
+/// Order: Basic Light/Color -> Tone Curve -> 3D LUT -> Luminance Unsharp Mask.
+/// When `split_x` is `Some(0.5)`, pixels left of the split stay untouched for live A/B comparison.
+pub fn apply_grading_and_lut_to_bgra_copy(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    grading: &ColorGrading,
+    lut: Option<&Lut3D>,
+    lut_strength: f32,
+    split_x: Option<f32>,
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
+    }
+    let lut_active = lut.filter(|_| lut_strength > 1e-4);
+    let s = lut_strength.clamp(0.0, 1.0);
+    let has_basic = !grading.is_basic_identity();
+    let has_curve = !grading.is_curve_identity();
+    let has_sharp = grading.sharpness > 0;
+    if !has_basic && !has_curve && !has_sharp && lut_active.is_none() {
+        return Some(bgra[..expected].to_vec());
+    }
+
+    let mut out = bgra[..expected].to_vec();
+    let b2f = &*BYTE_TO_F32;
+    let curve_lut = has_curve.then(|| grading.build_curve_lut());
+
+    // Precompute basic grading scalars
+    let exp_mult = if grading.exposure.abs() >= 1e-3 {
+        2.0f32.powf(grading.exposure.clamp(-2.0, 2.0))
+    } else {
+        1.0
+    };
+    let has_exp = (exp_mult - 1.0).abs() > 1e-4;
+    let contrast_amt = grading.contrast as f32 / 50.0; // -1..+1
+    let hi_amt = grading.highlights as f32 / 50.0 * 0.35;
+    let sh_amt = grading.shadows as f32 / 50.0 * 0.35;
+    let temp_amt = grading.temperature as f32 / 50.0 * 0.14;
+    let tint_amt = grading.tint as f32 / 50.0 * 0.10;
+    let sat_factor = (1.0 + grading.saturation as f32 / 50.0 * 0.85).max(0.0);
+    let vib_amt = grading.vibrance as f32 / 50.0 * 0.65;
+
+    let split_col = split_x.map(|frac| ((w as f32 * frac.clamp(0.0, 1.0)).round() as usize).min(w));
+    let start_col = split_col.unwrap_or(0);
+
+    let process_pixel = |px: &mut [u8]| {
+        let mut r = b2f[px[2] as usize];
+        let mut g = b2f[px[1] as usize];
+        let mut b = b2f[px[0] as usize];
+
+        if has_basic {
+            // 1. Exposure in approximate gamma-2.2 linear light with soft highlight shoulder
+            if has_exp {
+                let apply_exp = |v: f32| -> f32 {
+                    let lin = v * v * exp_mult;
+                    let rolled = if lin > 0.85 {
+                        0.85 + (lin - 0.85) / (1.0 + (lin - 0.85) * 1.8)
+                    } else {
+                        lin
+                    };
+                    rolled.clamp(0.0, 1.0).sqrt()
+                };
+                r = apply_exp(r);
+                g = apply_exp(g);
+                b = apply_exp(b);
+            }
+
+            // 2. Highlights & Shadows (luma-weighted smooth masks)
+            if grading.highlights != 0 || grading.shadows != 0 {
+                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let hi_mask = y * y;
+                let sh_mask = (1.0 - y) * (1.0 - y);
+                let delta = hi_mask * hi_amt + sh_mask * sh_amt;
+                r = (r + delta).clamp(0.0, 1.0);
+                g = (g + delta).clamp(0.0, 1.0);
+                b = (b + delta).clamp(0.0, 1.0);
+            }
+
+            // 3. Contrast (smooth S-curve around 0.5)
+            if grading.contrast != 0 {
+                let apply_c = |v: f32| -> f32 {
+                    if contrast_amt > 0.0 {
+                        let s_val = v * v * (3.0 - 2.0 * v);
+                        (v + (s_val - v) * (contrast_amt * 0.85)).clamp(0.0, 1.0)
+                    } else {
+                        let flat = 0.5 + (v - 0.5) * (1.0 + contrast_amt * 0.65);
+                        flat.clamp(0.0, 1.0)
+                    }
+                };
+                r = apply_c(r);
+                g = apply_c(g);
+                b = apply_c(b);
+            }
+
+            // 4. Temperature & Tint
+            if grading.temperature != 0 || grading.tint != 0 {
+                r = (r + temp_amt + tint_amt * 0.5).clamp(0.0, 1.0);
+                g = (g - tint_amt * 0.7).clamp(0.0, 1.0);
+                b = (b - temp_amt + tint_amt * 0.5).clamp(0.0, 1.0);
+            }
+
+            // 5. Vibrance (protects already-saturated colors) & Saturation
+            if grading.vibrance != 0 || grading.saturation != 0 {
+                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let chroma = max_c - min_c;
+                let vib_scale = 1.0 + vib_amt * (1.0 - chroma);
+                let total_sat = (sat_factor * vib_scale).max(0.0);
+                r = (y + (r - y) * total_sat).clamp(0.0, 1.0);
+                g = (y + (g - y) * total_sat).clamp(0.0, 1.0);
+                b = (y + (b - y) * total_sat).clamp(0.0, 1.0);
+            }
+        }
+
+        // 6. Tone Curve (monotone cubic spline)
+        if let Some(clut) = &curve_lut {
+            r = sample_curve_lut(clut, r);
+            g = sample_curve_lut(clut, g);
+            b = sample_curve_lut(clut, b);
+        }
+
+        // 7. 3D LUT (tetrahedral interpolation)
+        if let Some(lut) = lut_active {
+            let mapped = lut.sample_tetrahedral(r, g, b);
+            if s >= 0.999 {
+                r = mapped[0];
+                g = mapped[1];
+                b = mapped[2];
+            } else {
+                r += (mapped[0] - r) * s;
+                g += (mapped[1] - g) * s;
+                b += (mapped[2] - b) * s;
+            }
+        }
+
+        px[2] = (r * 255.0 + 0.5) as u8;
+        px[1] = (g * 255.0 + 0.5) as u8;
+        px[0] = (b * 255.0 + 0.5) as u8;
+    };
+
+    if has_basic || has_curve || lut_active.is_some() {
+        if start_col == 0 {
+            for px in out.as_chunks_mut::<4>().0 {
+                process_pixel(px);
+            }
+        } else {
+            let row_bytes = w * 4;
+            for row in out.chunks_exact_mut(row_bytes) {
+                if let Some(after) = row.get_mut(start_col * 4..) {
+                    for px in after.as_chunks_mut::<4>().0 {
+                        process_pixel(px);
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. Luminance-only 3x3 Unsharp Mask (no color fringing)
+    if has_sharp && w >= 3 && h >= 3 {
+        let amount = (grading.sharpness as f32 / 100.0) * 1.4;
+        let mut luma = vec![0.0f32; w * h];
+        for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
+            luma[i] = 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+        }
+        let x_start = start_col.max(1);
+        let x_end = w - 1;
+        for y in 1..(h - 1) {
+            let row_off = y * w;
+            for x in x_start..x_end {
+                let idx = row_off + x;
+                // 3x3 Gaussian-like kernel [1,2,1; 2,4,2; 1,2,1] / 16
+                let blur = (luma[idx - w - 1]
+                    + 2.0 * luma[idx - w]
+                    + luma[idx - w + 1]
+                    + 2.0 * luma[idx - 1]
+                    + 4.0 * luma[idx]
+                    + 2.0 * luma[idx + 1]
+                    + luma[idx + w - 1]
+                    + 2.0 * luma[idx + w]
+                    + luma[idx + w + 1])
+                    * (1.0 / 16.0);
+                let delta = (luma[idx] - blur) * amount;
+                if delta.abs() > 0.25 {
+                    let p_off = idx * 4;
+                    out[p_off] = (out[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
+                    out[p_off + 1] = (out[p_off + 1] as f32 + delta).clamp(0.0, 255.0) as u8;
+                    out[p_off + 2] = (out[p_off + 2] as f32 + delta).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    // Draw subtle 2px split divider when in split-compare mode
+    if let Some(col) = split_col {
+        let row_bytes = w * 4;
+        for row in out.chunks_exact_mut(row_bytes) {
+            for dx in 0..2usize {
+                let cx = col.saturating_sub(1) + dx;
+                if cx < w {
+                    let p = cx * 4;
+                    row[p] = 255;
+                    row[p + 1] = 255;
+                    row[p + 2] = 255;
+                    row[p + 3] = 220;
+                }
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// Applies `ColorGrading` + optional `Lut3D` to a specific frame of a GPUI `RenderImage`
+/// for full-resolution export.
+pub fn apply_grading_and_lut_to_render_image(
     src: &RenderImage,
     frame_idx: usize,
-    lut: &Lut3D,
+    grading: &ColorGrading,
+    lut: Option<&Lut3D>,
     strength: f32,
 ) -> Option<Arc<RenderImage>> {
     let size = src.size(frame_idx);
     let w = size.width.0.max(0) as u32;
     let h = size.height.0.max(0) as u32;
     let bytes = src.as_bytes(frame_idx)?;
-    let out = apply_lut_to_bgra_copy(bytes, w, h, lut, strength, None)?;
+    let out = apply_grading_and_lut_to_bgra_copy(bytes, w, h, grading, lut, strength, None)?;
     let img = RgbaImage::from_raw(w, h, out)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
@@ -1472,5 +1908,63 @@ mod tests {
         }
         assert_eq!(count, 27);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn color_grading_curve_and_sharpness_work() {
+        let id = ColorGrading::default();
+        assert!(id.is_identity());
+        let gray = [128u8, 128, 128, 255].repeat(9); // 3x3
+        let unchanged = apply_grading_and_lut_to_bgra_copy(&gray, 3, 3, &id, None, 1.0, None)
+            .expect("identity");
+        assert_eq!(unchanged, gray);
+
+        // Positive exposure brightens mid-gray
+        let bright = ColorGrading {
+            exposure: 1.0,
+            ..Default::default()
+        };
+        let out_b = apply_grading_and_lut_to_bgra_copy(&gray, 3, 3, &bright, None, 1.0, None)
+            .expect("exposure");
+        assert!(out_b[0] > 160);
+
+        // Monotone cubic tone curve stays monotonic and bounded across all presets
+        for preset in CurvePreset::ALL {
+            let g = ColorGrading {
+                curve: preset.points(),
+                ..Default::default()
+            };
+            let lut = g.build_curve_lut();
+            for i in 1..256 {
+                assert!(
+                    lut[i] >= lut[i - 1] - 1e-5,
+                    "non-monotone at {i} for {preset:?}"
+                );
+                assert!((0.0..=1.0).contains(&lut[i]));
+            }
+        }
+
+        // Sharpness boosts step-edge contrast without introducing color cast on monochrome
+        let mut step = vec![0u8; 3 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..3 {
+                let v = if x == 1 && y == 1 { 180u8 } else { 80u8 };
+                let p = (y * 3 + x) * 4;
+                step[p] = v;
+                step[p + 1] = v;
+                step[p + 2] = v;
+                step[p + 3] = 255;
+            }
+        }
+        let sharp = ColorGrading {
+            sharpness: 80,
+            ..Default::default()
+        };
+        let out_s = apply_grading_and_lut_to_bgra_copy(&step, 3, 3, &sharp, None, 1.0, None)
+            .expect("sharpness");
+        let center = (3 + 1) * 4;
+        assert!(out_s[center] > 180);
+        assert_eq!(out_s[center], out_s[center + 1]);
+        assert_eq!(out_s[center + 1], out_s[center + 2]);
     }
 }
