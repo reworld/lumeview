@@ -21,7 +21,6 @@ mod smart_cull;
 mod theme;
 mod thumb_cache;
 mod ui;
-mod ui_compare;
 mod updater;
 mod video;
 mod viewport;

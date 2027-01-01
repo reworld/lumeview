@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod canvas;
+mod compare;
 mod filter_bar;
 mod folder_tree;
 mod gallery;
@@ -29,7 +30,6 @@ mod inspector;
 mod overlays;
 mod reader_view;
 mod settings;
-mod settings_shortcuts;
 mod smart_cull_modal;
 mod titlebar;
 mod toolbar;
@@ -262,7 +262,7 @@ pub fn render_root(
                         .h_full()
                         .relative()
                         .child(if this.compare_active {
-                            crate::ui_compare::render_compare_view(this, p, cx).into_any_element()
+                            compare::render_compare_view(this, p, cx).into_any_element()
                         } else if is_reader_multi_mode {
                             let left_tree_w =
                                 if enhanced && !compact_mode && this.config.show_folder_tree {

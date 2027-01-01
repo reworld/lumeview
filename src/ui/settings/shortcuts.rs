@@ -1,4 +1,3 @@
-use super::settings::{SettingsBtnStyle, settings_btn, settings_section};
 use super::*;
 use crate::app::keymap::{self, AppAction, ShortcutCategory, effective_chord, is_customized};
 

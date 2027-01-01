@@ -209,10 +209,9 @@ Release 产物位于 `target\release\lumeview.exe`。配置保存于 `%APPDATA%\
 src/
 ├── main.rs          # 入口、窗口初始化（Opaque D3D11）与 CLI 多文件参数
 ├── app/             # 核心状态机（mod / browser / culling_tree / gallery_compare / input / keymap / playback / settings_updater / viewer_actions）
-├── ui/              # 界面渲染（mod / titlebar / toolbar / canvas / reader_view / gallery / filter_bar / folder_tree / inspector / video_controls / smart_cull_modal / overlays / settings / widgets）
+├── ui/              # 界面渲染（mod / titlebar / toolbar / canvas / compare / reader_view / gallery / filter_bar / folder_tree / inspector / video_controls / smart_cull_modal / overlays / settings/ / widgets）
 ├── reader_mode.rs   # 多模式阅读布局（双页对开、封面单页、宽图独占、LTR/RTL 与虚拟化卷轴）
 ├── smart_cull.rs    # 零依赖 dHash 感知哈希连拍聚类与中心加权 Laplacian 清晰度评分
-├── ui_compare.rs    # 拼接 / 同步视角 / 卷帘 / 叠图对比视图与统一播控条
 ├── compare.rs       # 双轴 Justified 智能排版、同步瓦片计算与对比选择集
 ├── culling.rs       # 批量导出 / 快捷归档、标准 XMP 评分读写与 RAW 同名联动重命名
 ├── drag_out.rs      # Windows Shell 原生 OLE 文件拖出（SHCreateDataObject + DoDragDrop）

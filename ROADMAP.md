@@ -55,7 +55,7 @@
   - **原生性能管线**：条漫/卷轴模式基于视口虚拟化按需解码（仅保留视口 ±2 屏，复用现有 `cache.rs` LRU 显存回收，百页高清图不爆显存）；双页模式成对同步预取；复用 `v0.6.0` `E2a` 单一事实源快捷键体系。
 
 ### `v0.6.5` — 大文件治理、中英双语（i18n） & WinGet 官方源
-- [ ] **E5. 大文件按需拆分（先拆再翻）**：优先拆解 `src/ui/settings.rs`（2,814 行、含 155 行中文），并将 `src/ui_compare.rs`（1,886 行）归位至 `src/ui/compare.rs`；按需评估拆解其余 2,000+ 行文件（`src/video.rs` 2,802 行、`src/decoder.rs` 2,017 行、`src/mpv.rs` 2,016 行、`src/updater.rs` 2,015 行），降低迭代冲突与回归面。
+- [x] **E5. 大文件按需拆分（先拆再翻）**：已将 `src/ui/settings.rs`（2,839 行）+ `settings_shortcuts.rs` 拆分为 `src/ui/settings/`（`mod / components / general / shortcuts / file_assoc / video / about` 7 个模块），并将 `src/ui_compare.rs`（1,886 行）归位至 `src/ui/compare.rs`，大幅降低后续 i18n 与迭代回归面。
 - [ ] **E2b. 全量中英双语（i18n）**：在结构拆稳后，系统抽离 37 个文件约 1,069 行硬编码中文文案（重点 `ui/settings`、`ui/overlays`、`updater`、`ui/inspector` 及底层错误提示），接入语言切换与设置持久化。
 - [ ] **E1b. WinGet 官方便携源上架**：在英文界面与文档就绪后提交 `microsoft/winget-pkgs`（`InstallerType: zip` + `NestedInstallerType: portable`），承接国际用户安装与留存。
 
