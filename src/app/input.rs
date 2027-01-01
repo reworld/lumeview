@@ -318,6 +318,15 @@ impl LumeView {
                 }
             }
             "left" | "a" if plain => {
+                if self.is_reader_multi_mode()
+                    && self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless
+                {
+                    self.show_toast(
+                        "条漫模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览",
+                        cx,
+                    );
+                    return;
+                }
                 let delta = if self.config.reading_direction
                     == crate::reader_mode::ReadingDirection::Rtl
                     && matches!(
@@ -332,6 +341,15 @@ impl LumeView {
                 self.navigate(delta, window, cx);
             }
             "right" | "d" if plain => {
+                if self.is_reader_multi_mode()
+                    && self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless
+                {
+                    self.show_toast(
+                        "条漫模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览",
+                        cx,
+                    );
+                    return;
+                }
                 let delta = if self.config.reading_direction
                     == crate::reader_mode::ReadingDirection::Rtl
                     && matches!(
@@ -344,6 +362,28 @@ impl LumeView {
                     1
                 };
                 self.navigate(delta, window, cx);
+            }
+            "up" if plain => {
+                if self.is_reader_multi_mode()
+                    && matches!(
+                        self.config.reading_mode,
+                        crate::reader_mode::ReadingMode::VerticalFlow
+                            | crate::reader_mode::ReadingMode::WebtoonSeamless
+                    )
+                {
+                    self.reader_scroll_by(-260.0, cx);
+                }
+            }
+            "down" if plain => {
+                if self.is_reader_multi_mode()
+                    && matches!(
+                        self.config.reading_mode,
+                        crate::reader_mode::ReadingMode::VerticalFlow
+                            | crate::reader_mode::ReadingMode::WebtoonSeamless
+                    )
+                {
+                    self.reader_scroll_by(260.0, cx);
+                }
             }
             "pageup" if plain => self.navigate(-1, window, cx),
             "pagedown" if plain => self.navigate(1, window, cx),

@@ -244,6 +244,15 @@ impl LumeView {
         !self.compare_active && self.config.reading_mode == crate::reader_mode::ReadingMode::Single
     }
 
+    pub fn single_only_toast(&mut self, feature: &str, cx: &mut Context<Self>) {
+        let hint = if self.compare_active {
+            "请先退出对比模式"
+        } else {
+            "按 V 可切回单页"
+        };
+        self.show_toast(format!("{feature}仅在单页模式下可用，{hint}"), cx);
+    }
+
     pub fn is_reader_multi_mode(&self) -> bool {
         !self.compare_active
             && self.active_video.is_none()
@@ -318,6 +327,19 @@ impl LumeView {
             .set_offset(gpui::point(gpui::px(0.0), gpui::px(-y)));
     }
 
+    pub fn reader_scroll_by(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        let cur_y = (-f32::from(self.reader_flow_scroll.offset().y)).max(0.0);
+        let max_y = f32::from(self.reader_flow_scroll.max_offset().y).abs();
+        let next_y = if max_y > 0.0 {
+            (cur_y + delta_y).clamp(0.0, max_y)
+        } else {
+            (cur_y + delta_y).max(0.0)
+        };
+        self.reader_flow_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-next_y)));
+        cx.notify();
+    }
+
     /// Lightweight scroll-driven focus update: advances the virtualized decode/pin window
     /// without bumping generation or stalling in-flight neighbor decodes.
     pub fn reader_sync_scroll_focus(
@@ -379,6 +401,12 @@ impl LumeView {
     }
 
     pub fn toggle_reading_direction(&mut self, cx: &mut Context<Self>) {
+        if self.is_reader_multi_mode()
+            && self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless
+        {
+            self.show_toast("条漫模式为纵向无缝浏览，不支持切换左右翻页方向", cx);
+            return;
+        }
         self.config.reading_direction = self.config.reading_direction.toggle();
         self.config.save();
         self.show_toast(
@@ -389,6 +417,12 @@ impl LumeView {
     }
 
     pub fn toggle_reader_cover_single(&mut self, cx: &mut Context<Self>) {
+        if self.is_reader_multi_mode()
+            && self.config.reading_mode != crate::reader_mode::ReadingMode::DoublePage
+        {
+            self.show_toast("封面单页对齐仅在双页对开模式下生效", cx);
+            return;
+        }
         self.config.reader_cover_single = !self.config.reader_cover_single;
         self.config.save();
         self.reader_prefetch_active(None, cx);
@@ -515,7 +549,7 @@ impl LumeView {
 
     pub fn toggle_diag_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.show_toast("曝光预警仅在单页模式下可用", cx);
+            self.single_only_toast("曝光预警", cx);
             return;
         }
         self.diag.exposure_warning = !self.diag.exposure_warning;
@@ -533,7 +567,7 @@ impl LumeView {
 
     pub fn toggle_diag_focus_peaking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.show_toast("对焦峰值仅在单页模式下可用", cx);
+            self.single_only_toast("对焦峰值", cx);
             return;
         }
         self.diag.focus_peaking = !self.diag.focus_peaking;
@@ -551,7 +585,7 @@ impl LumeView {
 
     pub fn toggle_diag_shadow_boost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.show_toast("暗部提亮仅在单页模式下可用", cx);
+            self.single_only_toast("暗部提亮", cx);
             return;
         }
         self.diag.shadow_boost = !self.diag.shadow_boost;
@@ -707,6 +741,14 @@ impl LumeView {
     }
 
     pub fn rotate_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("旋转与翻转", cx);
+            return;
+        }
+        if self.active_image.is_none() {
+            self.show_toast("当前没有可旋转的图片", cx);
+            return;
+        }
         self.transform.rotate_cw();
         self.apply_transform_update(window, cx);
         self.show_toast(
@@ -716,6 +758,14 @@ impl LumeView {
     }
 
     pub fn rotate_ccw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("旋转与翻转", cx);
+            return;
+        }
+        if self.active_image.is_none() {
+            self.show_toast("当前没有可旋转的图片", cx);
+            return;
+        }
         self.transform.rotate_ccw();
         self.apply_transform_update(window, cx);
         self.show_toast(
@@ -725,12 +775,28 @@ impl LumeView {
     }
 
     pub fn flip_h(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("旋转与翻转", cx);
+            return;
+        }
+        if self.active_image.is_none() {
+            self.show_toast("当前没有可翻转的图片", cx);
+            return;
+        }
         self.transform.flip_h = !self.transform.flip_h;
         self.apply_transform_update(window, cx);
         self.show_toast("水平翻转", cx);
     }
 
     pub fn flip_v(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("旋转与翻转", cx);
+            return;
+        }
+        if self.active_image.is_none() {
+            self.show_toast("当前没有可翻转的图片", cx);
+            return;
+        }
         self.transform.flip_v = !self.transform.flip_v;
         self.apply_transform_update(window, cx);
         self.show_toast("垂直翻转", cx);
@@ -843,6 +909,10 @@ impl LumeView {
     }
 
     pub fn toggle_lock_zoom(&mut self, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("锁定缩放", cx);
+            return;
+        }
         self.config.lock_zoom = !self.config.lock_zoom;
         self.config.save();
         self.show_toast(
@@ -857,6 +927,10 @@ impl LumeView {
     }
 
     pub fn toggle_slideshow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("幻灯片放映", cx);
+            return;
+        }
         self.slideshow_active = !self.slideshow_active;
         self.slideshow_epoch = self.slideshow_epoch.wrapping_add(1);
         let epoch = self.slideshow_epoch;
@@ -969,6 +1043,12 @@ impl LumeView {
     }
 
     pub fn toggle_gallery(&mut self, cx: &mut Context<Self>) {
+        if !self.compare_active
+            && self.config.reading_mode == crate::reader_mode::ReadingMode::GridOverview
+        {
+            self.show_toast("网格总览模式已展示全部缩略图，无需打开底部缩略图条", cx);
+            return;
+        }
         self.config.show_gallery = !self.config.show_gallery;
         self.cache
             .set_derive_thumbs(!self.minimal_mode && self.config.show_gallery);
@@ -984,7 +1064,7 @@ impl LumeView {
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.show_toast("信息与直方图面板仅在单页模式下可用", cx);
+            self.single_only_toast("信息与直方图面板", cx);
             return;
         }
         self.config.show_inspector = !self.config.show_inspector;
@@ -993,6 +1073,10 @@ impl LumeView {
     }
 
     pub fn toggle_grayscale(&mut self, cx: &mut Context<Self>) {
+        if self.is_reader_multi_mode() {
+            self.show_toast("灰度预览仅在单页或对比模式下可用，按 V 可切回单页", cx);
+            return;
+        }
         self.grayscale = !self.grayscale;
         self.show_toast(
             if self.grayscale {
@@ -1007,7 +1091,7 @@ impl LumeView {
 
     pub fn toggle_color_picker(&mut self, cx: &mut Context<Self>) {
         if !self.is_single_pro_mode() {
-            self.show_toast("取色器仅在单页模式下可用", cx);
+            self.single_only_toast("取色器", cx);
             return;
         }
         self.color_picker_active = !self.color_picker_active;
@@ -1026,6 +1110,10 @@ impl LumeView {
     }
 
     pub fn copy_image_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.single_only_toast("复制单张图片", cx);
+            return;
+        }
         let Some((img, _, _)) = self.displayed_image() else {
             self.show_toast("没有可复制的图片", cx);
             return;

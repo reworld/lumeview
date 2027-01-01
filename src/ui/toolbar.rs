@@ -20,7 +20,13 @@ impl ToolbarAction {
             Self::RotateCw => t.rotate_cw(w, cx),
             Self::ToggleSlideshow => t.toggle_slideshow(w, cx),
             Self::CopyImage => t.copy_image_to_clipboard(cx),
-            Self::Delete => t.delete_current_to_trash(w, cx),
+            Self::Delete => {
+                if t.current_entry().is_none() {
+                    t.show_toast("当前没有可删除的文件", cx);
+                } else {
+                    t.delete_current_to_trash(w, cx);
+                }
+            }
         }
     }
 }
@@ -260,63 +266,97 @@ pub(super) fn render_toolbar(
             |t, w, cx| t.open_folder_dialog(w, cx),
         ))
         .child(sep(p))
-        .child(
+        .child({
+            let zoom_enabled = has_media && !this.compare_active;
+            let zoom_disabled_msg: &'static str = if this.compare_active {
+                "对比模式下请在画布上使用滚轮或 +/- 同步缩放"
+            } else {
+                "请先打开图片后再进行缩放"
+            };
             segmented_well(p)
-                .child(seg_icon_btn(
-                    "tb-zout",
-                    icons::ZOOM_OUT,
-                    icons::IconMotion::PopDown,
-                    14.0,
-                    "缩小 (−)",
-                    false,
-                    has_media && !this.compare_active,
-                    p,
-                    p.accent,
-                    this,
-                    cx,
-                    |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
-                ))
-                .child(seg_pill_btn(
-                    "tb-fit",
-                    "适应",
-                    !this.compare_active
-                        && if this.is_reader_multi_mode() {
-                            (this.reader_zoom - 1.0).abs() < 0.02
-                        } else {
-                            this.viewport.mode == ZoomMode::AutoFit
-                        },
-                    has_media && !this.compare_active,
-                    p,
-                    cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::AutoFit, cx)),
-                ))
-                .child(seg_pill_btn(
-                    "tb-100",
-                    "1:1",
-                    !this.compare_active
-                        && if this.is_reader_multi_mode() {
-                            this.reader_zoom >= 1.48
-                        } else {
-                            this.viewport.mode == ZoomMode::ActualSize
-                        },
-                    has_media && !this.compare_active,
-                    p,
-                    cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::ActualSize, cx)),
-                ))
-                .child(seg_icon_btn(
-                    "tb-zin",
-                    icons::ZOOM_IN,
-                    icons::IconMotion::PopUp,
-                    14.0,
-                    "放大 (+)",
-                    false,
-                    has_media && !this.compare_active,
-                    p,
-                    p.accent,
-                    this,
-                    cx,
-                    |t, _, cx| t.zoom_by(1.25, None, cx),
-                )),
-        )
+                .child(
+                    seg_icon_btn(
+                        "tb-zout",
+                        icons::ZOOM_OUT,
+                        icons::IconMotion::PopDown,
+                        14.0,
+                        "缩小 (−)",
+                        false,
+                        zoom_enabled,
+                        p,
+                        p.accent,
+                        this,
+                        cx,
+                        |t, _, cx| t.zoom_by(1.0 / 1.25, None, cx),
+                    )
+                    .when(!zoom_enabled, |el| {
+                        el.on_click(cx.listener(move |t, _, _, cx| {
+                            t.show_toast(zoom_disabled_msg, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    seg_pill_btn(
+                        "tb-fit",
+                        "适应",
+                        !this.compare_active
+                            && if this.is_reader_multi_mode() {
+                                (this.reader_zoom - 1.0).abs() < 0.02
+                            } else {
+                                this.viewport.mode == ZoomMode::AutoFit
+                            },
+                        zoom_enabled,
+                        p,
+                        cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::AutoFit, cx)),
+                    )
+                    .when(!zoom_enabled, |el| {
+                        el.on_click(cx.listener(move |t, _, _, cx| {
+                            t.show_toast(zoom_disabled_msg, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    seg_pill_btn(
+                        "tb-100",
+                        "1:1",
+                        !this.compare_active
+                            && if this.is_reader_multi_mode() {
+                                this.reader_zoom >= 1.48
+                            } else {
+                                this.viewport.mode == ZoomMode::ActualSize
+                            },
+                        zoom_enabled,
+                        p,
+                        cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::ActualSize, cx)),
+                    )
+                    .when(!zoom_enabled, |el| {
+                        el.on_click(cx.listener(move |t, _, _, cx| {
+                            t.show_toast(zoom_disabled_msg, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    seg_icon_btn(
+                        "tb-zin",
+                        icons::ZOOM_IN,
+                        icons::IconMotion::PopUp,
+                        14.0,
+                        "放大 (+)",
+                        false,
+                        zoom_enabled,
+                        p,
+                        p.accent,
+                        this,
+                        cx,
+                        |t, _, cx| t.zoom_by(1.25, None, cx),
+                    )
+                    .when(!zoom_enabled, |el| {
+                        el.on_click(cx.listener(move |t, _, _, cx| {
+                            t.show_toast(zoom_disabled_msg, cx);
+                        }))
+                    }),
+                )
+        })
         .child(sep(p))
         .child(glass_pill_btn_icon(
             "tb-compare",
@@ -331,20 +371,27 @@ pub(super) fn render_toolbar(
             cx,
             |t, w, cx| t.toggle_compare_mode(w, cx),
         ))
-        .child(glass_pill_btn_accent(
-            "tb-reader-mode",
-            format!("{} ▾", this.config.reading_mode.short_label()),
-            this.show_reader_menu
-                || this.config.reading_mode != crate::reader_mode::ReadingMode::Single,
-            !this.compare_active,
-            p,
-            p.accent,
-            liquid_glass,
-            cx.listener(|t, _, _, cx| {
-                t.show_reader_menu = !t.show_reader_menu;
-                cx.notify();
+        .child(
+            glass_pill_btn_accent(
+                "tb-reader-mode",
+                format!("{} ▾", this.config.reading_mode.short_label()),
+                this.show_reader_menu
+                    || this.config.reading_mode != crate::reader_mode::ReadingMode::Single,
+                !this.compare_active,
+                p,
+                p.accent,
+                liquid_glass,
+                cx.listener(|t, _, _, cx| {
+                    t.show_reader_menu = !t.show_reader_menu;
+                    cx.notify();
+                }),
+            )
+            .when(this.compare_active, |el| {
+                el.on_click(cx.listener(|t, _, _, cx| {
+                    t.show_toast("对比模式下无法切换阅读模式，请先退出对比模式", cx);
+                }))
             }),
-        ));
+        );
 
     // Priority+ center group: items that don't fit cleanly collapse into the `»` overflow dropdown.
     let mut center_group = div()
@@ -364,16 +411,22 @@ pub(super) fn render_toolbar(
         }
         let action = it.action;
         let accent = it.accent.unwrap_or(p.accent);
-        center_group = center_group.child(glass_pill_btn_accent(
-            it.id,
-            it.label,
-            it.active,
-            it.enabled,
-            p,
-            accent,
-            liquid_glass,
-            cx.listener(move |t, _, w, cx| action.run(t, w, cx)),
-        ));
+        let enabled = it.enabled;
+        center_group = center_group.child(
+            glass_pill_btn_accent(
+                it.id,
+                it.label,
+                it.active,
+                enabled,
+                p,
+                accent,
+                liquid_glass,
+                cx.listener(move |t, _, w, cx| action.run(t, w, cx)),
+            )
+            .when(!enabled, |el| {
+                el.on_click(cx.listener(move |t, _, w, cx| action.run(t, w, cx)))
+            }),
+        );
     }
 
     if has_overflow {
@@ -494,35 +547,47 @@ pub(super) fn render_toolbar(
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .child(glass_icon_btn(
-            "tb-gal",
-            icons::GALLERY,
-            icons::IconMotion::NudgeUp,
-            15.0,
-            "缩略图条 (T)",
-            this.config.reading_mode != crate::reader_mode::ReadingMode::GridOverview
-                && this.config.show_gallery,
-            this.config.reading_mode != crate::reader_mode::ReadingMode::GridOverview,
-            p,
-            p.accent,
-            this,
-            cx,
-            |t, _, cx| t.toggle_gallery(cx),
-        ))
-        .child(glass_icon_btn(
-            "tb-info",
-            icons::INFO,
-            icons::IconMotion::NudgeUp,
-            15.0,
-            "信息面板 (I · 单页模式)",
-            this.is_single_pro_mode() && this.config.show_inspector,
-            this.is_single_pro_mode(),
-            p,
-            p.accent,
-            this,
-            cx,
-            |t, _, cx| t.toggle_inspector(cx),
-        ))
+        .child({
+            let gal_enabled =
+                this.config.reading_mode != crate::reader_mode::ReadingMode::GridOverview;
+            glass_icon_btn(
+                "tb-gal",
+                icons::GALLERY,
+                icons::IconMotion::NudgeUp,
+                15.0,
+                "缩略图条 (T)",
+                gal_enabled && this.config.show_gallery,
+                gal_enabled,
+                p,
+                p.accent,
+                this,
+                cx,
+                |t, _, cx| t.toggle_gallery(cx),
+            )
+            .when(!gal_enabled, |el| {
+                el.on_click(cx.listener(|t, _, _, cx| t.toggle_gallery(cx)))
+            })
+        })
+        .child({
+            let info_enabled = this.is_single_pro_mode();
+            glass_icon_btn(
+                "tb-info",
+                icons::INFO,
+                icons::IconMotion::NudgeUp,
+                15.0,
+                "信息面板 (I · 单页模式)",
+                info_enabled && this.config.show_inspector,
+                info_enabled,
+                p,
+                p.accent,
+                this,
+                cx,
+                |t, _, cx| t.toggle_inspector(cx),
+            )
+            .when(!info_enabled, |el| {
+                el.on_click(cx.listener(|t, _, _, cx| t.toggle_inspector(cx)))
+            })
+        })
         .child(glass_icon_btn(
             "tb-settings",
             icons::SETTINGS,
@@ -673,6 +738,19 @@ pub(super) fn render_toolbar_overflow_menu(
                                     cx.notify();
                                 });
                             })
+                    }
+                })
+                .when(!enabled, {
+                    let view = cx.entity().clone();
+                    move |el| {
+                        el.on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            view.update(cx, |t, cx| {
+                                t.show_toolbar_overflow = false;
+                                action.run(t, w, cx);
+                                cx.notify();
+                            });
+                        })
                     }
                 })
                 .child(label)
