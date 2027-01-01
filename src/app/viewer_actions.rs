@@ -245,12 +245,19 @@ impl LumeView {
     }
 
     pub fn single_only_toast(&mut self, feature: &str, cx: &mut Context<Self>) {
-        let hint = if self.compare_active {
-            "请先退出对比模式"
+        if self.compare_active {
+            self.show_toast(format!("{feature}仅在单页模式下可用，请先退出对比模式"), cx);
         } else {
-            "按 V 可切回单页"
-        };
-        self.show_toast(format!("{feature}仅在单页模式下可用，{hint}"), cx);
+            let key = crate::app::keymap::effective_chord(
+                crate::app::keymap::AppAction::CycleReadingMode,
+                &self.config.keybindings,
+            )
+            .format_label();
+            self.show_toast(
+                format!("{feature}仅在单页模式下可用，请通过顶部模式菜单或 {key} 切回单页"),
+                cx,
+            );
+        }
     }
 
     pub fn is_reader_multi_mode(&self) -> bool {
@@ -1074,7 +1081,15 @@ impl LumeView {
 
     pub fn toggle_grayscale(&mut self, cx: &mut Context<Self>) {
         if self.is_reader_multi_mode() {
-            self.show_toast("灰度预览仅在单页或对比模式下可用，按 V 可切回单页", cx);
+            let key = crate::app::keymap::effective_chord(
+                crate::app::keymap::AppAction::CycleReadingMode,
+                &self.config.keybindings,
+            )
+            .format_label();
+            self.show_toast(
+                format!("灰度预览仅在单页或对比模式下可用，请通过顶部模式菜单或 {key} 切回单页"),
+                cx,
+            );
             return;
         }
         self.grayscale = !self.grayscale;
