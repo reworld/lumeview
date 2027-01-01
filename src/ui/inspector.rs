@@ -682,8 +682,6 @@ fn render_lut_section(
                 tr("libmpv 生效中", "libmpv Live").to_string()
             } else if !lut_on {
                 tr("已暂停", "Bypassed").to_string()
-            } else if !lut.is_cube_file {
-                tr("仅支持图片", "Images Only").to_string()
             } else {
                 tr("未激活", "Inactive").to_string()
             }
@@ -807,14 +805,13 @@ fn render_lut_section(
                             )
                         }),
                 )
-                .when(!is_video, |el| {
-                    // Built-in procedural presets row for instant image preview
-                    el.child(
+                .child({
+                    let make_row = |presets: &[crate::lut::LutPreset], cx: &mut Context<LumeView>| {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(5.0))
-                            .children(crate::lut::LutPreset::ALL.into_iter().map(|preset| {
+                            .gap(px(4.0))
+                            .children(presets.iter().copied().map(|preset| {
                                 let selected = active_preset == Some(preset);
                                 div()
                                     .id(("insp-lut-preset", preset as usize))
@@ -828,23 +825,49 @@ fn render_lut_section(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(if selected { p.accent } else { p.text_muted })
                                     .cursor_pointer()
                                     .hover(move |s| {
                                         s.bg(if selected { active_bg } else { p.surface_hover })
                                     })
+                                    .tooltip(icons::build_tooltip(
+                                        preset.tooltip(),
+                                        p.panel_bg,
+                                        p.border,
+                                        p.text,
+                                    ))
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         cx.stop_propagation();
                                         t.apply_lut_preset(preset, w, cx);
                                     }))
                                     .child(preset.label())
-                            })),
-                    )
+                            }))
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(p.text_dim)
+                                .child(tr("索尼风格 / Log", "Sony Looks / Log")),
+                        )
+                        .child(make_row(&crate::lut::LutPreset::SONY_ALL[0..3], cx))
+                        .child(make_row(&crate::lut::LutPreset::SONY_ALL[3..6], cx))
+                        .child(
+                            div()
+                                .mt(px(2.0))
+                                .text_size(px(10.0))
+                                .text_color(p.text_dim)
+                                .child(tr("经典胶片", "Classic Film")),
+                        )
+                        .child(make_row(&crate::lut::LutPreset::FILM_ALL[0..2], cx))
+                        .child(make_row(&crate::lut::LutPreset::FILM_ALL[2..4], cx))
                 })
                 .when_some(active_lut, |el, lut| {
                     let lut_title = format!("{} ({}³)", lut.display_name(), lut.size);
-                    let is_cube = lut.is_cube_file;
                     el.child(
                         div()
                             .text_size(px(11.0))
@@ -1081,11 +1104,6 @@ fn render_lut_section(
                             tr(
                                 "视频实时 LUT 预览需使用 libmpv 引擎",
                                 "Live video LUT preview requires libmpv engine",
-                            )
-                        } else if !is_cube {
-                            tr(
-                                "libmpv 视频仅支持 .cube 格式，Hald/预设仅对图片生效",
-                                "libmpv video supports .cube files only; Hald/presets apply to images",
                             )
                         } else if mpv_lut_active {
                             tr(

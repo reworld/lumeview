@@ -23,26 +23,107 @@ static BYTE_TO_F32: LazyLock<[f32; 256]> = LazyLock::new(|| {
 });
 
 /// Built-in lightweight procedural 3D LUT presets (generated on demand, zero binary bloat).
+/// Includes Sony Creative Look / S-Log3 inspirations and classic film/cinema looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LutPreset {
+    SonyFl,
+    SonyIn,
+    SonyVv,
+    SonyPt,
+    SonySh,
+    SonySLog3To709,
+    FujiClassic,
     FilmWarm,
     TealOrange,
     ClassicBw,
 }
 
 impl LutPreset {
-    pub const ALL: [Self; 3] = [Self::FilmWarm, Self::TealOrange, Self::ClassicBw];
+    pub const SONY_ALL: [Self; 6] = [
+        Self::SonyFl,
+        Self::SonyIn,
+        Self::SonyVv,
+        Self::SonyPt,
+        Self::SonySh,
+        Self::SonySLog3To709,
+    ];
+
+    pub const FILM_ALL: [Self; 4] = [
+        Self::FujiClassic,
+        Self::FilmWarm,
+        Self::TealOrange,
+        Self::ClassicBw,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::SonyFl => tr("索尼 FL 胶片", "Sony FL"),
+            Self::SonyIn => tr("索尼 IN 即时", "Sony IN"),
+            Self::SonyVv => tr("索尼 VV 鲜明", "Sony VV"),
+            Self::SonyPt => tr("索尼 PT 人像", "Sony PT"),
+            Self::SonySh => tr("索尼 SH 柔亮", "Sony SH"),
+            Self::SonySLog3To709 => tr("S-Log3→709", "S-Log3→709"),
+            Self::FujiClassic => tr("富士经典", "Fuji Chrome"),
             Self::FilmWarm => tr("暖调胶片", "Film Warm"),
             Self::TealOrange => tr("青橙电影", "Teal & Orange"),
             Self::ClassicBw => tr("经典黑白", "Classic B&W"),
         }
     }
 
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::SonyFl => tr(
+                "Sony Creative Look FL 风格：沉稳反差、柔和青绿与胶片暗部",
+                "Sony Creative Look FL style: moody contrast, muted greens, filmic blacks",
+            ),
+            Self::SonyIn => tr(
+                "Sony Creative Look IN 风格：低饱和哑光黑位与复古拍立得质感",
+                "Sony Creative Look IN style: matte lifted blacks & soft instant-film tone",
+            ),
+            Self::SonyVv => tr(
+                "Sony Creative Look VV 风格：通透鲜明色彩与明快反差",
+                "Sony Creative Look VV style: punchy contrast & lively saturation",
+            ),
+            Self::SonyPt => tr(
+                "Sony Creative Look PT 风格：柔和高光滚降与自然暖润肤色",
+                "Sony Creative Look PT style: gentle highlight roll-off & warm skin tones",
+            ),
+            Self::SonySh => tr(
+                "Sony Creative Look SH 风格：明亮日系低反差、通透柔亮高光",
+                "Sony Creative Look SH style: airy high-key lift & pastel soft highlights",
+            ),
+            Self::SonySLog3To709 => tr(
+                "Sony S-Log3 / S-Gamut3.Cine 还原 Rec.709（适合灰片视频与 S-Log3 素材）",
+                "Sony S-Log3 / S-Gamut3.Cine to Rec.709 technical conversion (for Log footage)",
+            ),
+            Self::FujiClassic => tr(
+                "经典正片风格：克制饱和度、偏青天空与扎实暗部层次",
+                "Classic Chrome inspired: restrained saturation, cool cyan skies & crisp shadows",
+            ),
+            Self::FilmWarm => tr(
+                "暖调胶片：柔和 S 曲线与温暖金色高光",
+                "Film Warm: gentle S-curve with warm golden highlights",
+            ),
+            Self::TealOrange => tr(
+                "电影青橙：暗部偏青蓝、高光与肤色偏暖橙",
+                "Teal & Orange: cinematic teal shadows and warm orange highlights",
+            ),
+            Self::ClassicBw => tr(
+                "经典胶片黑白：银盐灰阶权重与微反差曲线",
+                "Classic B&W: film-weighted monochrome with subtle contrast curve",
+            ),
+        }
+    }
+
     pub fn filename_slug(self) -> &'static str {
         match self {
+            Self::SonyFl => "sony_fl",
+            Self::SonyIn => "sony_in",
+            Self::SonyVv => "sony_vv",
+            Self::SonyPt => "sony_pt",
+            Self::SonySh => "sony_sh",
+            Self::SonySLog3To709 => "sony_slog3_rec709",
+            Self::FujiClassic => "fuji_classic",
             Self::FilmWarm => "film_warm",
             Self::TealOrange => "teal_orange",
             Self::ClassicBw => "classic_bw",
@@ -54,6 +135,19 @@ impl LutPreset {
         const N: usize = 17;
         let denom = (N - 1) as f32;
         let mut table = Vec::with_capacity(N * N * N);
+        let smooth_s = |x: f32, amount: f32| -> f32 {
+            let c = x * x * (3.0 - 2.0 * x);
+            (x * (1.0 - amount) + c * amount).clamp(0.0, 1.0)
+        };
+        let sat_adjust = |r: f32, g: f32, b: f32, factor: f32| -> [f32; 3] {
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            [
+                (y + (r - y) * factor).clamp(0.0, 1.0),
+                (y + (g - y) * factor).clamp(0.0, 1.0),
+                (y + (b - y) * factor).clamp(0.0, 1.0),
+            ]
+        };
+
         for b_idx in 0..N {
             let b = b_idx as f32 / denom;
             for g_idx in 0..N {
@@ -61,15 +155,122 @@ impl LutPreset {
                 for r_idx in 0..N {
                     let r = r_idx as f32 / denom;
                     let out = match self {
+                        Self::SonyFl => {
+                            // Sony FL: deeper contrast, slightly muted greens/cyans, warm-neutral highlights, deep cool shadows
+                            let [sr, sg, sb] = sat_adjust(r, g, b, 0.88);
+                            let cr = smooth_s(sr, 0.42);
+                            let cg = smooth_s(sg, 0.44);
+                            let cb = smooth_s(sb, 0.40);
+                            let y = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+                            let sh = (1.0 - y).powf(2.0);
+                            let hi = y.powf(1.5);
+                            [
+                                (cr * 0.99 + hi * 0.025 - sh * 0.020).clamp(0.0, 1.0),
+                                (cg * 0.97 + sh * 0.008).clamp(0.0, 1.0),
+                                (cb * 0.96 + sh * 0.032 - hi * 0.015).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::SonyIn => {
+                            // Sony IN (Instant): lifted matte blacks, soft vintage desaturation, subtle cyan-amber split
+                            let [sr, sg, sb] = sat_adjust(r, g, b, 0.76);
+                            let lift = |x: f32| (0.055 + x * 0.89).clamp(0.0, 1.0);
+                            let lr = lift(sr);
+                            let lg = lift(sg);
+                            let lb = lift(sb);
+                            let y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+                            [
+                                (lr + y * 0.022 - (1.0 - y) * 0.012).clamp(0.0, 1.0),
+                                (lg + 0.006).clamp(0.0, 1.0),
+                                (lb + (1.0 - y) * 0.028 - y * 0.018).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::SonyVv => {
+                            // Sony VV (Vivid): crisp contrast + vibrant saturation with highlight roll-off
+                            let cr = smooth_s(r, 0.34);
+                            let cg = smooth_s(g, 0.34);
+                            let cb = smooth_s(b, 0.34);
+                            let [vr, vg, vb] = sat_adjust(cr, cg, cb, 1.24);
+                            [
+                                (vr * 1.01).clamp(0.0, 1.0),
+                                (vg * 1.005).clamp(0.0, 1.0),
+                                (vb * 1.02).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::SonyPt => {
+                            // Sony PT (Portrait): gentle contrast, soft highlights, subtle flattering skin warmth
+                            let cr = (r.powf(0.95) * 0.96 + 0.02).clamp(0.0, 1.0);
+                            let cg = (g.powf(0.97) * 0.96 + 0.015).clamp(0.0, 1.0);
+                            let cb = (b.powf(1.01) * 0.94 + 0.015).clamp(0.0, 1.0);
+                            let [sr, sg, sb] = sat_adjust(cr, cg, cb, 0.95);
+                            [
+                                (sr + 0.018 * (1.0 - (sr - 0.6).abs())).clamp(0.0, 1.0),
+                                (sg + 0.005).clamp(0.0, 1.0),
+                                (sb * 0.985).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::SonySh => {
+                            // Sony SH (Soft Highkey): airy bright midtones, soft low contrast, pastel highlights
+                            let hi_lift = |x: f32| (x.powf(0.80) * 0.92 + 0.06).clamp(0.0, 1.0);
+                            let hr = hi_lift(r);
+                            let hg = hi_lift(g);
+                            let hb = hi_lift(b);
+                            let [sr, sg, sb] = sat_adjust(hr, hg, hb, 0.86);
+                            [
+                                (sr + 0.01).clamp(0.0, 1.0),
+                                (sg + 0.012).clamp(0.0, 1.0),
+                                (sb + 0.018).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::SonySLog3To709 => {
+                            // Official Sony S-Log3 inverse transfer -> linear -> S-Gamut3.Cine-to-Rec.709 matrix -> Rec.709 OETF
+                            let slog3_to_lin = |v: f32| -> f32 {
+                                let code = v * 1023.0;
+                                if code >= 171.210_3 {
+                                    10.0f32.powf((code - 420.0) / 261.5) * (0.18 + 0.01) - 0.01
+                                } else {
+                                    (code - 95.0) * 0.011_250 / (171.210_3 - 95.0)
+                                }
+                                .max(0.0)
+                            };
+                            let lr = slog3_to_lin(r);
+                            let lg = slog3_to_lin(g);
+                            let lb = slog3_to_lin(b);
+                            // S-Gamut3.Cine -> Rec.709 linear matrix
+                            let r709 = (1.846_779 * lr - 0.525_986 * lg - 0.210_545 * lb).max(0.0);
+                            let g709 = (-0.444_153 * lr + 1.259_443 * lg + 0.149_400 * lb).max(0.0);
+                            let b709 = (0.040_855 * lr + 0.015_641 * lg + 0.868_207 * lb).max(0.0);
+                            // Filmic shoulder tone-map + Rec.709 OETF
+                            let tonemap_709 = |x: f32| -> f32 {
+                                // Smooth shoulder so >1.0 highlights roll off instead of hard clipping
+                                let mapped = (x * (1.0 + x * 0.18)) / (1.0 + x * 0.95);
+                                let c = mapped.clamp(0.0, 1.0);
+                                if c < 0.018 {
+                                    4.5 * c
+                                } else {
+                                    1.099 * c.powf(0.45) - 0.099
+                                }
+                                .clamp(0.0, 1.0)
+                            };
+                            [tonemap_709(r709), tonemap_709(g709), tonemap_709(b709)]
+                        }
+                        Self::FujiClassic => {
+                            // Classic Chrome inspired: restrained saturation, cool cyan sky shift, rich deep shadows
+                            let [sr, sg, sb] = sat_adjust(r, g, b, 0.84);
+                            let cr = smooth_s(sr, 0.36);
+                            let cg = smooth_s(sg, 0.34);
+                            let cb = smooth_s(sb, 0.32);
+                            let blue_dom = (cb - cr).max(0.0);
+                            [
+                                (cr * 0.985 + 0.008).clamp(0.0, 1.0),
+                                (cg + blue_dom * 0.08).clamp(0.0, 1.0),
+                                (cb * 0.97 + 0.015 * (1.0 - cb)).clamp(0.0, 1.0),
+                            ]
+                        }
                         Self::FilmWarm => {
                             // Subtle S-curve contrast + warm golden highlights + gentle shadow lift
-                            let s = |x: f32| {
-                                let c = x * x * (3.0 - 2.0 * x);
-                                (x * 0.72 + c * 0.28).clamp(0.0, 1.0)
-                            };
-                            let rr = (s(r) * 1.04 + 0.015).min(1.0);
-                            let gg = (s(g) * 1.01 + 0.008).min(1.0);
-                            let bb = (s(b) * 0.91 + 0.025 * (1.0 - b)).clamp(0.0, 1.0);
+                            let rr = (smooth_s(r, 0.28) * 1.04 + 0.015).min(1.0);
+                            let gg = (smooth_s(g, 0.28) * 1.01 + 0.008).min(1.0);
+                            let bb = (smooth_s(b, 0.28) * 0.91 + 0.025 * (1.0 - b)).clamp(0.0, 1.0);
                             [rr, gg, bb]
                         }
                         Self::TealOrange => {
@@ -85,8 +286,7 @@ impl LutPreset {
                         Self::ClassicBw => {
                             // Film-like monochrome weighting with subtle contrast curve
                             let y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-                            let s = y * y * (3.0 - 2.0 * y);
-                            let v = (y * 0.55 + s * 0.45).clamp(0.0, 1.0);
+                            let v = smooth_s(y, 0.45);
                             [v, v, v]
                         }
                     };
@@ -127,6 +327,52 @@ impl Lut3D {
             p.label().to_string()
         } else {
             self.title.clone()
+        }
+    }
+
+    /// Serializes this 3D LUT to an Adobe `.cube` file (used to feed built-in presets or Hald
+    /// CLUTs directly into `libmpv --image-lut` for live GPU video grading).
+    pub fn write_cube_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut out = String::with_capacity(self.table.len() * 28 + 128);
+        out.push_str(&format!("TITLE \"{}\"\n", self.export_slug()));
+        out.push_str(&format!("LUT_3D_SIZE {}\n", self.size));
+        out.push_str(&format!(
+            "DOMAIN_MIN {:.6} {:.6} {:.6}\n",
+            self.domain_min[0], self.domain_min[1], self.domain_min[2]
+        ));
+        out.push_str(&format!(
+            "DOMAIN_MAX {:.6} {:.6} {:.6}\n",
+            self.domain_max[0], self.domain_max[1], self.domain_max[2]
+        ));
+        for [r, g, b] in &self.table {
+            out.push_str(&format!("{r:.6} {g:.6} {b:.6}\n"));
+        }
+        std::fs::write(path, out).with_context(|| {
+            if is_en() {
+                format!("Failed to write temporary .cube file: {}", path.display())
+            } else {
+                format!("无法写入临时 .cube 文件: {}", path.display())
+            }
+        })
+    }
+
+    /// Returns a `.cube` file path usable by `libmpv --image-lut`, materializing a cached temp
+    /// `.cube` under `%TEMP%/lumeview_luts/` for built-in presets or Hald CLUT PNGs.
+    pub fn ensure_cube_path_for_video(&self) -> Option<PathBuf> {
+        if self.is_cube_file
+            && let Some(p) = &self.source_path
+        {
+            return Some(p.clone());
+        }
+        let dir = std::env::temp_dir().join("lumeview_luts");
+        let file = dir.join(format!("{}_{}.cube", self.export_slug(), self.size));
+        if file.is_file() || self.write_cube_file(&file).is_ok() {
+            Some(file)
+        } else {
+            None
         }
     }
 
@@ -767,5 +1013,30 @@ mod tests {
         assert_eq!(&split[0..4], &[0, 0, 255, 255]);
         assert_eq!(split[12], split[13]);
         assert_eq!(split[13], split[14]);
+    }
+
+    #[test]
+    fn all_presets_build_and_cube_roundtrip() {
+        let tmp = std::env::temp_dir().join("lumeview_test_sony_fl.cube");
+        for preset in LutPreset::SONY_ALL.into_iter().chain(LutPreset::FILM_ALL) {
+            let lut = preset.build();
+            assert_eq!(lut.size, 17);
+            assert_eq!(lut.table.len(), 17 * 17 * 17);
+            let out = lut.sample_tetrahedral(0.42, 0.55, 0.31);
+            for ch in out {
+                assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+            }
+            if preset == LutPreset::SonyFl {
+                lut.write_cube_file(&tmp).expect("write cube");
+                let text = std::fs::read_to_string(&tmp).expect("read cube");
+                let parsed = Lut3D::from_cube_str(&text, "rt").expect("parse cube");
+                assert_eq!(parsed.size, 17);
+                let out2 = parsed.sample_tetrahedral(0.42, 0.55, 0.31);
+                for i in 0..3 {
+                    assert!((out[i] - out2[i]).abs() < 1e-4);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

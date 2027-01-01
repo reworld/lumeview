@@ -606,12 +606,9 @@ impl LumeView {
         if !self.lut_enabled {
             return None;
         }
-        let lut = self.active_lut.as_ref()?;
-        if !lut.is_cube_file {
-            return None;
-        }
-        lut.source_path
-            .as_deref()
+        self.active_lut
+            .as_ref()?
+            .ensure_cube_path_for_video()
             .map(|p| p.to_string_lossy().into_owned())
     }
 
@@ -661,8 +658,7 @@ impl LumeView {
         let cube_path = if self.lut_enabled {
             self.active_lut
                 .as_ref()
-                .filter(|l| l.is_cube_file)
-                .and_then(|l| l.source_path.clone())
+                .and_then(|l| l.ensure_cube_path_for_video())
         } else {
             None
         };
@@ -717,22 +713,11 @@ impl LumeView {
                     Ok(lut) => {
                         let name = lut.display_name();
                         let size = lut.size;
-                        let is_cube = lut.is_cube_file;
                         this.active_lut = Some(Arc::new(lut));
                         this.lut_enabled = true;
                         this.rebuild_diag_override(window, cx);
                         this.sync_active_video_lut(cx);
-                        let msg = if this.is_active_video() && !is_cube {
-                            if is_en() {
-                                format!(
-                                    "Loaded LUT: {name} ({size}³) — image preview only (libmpv video requires .cube)"
-                                )
-                            } else {
-                                format!(
-                                    "已加载 LUT：{name}（{size}³），视频实时预览仅支持 .cube 文件"
-                                )
-                            }
-                        } else if is_en() {
+                        let msg = if is_en() {
                             format!("Loaded 3D LUT: {name} ({size}³)")
                         } else {
                             format!("已加载 3D LUT：{name}（{size}³）")
@@ -768,13 +753,7 @@ impl LumeView {
         self.lut_enabled = true;
         self.rebuild_diag_override(window, cx);
         self.sync_active_video_lut(cx);
-        let msg = if self.is_active_video() {
-            if is_en() {
-                format!("Preset {name} selected (image preview only; load a .cube file for video)")
-            } else {
-                format!("已选预设「{name}」（仅图片预览生效；视频预览请加载 .cube 文件）")
-            }
-        } else if is_en() {
+        let msg = if is_en() {
             format!("Applied 3D LUT preset: {name}")
         } else {
             format!("已应用 3D LUT 预设：{name}")
