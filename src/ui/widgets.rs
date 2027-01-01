@@ -93,20 +93,17 @@ pub(crate) fn sep(p: Palette) -> impl IntoElement {
         .bg(p.border_subtle)
 }
 
-/// Recessed segmented control well for grouping related toolbar or titlebar controls.
+/// Quiet recessed segmented control well for grouping related toolbar or titlebar controls.
 pub(crate) fn segmented_well(p: Palette) -> Div {
     div()
         .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(1.0))
+        .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(8.0))
         .bg(p.surface_well)
-        .border_1()
-        .border_color(p.border_subtle)
-        .shadow(p.recessed_shadow())
 }
 
 /// Compact text pill button tailored for inside a `segmented_well`.
@@ -135,22 +132,12 @@ pub(crate) fn seg_pill_btn(
     } else {
         rgba(0x00000000)
     };
-    let border_col = if active && enabled {
-        Rgba {
-            r: p.accent.r,
-            g: p.accent.g,
-            b: p.accent.b,
-            a: 0.40,
-        }
-    } else {
-        rgba(0x00000000)
-    };
     let hover_bg = if active {
         Rgba {
             r: p.accent.r,
             g: p.accent.g,
             b: p.accent.b,
-            a: 0.24,
+            a: 0.22,
         }
     } else {
         p.surface_hover
@@ -165,9 +152,7 @@ pub(crate) fn seg_pill_btn(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(5.5))
-        .border_1()
-        .border_color(border_col)
+        .rounded(px(6.0))
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -176,20 +161,10 @@ pub(crate) fn seg_pill_btn(
         })
         .text_color(fg)
         .bg(bg)
-        .when(active && enabled, |el| el.shadow(p.top_rim_shadow()))
         .when(enabled, move |el| {
             el.cursor_pointer()
-                .hover(move |s| {
-                    s.bg(hover_bg)
-                        .text_color(hover_fg)
-                        .border_color(if active { border_col } else { p.border_subtle })
-                        .shadow(p.top_rim_shadow())
-                })
-                .active(move |s| {
-                    s.bg(p.surface_pressed)
-                        .border_color(p.border_subtle)
-                        .shadow(p.recessed_shadow())
-                })
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(move |s| s.bg(p.surface_pressed))
                 .on_click(on_click)
         })
         .child(label.into())
@@ -228,22 +203,12 @@ pub(crate) fn seg_icon_btn(
     } else {
         rgba(0x00000000)
     };
-    let border_col = if active && enabled {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0.40,
-        }
-    } else {
-        rgba(0x00000000)
-    };
     let hover_bg = if active {
         Rgba {
             r: accent.r,
             g: accent.g,
             b: accent.b,
-            a: 0.24,
+            a: 0.22,
         }
     } else {
         p.surface_hover
@@ -258,30 +223,19 @@ pub(crate) fn seg_icon_btn(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(5.5))
-        .border_1()
-        .border_color(border_col)
+        .rounded(px(6.0))
         .text_color(fg)
         .bg(bg)
-        .when(active && enabled, |el| el.shadow(p.top_rim_shadow()))
         .tooltip(icons::build_tooltip(
             tooltip_label,
             p.panel_bg,
-            p.border_strong,
+            p.border_subtle,
             p.text,
         ))
         .when(enabled, move |el| {
             el.cursor_pointer()
-                .hover(move |s| {
-                    s.bg(hover_bg)
-                        .border_color(if active { border_col } else { p.border_subtle })
-                        .shadow(p.top_rim_shadow())
-                })
-                .active(move |s| {
-                    s.bg(p.surface_pressed)
-                        .border_color(p.border_subtle)
-                        .shadow(p.recessed_shadow())
-                })
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(p.surface_pressed))
                 .on_hover(cx.listener(move |t, hovered, w, cx| {
                     if *hovered {
                         t.trigger_icon_anim(id, w, cx);
@@ -348,22 +302,12 @@ pub(crate) fn glass_pill_btn_accent(
     } else {
         rgba(0x00000000)
     };
-    let border_col = if active && enabled {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0.42,
-        }
-    } else {
-        rgba(0x00000000)
-    };
     let hover_bg = if active {
         Rgba {
             r: accent.r,
             g: accent.g,
             b: accent.b,
-            a: 0.24,
+            a: 0.22,
         }
     } else {
         p.surface_hover
@@ -382,14 +326,12 @@ pub(crate) fn glass_pill_btn_accent(
     div()
         .id(id)
         .flex_none()
-        .h(px(28.0))
+        .h(px(26.0))
         .px(px(9.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(border_col)
+        .rounded(px(6.0))
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -398,20 +340,10 @@ pub(crate) fn glass_pill_btn_accent(
         })
         .text_color(fg)
         .bg(bg)
-        .when(active && enabled, |el| el.shadow(p.top_rim_shadow()))
         .when(enabled, move |el| {
             el.cursor_pointer()
-                .hover(move |s| {
-                    s.bg(hover_bg)
-                        .text_color(hover_fg)
-                        .border_color(if active { border_col } else { p.border_subtle })
-                        .shadow(p.top_rim_shadow())
-                })
-                .active(move |s| {
-                    s.bg(pressed_bg)
-                        .border_color(p.border_subtle)
-                        .shadow(p.recessed_shadow())
-                })
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(move |s| s.bg(pressed_bg))
                 .on_click(on_click)
         })
         .child(label.into())
@@ -449,22 +381,12 @@ pub(crate) fn glass_pill_btn_icon(
     } else {
         rgba(0x00000000)
     };
-    let border_col = if active && enabled {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0.42,
-        }
-    } else {
-        rgba(0x00000000)
-    };
     let hover_bg = if active {
         Rgba {
             r: accent.r,
             g: accent.g,
             b: accent.b,
-            a: 0.24,
+            a: 0.22,
         }
     } else {
         p.surface_hover
@@ -484,16 +406,14 @@ pub(crate) fn glass_pill_btn_icon(
     div()
         .id(id)
         .flex_none()
-        .h(px(28.0))
+        .h(px(26.0))
         .px(px(9.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(5.0))
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(border_col)
+        .rounded(px(6.0))
         .text_xs()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -502,20 +422,10 @@ pub(crate) fn glass_pill_btn_icon(
         })
         .text_color(fg)
         .bg(bg)
-        .when(active && enabled, |el| el.shadow(p.top_rim_shadow()))
         .when(enabled, move |el| {
             el.cursor_pointer()
-                .hover(move |s| {
-                    s.bg(hover_bg)
-                        .text_color(hover_fg)
-                        .border_color(if active { border_col } else { p.border_subtle })
-                        .shadow(p.top_rim_shadow())
-                })
-                .active(move |s| {
-                    s.bg(pressed_bg)
-                        .border_color(p.border_subtle)
-                        .shadow(p.recessed_shadow())
-                })
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(move |s| s.bg(pressed_bg))
                 .on_hover(cx.listener(move |t, hovered, w, cx| {
                     if *hovered {
                         t.trigger_icon_anim(id, w, cx);
@@ -565,22 +475,12 @@ pub(crate) fn glass_icon_btn(
     } else {
         rgba(0x00000000)
     };
-    let border_col = if active && enabled {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0.42,
-        }
-    } else {
-        rgba(0x00000000)
-    };
     let hover_bg = if active {
         Rgba {
             r: accent.r,
             g: accent.g,
             b: accent.b,
-            a: 0.24,
+            a: 0.22,
         }
     } else {
         p.surface_hover
@@ -601,34 +501,23 @@ pub(crate) fn glass_icon_btn(
         .id(id)
         .flex_none()
         .w(px(28.0))
-        .h(px(28.0))
+        .h(px(26.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(border_col)
+        .rounded(px(6.0))
         .text_color(fg)
         .bg(bg)
-        .when(active && enabled, |el| el.shadow(p.top_rim_shadow()))
         .tooltip(icons::build_tooltip(
             tooltip_label,
             p.panel_bg,
-            p.border_strong,
+            p.border_subtle,
             p.text,
         ))
         .when(enabled, move |el| {
             el.cursor_pointer()
-                .hover(move |s| {
-                    s.bg(hover_bg)
-                        .border_color(if active { border_col } else { p.border_subtle })
-                        .shadow(p.top_rim_shadow())
-                })
-                .active(move |s| {
-                    s.bg(pressed_bg)
-                        .border_color(p.border_subtle)
-                        .shadow(p.recessed_shadow())
-                })
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(pressed_bg))
                 .on_hover(cx.listener(move |t, hovered, w, cx| {
                     if *hovered {
                         t.trigger_icon_anim(id, w, cx);

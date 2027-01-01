@@ -17,12 +17,7 @@ pub(super) fn render_inspector(
     let cur_tab = this.inspector_tab;
     let is_lut_tab = cur_tab == crate::app::InspectorTab::Lut;
     let lut_live = this.is_grading_or_lut_active();
-    let tab_active_bg = Rgba {
-        r: p.accent.r,
-        g: p.accent.g,
-        b: p.accent.b,
-        a: 0.16,
-    };
+    let tab_active_bg = p.surface;
     let info_tab_label = if is_video {
         tr("视频信息", "Video Info")
     } else {
@@ -37,56 +32,43 @@ pub(super) fn render_inspector(
         .flex_none()
         .border_0()
         .border_l_1()
-        .border_color(p.glass_border_outer)
+        .border_color(p.border_subtle)
         .flex()
         .flex_col()
         .overflow_hidden()
         .child(
             div()
-                .h(px(40.0))
-                .px(px(10.0))
+                .h(px(42.0))
+                .px(px(12.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
                 .border_b_1()
-                .border_color(p.glass_border_outer)
+                .border_color(p.border_subtle)
                 .child(
-                    // Segmented sidebar tab switcher: Info & EXIF | 3D LUT
+                    // Quiet borderless recessed segmented sidebar tab switcher: Info & EXIF | 3D LUT
                     div()
                         .flex_1()
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(p.surface_well)
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .id("insp-tab-info")
                                 .flex_1()
-                                .h(px(26.0))
+                                .h(px(24.0))
                                 .px(px(8.0))
                                 .rounded(px(6.0))
                                 .bg(if !is_lut_tab {
                                     tab_active_bg
                                 } else {
-                                    Rgba {
-                                        r: 0.0,
-                                        g: 0.0,
-                                        b: 0.0,
-                                        a: 0.0,
-                                    }
-                                })
-                                .border_1()
-                                .border_color(if !is_lut_tab {
-                                    p.accent
-                                } else {
-                                    Rgba {
-                                        r: 0.0,
-                                        g: 0.0,
-                                        b: 0.0,
-                                        a: 0.0,
-                                    }
+                                    rgba(0x00000000)
                                 })
                                 .flex()
                                 .flex_row()
@@ -100,7 +82,7 @@ pub(super) fn render_inspector(
                                     FontWeight::MEDIUM
                                 })
                                 .text_color(if !is_lut_tab {
-                                    p.accent
+                                    p.text
                                 } else {
                                     p.text_muted
                                 })
@@ -109,9 +91,9 @@ pub(super) fn render_inspector(
                                     s.bg(if !is_lut_tab {
                                         tab_active_bg
                                     } else {
-                                        p.glass_control_hover
+                                        p.surface_hover
                                     })
-                                    .text_color(if !is_lut_tab { p.accent } else { p.text })
+                                    .text_color(p.text)
                                 })
                                 .on_click(cx.listener(|t, _, _, cx| {
                                     t.set_inspector_tab(crate::app::InspectorTab::Info, cx);
@@ -137,29 +119,13 @@ pub(super) fn render_inspector(
                             div()
                                 .id("insp-tab-lut")
                                 .flex_1()
-                                .h(px(26.0))
+                                .h(px(24.0))
                                 .px(px(8.0))
                                 .rounded(px(6.0))
                                 .bg(if is_lut_tab {
                                     tab_active_bg
                                 } else {
-                                    Rgba {
-                                        r: 0.0,
-                                        g: 0.0,
-                                        b: 0.0,
-                                        a: 0.0,
-                                    }
-                                })
-                                .border_1()
-                                .border_color(if is_lut_tab {
-                                    p.accent
-                                } else {
-                                    Rgba {
-                                        r: 0.0,
-                                        g: 0.0,
-                                        b: 0.0,
-                                        a: 0.0,
-                                    }
+                                    rgba(0x00000000)
                                 })
                                 .flex()
                                 .flex_row()
@@ -173,7 +139,7 @@ pub(super) fn render_inspector(
                                     FontWeight::MEDIUM
                                 })
                                 .text_color(if is_lut_tab {
-                                    p.accent
+                                    p.text
                                 } else {
                                     p.text_muted
                                 })
@@ -182,9 +148,9 @@ pub(super) fn render_inspector(
                                     s.bg(if is_lut_tab {
                                         tab_active_bg
                                     } else {
-                                        p.glass_control_hover
+                                        p.surface_hover
                                     })
-                                    .text_color(if is_lut_tab { p.accent } else { p.text })
+                                    .text_color(p.text)
                                 })
                                 .on_click(cx.listener(|t, _, _, cx| {
                                     t.set_inspector_tab(crate::app::InspectorTab::Lut, cx);
@@ -193,8 +159,8 @@ pub(super) fn render_inspector(
                                 .when(lut_live, |el| {
                                     el.child(
                                         div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
+                                            .w(px(5.0))
+                                            .h(px(5.0))
                                             .rounded(px(999.0))
                                             .bg(p.accent),
                                     )
@@ -624,11 +590,11 @@ pub(super) fn render_inspector(
                     .px(px(12.0))
                     .py(px(10.0))
                     .border_t_1()
-                    .border_color(p.glass_border_outer)
+                    .border_color(p.border_subtle)
                     .bg(p.panel_bg)
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .child(
                         div()
                             .flex()
@@ -637,8 +603,8 @@ pub(super) fn render_inspector(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_dim)
                                     .child(export_hint),
                             ),
@@ -654,8 +620,9 @@ pub(super) fn render_inspector(
                                     .id("insp-sticky-export-jpg")
                                     .flex_1()
                                     .h(px(30.0))
-                                    .rounded(px(7.0))
+                                    .rounded(px(6.0))
                                     .bg(p.accent)
+                                    .shadow(p.primary_btn_shadow())
                                     .hover(|s| {
                                         s.bg(Rgba {
                                             r: (p.accent.r * 1.08).min(1.0),
@@ -670,12 +637,7 @@ pub(super) fn render_inspector(
                                     .cursor_pointer()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Rgba {
-                                        r: 1.0,
-                                        g: 1.0,
-                                        b: 1.0,
-                                        a: 1.0,
-                                    })
+                                    .text_color(p.accent_text)
                                     .on_click(cx.listener(|t, _, w, cx| {
                                         cx.stop_propagation();
                                         t.save_as_dialog_with_ext("jpg", w, cx);
@@ -687,17 +649,15 @@ pub(super) fn render_inspector(
                                     .id("insp-sticky-export-png")
                                     .flex_1()
                                     .h(px(30.0))
-                                    .rounded(px(7.0))
-                                    .bg(p.glass_control)
-                                    .border_1()
-                                    .border_color(p.glass_border_outer)
+                                    .rounded(px(6.0))
+                                    .bg(p.surface)
                                     .hover(|s| s.bg(p.surface_hover))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text)
                                     .on_click(cx.listener(|t, _, w, cx| {
                                         cx.stop_propagation();
@@ -1131,7 +1091,7 @@ fn render_lut_section(
                         .rounded(px(10.0))
                         .bg(p.glass_control)
                         .border_1()
-                        .border_color(p.glass_border_outer)
+                        .border_color(p.border_subtle)
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -1191,7 +1151,7 @@ fn render_lut_section(
                                                 .rounded(px(5.0))
                                                 .bg(p.surface)
                                                 .border_1()
-                                                .border_color(p.border)
+                                                .border_color(p.border_subtle)
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -1247,7 +1207,7 @@ fn render_lut_section(
                                             .rounded(px(5.0))
                                             .bg(p.surface)
                                             .border_1()
-                                            .border_color(p.border)
+                                            .border_color(p.border_subtle)
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -1417,7 +1377,7 @@ fn render_lut_section(
                                                         .rounded(px(4.0))
                                                         .bg(p.surface)
                                                         .border_1()
-                                                        .border_color(p.border)
+                                                        .border_color(p.border_subtle)
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -1490,7 +1450,7 @@ fn render_lut_section(
                                                         .rounded(px(4.0))
                                                         .bg(p.surface)
                                                         .border_1()
-                                                        .border_color(p.border)
+                                                        .border_color(p.border_subtle)
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -1511,40 +1471,7 @@ fn render_lut_section(
                                         ),
                                 )
                             })
-                            .when(!is_video, |el| {
-                                el.child(
-                                    div()
-                                        .id("insp-lut-export")
-                                        .h(px(26.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(active_bg)
-                                        .border_1()
-                                        .border_color(p.accent)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.accent)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(p.surface_hover))
-                                        .tooltip(icons::build_tooltip(
-                                            tr(
-                                                "按原图完整分辨率应用当前调色、曲线、锐度与 LUT 并另存副本（绝不覆盖原图/RAW）",
-                                                "Apply grading, curve, sharpness & LUT at full native resolution and save a new copy (never overwrites original/RAW)",
-                                            ),
-                                            p.panel_bg,
-                                            p.border,
-                                            p.text,
-                                        ))
-                                        .on_click(cx.listener(|t, _, w, cx| {
-                                            cx.stop_propagation();
-                                            t.save_as_dialog(w, cx);
-                                        }))
-                                        .child(tr("另存调色副本…", "Save Graded Copy…")),
-                                )
-                            })
+
                             .when(is_video, |el| {
                                 let note = if !is_mpv {
                                     tr(
@@ -1572,24 +1499,20 @@ fn render_lut_section(
             let is_adj_sub = sub_tab == crate::app::LutSubTab::Adjust;
             el.child(
                 div()
-                    .p(px(3.0))
+                    .p(px(2.0))
                     .rounded(px(8.0))
-                    .bg(p.glass_control)
-                    .border_1()
-                    .border_color(p.glass_border_outer)
+                    .bg(p.surface_well)
                     .flex()
                     .flex_row()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         div()
                             .id("insp-lut-sub-lut")
                             .flex_1()
                             .h(px(26.0))
                             .rounded(px(6.0))
-                            .bg(if is_lut_sub { active_bg } else { rgba(0x00000000) })
-                            .border_1()
-                            .border_color(if is_lut_sub {
-                                p.accent
+                            .bg(if is_lut_sub {
+                                p.surface
                             } else {
                                 rgba(0x00000000)
                             })
@@ -1602,16 +1525,17 @@ fn render_lut_section(
                             .font_weight(if is_lut_sub {
                                 FontWeight::SEMIBOLD
                             } else {
-                                FontWeight::NORMAL
+                                FontWeight::MEDIUM
                             })
-                            .text_color(if is_lut_sub { p.accent } else { p.text_muted })
+                            .text_color(if is_lut_sub { p.text } else { p.text_muted })
                             .cursor_pointer()
                             .hover(move |s| {
                                 s.bg(if is_lut_sub {
-                                    active_bg
+                                    p.surface
                                 } else {
                                     p.surface_hover
                                 })
+                                .text_color(p.text)
                             })
                             .on_click(cx.listener(|t, _, _, cx| {
                                 cx.stop_propagation();
@@ -1634,10 +1558,8 @@ fn render_lut_section(
                             .flex_1()
                             .h(px(26.0))
                             .rounded(px(6.0))
-                            .bg(if is_adj_sub { active_bg } else { rgba(0x00000000) })
-                            .border_1()
-                            .border_color(if is_adj_sub {
-                                p.accent
+                            .bg(if is_adj_sub {
+                                p.surface
                             } else {
                                 rgba(0x00000000)
                             })
@@ -1650,16 +1572,17 @@ fn render_lut_section(
                             .font_weight(if is_adj_sub {
                                 FontWeight::SEMIBOLD
                             } else {
-                                FontWeight::NORMAL
+                                FontWeight::MEDIUM
                             })
-                            .text_color(if is_adj_sub { p.accent } else { p.text_muted })
+                            .text_color(if is_adj_sub { p.text } else { p.text_muted })
                             .cursor_pointer()
                             .hover(move |s| {
                                 s.bg(if is_adj_sub {
-                                    active_bg
+                                    p.surface
                                 } else {
                                     p.surface_hover
                                 })
+                                .text_color(p.text)
                             })
                             .on_click(cx.listener(|t, _, _, cx| {
                                 cx.stop_propagation();
@@ -1718,7 +1641,7 @@ fn render_lut_section(
                             .rounded(px(10.0))
                             .bg(p.glass_control)
                             .border_1()
-                            .border_color(p.glass_border_outer)
+                            .border_color(p.border_subtle)
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
@@ -1730,7 +1653,7 @@ fn render_lut_section(
                                     .rounded(px(6.0))
                                     .bg(p.surface)
                                     .border_1()
-                                    .border_color(p.border)
+                                    .border_color(p.border_subtle)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1864,7 +1787,7 @@ fn render_lut_section(
                             .rounded(px(10.0))
                             .bg(p.glass_control)
                             .border_1()
-                            .border_color(p.glass_border_outer)
+                            .border_color(p.border_subtle)
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
@@ -2122,7 +2045,7 @@ fn render_grading_and_curve_section(
                     .rounded(px(4.0))
                     .bg(p.surface)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_subtle)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2323,7 +2246,7 @@ fn render_grading_and_curve_section(
                     .rounded(px(4.0))
                     .bg(p.surface)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_subtle)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2420,7 +2343,7 @@ fn render_grading_and_curve_section(
                         .rounded(px(6.0))
                         .bg(p.surface)
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(p.border_subtle)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2532,7 +2455,7 @@ fn render_grading_and_curve_section(
                         .rounded(px(10.0))
                         .bg(p.glass_control)
                         .border_1()
-                        .border_color(p.glass_border_outer)
+                        .border_color(p.border_subtle)
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -2904,7 +2827,7 @@ fn render_grading_and_curve_section(
                         .rounded(px(10.0))
                         .bg(p.glass_control)
                         .border_1()
-                        .border_color(p.glass_border_outer)
+                        .border_color(p.border_subtle)
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -2916,7 +2839,7 @@ fn render_grading_and_curve_section(
                                 .rounded(px(7.0))
                                 .bg(p.surface)
                                 .border_1()
-                                .border_color(p.border)
+                                .border_color(p.border_subtle)
                                 .overflow_hidden()
                                 .child(
                                     canvas(
@@ -3136,7 +3059,7 @@ fn render_grading_and_curve_section(
 
 fn section_block_owned(
     title: &'static str,
-    accent: Rgba,
+    _accent: Rgba,
     p: Palette,
     rows: Vec<(String, String)>,
 ) -> impl IntoElement {
@@ -3146,27 +3069,28 @@ fn section_block_owned(
         .gap(px(6.0))
         .child(
             div()
-                .text_xs()
+                .px(px(2.0))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent)
+                .text_color(p.text_muted)
                 .child(title),
         )
         .child(
             div()
-                .p(px(10.0))
+                .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(p.glass_control)
+                .bg(p.surface)
                 .border_1()
-                .border_color(p.glass_border_outer)
+                .border_color(p.border_subtle)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .children(rows.into_iter().map(|(k, v)| {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
-                        .child(div().text_xs().text_color(p.text_dim).child(k))
+                        .gap(px(1.5))
+                        .child(div().text_size(px(10.5)).text_color(p.text_dim).child(k))
                         .child(div().text_xs().text_color(p.text).child(v))
                 })),
         )
@@ -3174,7 +3098,7 @@ fn section_block_owned(
 
 fn section_block_refs(
     title: &'static str,
-    accent: Rgba,
+    _accent: Rgba,
     p: Palette,
     rows: &[(String, String)],
 ) -> impl IntoElement {
@@ -3184,27 +3108,33 @@ fn section_block_refs(
         .gap(px(6.0))
         .child(
             div()
-                .text_xs()
+                .px(px(2.0))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent)
+                .text_color(p.text_muted)
                 .child(title),
         )
         .child(
             div()
-                .p(px(10.0))
+                .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(p.glass_control)
+                .bg(p.surface)
                 .border_1()
-                .border_color(p.glass_border_outer)
+                .border_color(p.border_subtle)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .children(rows.iter().map(|(k, v)| {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
-                        .child(div().text_xs().text_color(p.text_dim).child(k.clone()))
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.text_dim)
+                                .child(k.clone()),
+                        )
                         .child(div().text_xs().text_color(p.text).child(v.clone()))
                 })),
         )

@@ -49,12 +49,13 @@ pub(super) fn render_gallery_strip(
         };
 
         let left_px = i as f32 * ITEM_PITCH - scroll + 8.0;
+        let is_highlighted = is_compared || is_batch_selected || is_active;
         let border_col = if is_compared {
             p.badge_compare
         } else if is_batch_selected || is_active {
             p.accent
         } else {
-            p.glass_border_outer
+            p.border_subtle
         };
 
         items.push(
@@ -67,12 +68,13 @@ pub(super) fn render_gallery_strip(
                 .h(px(66.0))
                 .rounded(px(8.0))
                 .overflow_hidden()
-                .bg(if is_active || is_compared || is_batch_selected {
+                .bg(if is_highlighted {
                     p.surface_active
                 } else {
                     p.surface
                 })
-                .border_2()
+                .when(is_highlighted, |el| el.border_2())
+                .when(!is_highlighted, |el| el.border_1())
                 .border_color(border_col)
                 .cursor_pointer()
                 .hover(move |s| {
@@ -120,24 +122,23 @@ pub(super) fn render_gallery_strip(
                         .into_any_element()
                 })
                 .when(is_batch_selected, |el| {
-                    el.child(div().absolute().inset_0().bg(rgba(0x38bdf826)))
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(3.0))
-                                .left(px(3.0))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded(px(4.0))
-                                .bg(p.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.accent_text)
-                                .child("✓"),
-                        )
+                    el.child(div().absolute().inset_0().bg(p.accent_bg)).child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .left(px(3.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.accent_text)
+                            .child("✓"),
+                    )
                 })
                 // Bottom-left Smart Cull burst/similar group badge (#G / #G★).
                 .when_some(
@@ -348,7 +349,7 @@ pub(super) fn render_gallery_strip(
         .overflow_hidden()
         .bg(p.chrome_bg)
         .border_t_1()
-        .border_color(p.border)
+        .border_color(p.border_subtle)
         .on_scroll(cx.listener(LumeView::handle_gallery_scroll))
         .children(items)
 }

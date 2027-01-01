@@ -11,8 +11,8 @@ pub(super) fn filter_chip(
         .id(id)
         .flex_none()
         .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(4.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
         .bg(if active {
             p.surface_active
         } else {
