@@ -247,7 +247,9 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
             )
         }
         _ if jpeg_bytes.is_some() => {
-            let bytes = jpeg_bytes.as_deref().unwrap();
+            let Some(bytes) = jpeg_bytes.as_deref() else {
+                return Err(anyhow!("内部状态异常: 缺少已读取的 JPEG 数据"));
+            };
             match JpegDecoder::new(Cursor::new(bytes)) {
                 Ok(mut dec) => {
                     let icc = dec.icc_profile().ok().flatten();

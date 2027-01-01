@@ -634,8 +634,9 @@ mod win_mpv {
 
             macro_rules! load_sym {
                 ($name:literal, $ty:ty) => {{
-                    let cname = CString::new($name).unwrap();
-                    let ptr = unsafe { GetProcAddress(module, cname.as_ptr()) };
+                    let ptr = unsafe {
+                        GetProcAddress(module, concat!($name, "\0").as_ptr().cast::<c_char>())
+                    };
                     if ptr.is_null() {
                         unsafe { FreeLibrary(module) };
                         return Err(anyhow!("libmpv 缺少导出符号 {}", $name));
@@ -697,8 +698,8 @@ mod win_mpv {
                     unsafe extern "C" fn(c_int) -> *const c_char
                 ),
                 mpv_request_log_messages: {
-                    let cname = CString::new("mpv_request_log_messages").unwrap();
-                    let ptr = unsafe { GetProcAddress(module, cname.as_ptr()) };
+                    let ptr =
+                        unsafe { GetProcAddress(module, c"mpv_request_log_messages".as_ptr()) };
                     if ptr.is_null() {
                         None
                     } else {
@@ -945,11 +946,10 @@ mod win_mpv {
             };
 
             let mut wid: i64 = child_hwnd as i64;
-            let wid_name = CString::new("wid").unwrap();
             let wid_rc = unsafe {
                 (lib.mpv_set_option)(
                     ctx,
-                    wid_name.as_ptr(),
+                    c"wid".as_ptr(),
                     MPV_FORMAT_INT64,
                     (&mut wid as *mut i64).cast::<c_void>(),
                 )

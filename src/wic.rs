@@ -171,7 +171,9 @@ mod win {
     fn with_thread_factory<R>(f: impl FnOnce(*mut ComObj) -> Result<R>) -> Result<R> {
         THREAD_WIC.with(|cell| {
             let mut slot = cell.borrow_mut();
-            if slot.is_none() {
+            let factory = if let Some(existing) = slot.as_ref() {
+                existing.factory.0
+            } else {
                 let co_hr = unsafe {
                     CoInitializeEx(
                         null_mut(),
@@ -198,12 +200,14 @@ mod win {
                     }
                     return Err(anyhow!("创建 WIC 图像工厂失败 (HRESULT {hr:#010x})"));
                 }
-                *slot = Some(ThreadWic {
+                slot.insert(ThreadWic {
                     factory: ComGuard(factory_raw.cast::<ComObj>()),
                     need_uninit,
-                });
-            }
-            f(slot.as_ref().unwrap().factory.0)
+                })
+                .factory
+                .0
+            };
+            f(factory)
         })
     }
 

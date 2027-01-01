@@ -39,6 +39,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+      - name: Check release binary size (<= 19 MiB)
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/release/lumeview.exe"
+          $maxBytes = 19 * 1024 * 1024
+          $sizeMiB = [Math]::Round($exe.Length / 1MB, 2)
+          Write-Host "lumeview.exe size: $sizeMiB MiB ($($exe.Length) bytes), limit: 19.00 MiB ($maxBytes bytes)"
+          if ($exe.Length -gt $maxBytes) {
+            Write-Error "lumeview.exe exceeds 19 MiB size budget ($sizeMiB MiB > 19.00 MiB). Audit newly added dependencies or features."
+            exit 1
+          }
+
       - name: Package portable ZIP and SHA-256 checksum
         shell: pwsh
         run: |
