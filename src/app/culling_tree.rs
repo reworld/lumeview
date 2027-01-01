@@ -846,7 +846,15 @@ impl LumeView {
     }
 
     pub fn save_as_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((disp_img, _, _)) = self.displayed_image() else {
+        // Export from the clean base image (never baking diagnostic overlays or split-line into disk copies).
+        let base_img = if let Some((ov, _, _)) = &self.transformed_override {
+            Some(ov.clone())
+        } else if let Some(d) = &self.active_image {
+            Some(d.render_image.clone())
+        } else {
+            self.displayed_image().map(|(img, _, _)| img)
+        };
+        let Some(base_img) = base_img else {
             self.show_toast(tr("当前没有可保存的图片", "No image to save"), cx);
             return;
         };
@@ -860,6 +868,12 @@ impl LumeView {
                 .as_ref()
                 .is_some_and(|d| d.is_progressive_proxy);
         let transform = self.transform;
+        let active_lut = if self.is_lut_effect_active() {
+            self.active_lut.clone()
+        } else {
+            None
+        };
+        let lut_strength = self.lut_strength;
         let dir = entry
             .path
             .parent()
@@ -870,7 +884,9 @@ impl LumeView {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".to_string());
-        let suggested = if self.transform.is_identity() {
+        let suggested = if let Some(lut) = &active_lut {
+            format!("{stem}_lut_{}.png", lut.export_slug())
+        } else if self.transform.is_identity() {
             format!("{stem}_export.png")
         } else {
             format!("{stem}_edited.png")
@@ -882,7 +898,19 @@ impl LumeView {
                 let save_res = cx
                     .background_executor()
                     .spawn(async move {
-                        let target_img = if needs_full_decode {
+                        let same_file = dest.to_string_lossy().eq_ignore_ascii_case(
+                            &src_path.to_string_lossy(),
+                        ) || (dest.exists()
+                            && std::fs::canonicalize(&dest).ok()
+                                == std::fs::canonicalize(&src_path).ok());
+                        if same_file || is_supported_raw(&dest) {
+                            return Err(tr(
+                                "为保护原图/RAW，禁止覆盖源文件，请另存为新副本（PNG/JPG/WebP 等）",
+                                "Cannot overwrite the original image or RAW file; please save as a new copy (PNG/JPG/WebP)",
+                            )
+                            .to_string());
+                        }
+                        let mut target_img = if needs_full_decode {
                             let full = decode_full(&src_path).map_err(|e| format!("{e:#}"))?;
                             if transform.is_identity() {
                                 full.render_image
@@ -890,9 +918,23 @@ impl LumeView {
                                 apply_view_transform(&full, transform).0
                             }
                         } else {
-                            disp_img
+                            base_img
                         };
-                        save_frame_to_path(&target_img, frame_idx, &dest)
+                        let mut out_frame = frame_idx;
+                        if let Some(lut) = active_lut {
+                            target_img = crate::lut::apply_lut_to_render_image(
+                                &target_img,
+                                frame_idx,
+                                &lut,
+                                lut_strength,
+                            )
+                            .ok_or_else(|| {
+                                tr("应用 3D LUT 滤镜失败", "Failed to apply 3D LUT filter")
+                                    .to_string()
+                            })?;
+                            out_frame = 0;
+                        }
+                        save_frame_to_path(&target_img, out_frame, &dest)
                             .map(|()| dest)
                             .map_err(|e| format!("{e:#}"))
                     })

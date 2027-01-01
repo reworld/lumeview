@@ -14,6 +14,7 @@ mod folder;
 mod folder_tree;
 mod i18n;
 mod icons;
+mod lut;
 mod metadata;
 mod mpv;
 mod raw;

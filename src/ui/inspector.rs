@@ -241,12 +241,14 @@ pub(super) fn render_inspector(
                                 ),
                             ]
                         };
-                        el.child(section_block_owned(
-                            tr("视频信息", "Video Info"),
-                            p.badge_video,
-                            p,
-                            rows,
-                        ))
+                        el.child(render_lut_section(this, true, p, cx)).child(
+                            section_block_owned(
+                                tr("视频信息", "Video Info"),
+                                p.badge_video,
+                                p,
+                                rows,
+                            ),
+                        )
                     })
                 })
                 .when(!is_video, |el| {
@@ -259,6 +261,7 @@ pub(super) fn render_inspector(
                             cx,
                         ))
                     })
+                    .child(render_lut_section(this, false, p, cx))
                     .when_some(entry, |el, e| {
                         el.child(section_block_owned(
                             tr("基础信息", "Basic Info"),
@@ -652,6 +655,449 @@ fn render_histogram_section(
                 .text_size(px(11.0))
                 .text_color(if has_warning { p.warning } else { p.text_dim })
                 .child(note_text),
+        )
+}
+
+fn render_lut_section(
+    this: &LumeView,
+    is_video: bool,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let active_lut = this.active_lut.clone();
+    let lut_on = this.lut_enabled;
+    let split_on = this.lut_split_compare;
+    let strength_pct = (this.lut_strength * 100.0).round() as i32;
+    let active_preset = active_lut.as_ref().and_then(|l| l.preset);
+    let mpv_lut_active = is_video
+        && this
+            .active_video
+            .as_ref()
+            .is_some_and(|v| v.image_lut_active());
+    let is_mpv = is_video && this.is_active_mpv();
+
+    let status_badge = if let Some(lut) = &active_lut {
+        if is_video {
+            if mpv_lut_active {
+                tr("libmpv 生效中", "libmpv Live").to_string()
+            } else if !lut_on {
+                tr("已暂停", "Bypassed").to_string()
+            } else if !lut.is_cube_file {
+                tr("仅支持图片", "Images Only").to_string()
+            } else {
+                tr("未激活", "Inactive").to_string()
+            }
+        } else if !lut_on {
+            tr("原图对比", "Original").to_string()
+        } else if split_on {
+            format!("{}% · {}", strength_pct, tr("分屏", "Split"))
+        } else {
+            format!("{}³ · {}%", lut.size, strength_pct)
+        }
+    } else {
+        tr("未加载", "None").to_string()
+    };
+
+    let active_bg = Rgba {
+        r: p.accent.r,
+        g: p.accent.g,
+        b: p.accent.b,
+        a: 0.16,
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent)
+                        .child(tr("3D LUT 滤镜", "3D LUT Filter")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if active_lut.is_some() && lut_on {
+                            p.accent
+                        } else {
+                            p.text_dim
+                        })
+                        .child(status_badge),
+                ),
+        )
+        .child(
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(p.glass_control)
+                .border_1()
+                .border_color(p.glass_border_outer)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    // Load / Clear row
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("insp-lut-load")
+                                .flex_1()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover))
+                                .tooltip(icons::build_tooltip(
+                                    tr(
+                                        "加载 Adobe .cube 或 Hald CLUT PNG 滤镜（不修改原图）",
+                                        "Load Adobe .cube or Hald CLUT PNG filter (non-destructive)",
+                                    ),
+                                    p.panel_bg,
+                                    p.border,
+                                    p.text,
+                                ))
+                                .on_click(cx.listener(|t, _, w, cx| {
+                                    cx.stop_propagation();
+                                    t.open_lut_dialog(w, cx);
+                                }))
+                                .child(tr("加载 .cube / Hald…", "Load .cube / Hald…")),
+                        )
+                        .when(active_lut.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .id("insp-lut-clear")
+                                    .h(px(26.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.clear_lut(w, cx);
+                                    }))
+                                    .child(tr("清除", "Clear")),
+                            )
+                        }),
+                )
+                .when(!is_video, |el| {
+                    // Built-in procedural presets row for instant image preview
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(5.0))
+                            .children(crate::lut::LutPreset::ALL.into_iter().map(|preset| {
+                                let selected = active_preset == Some(preset);
+                                div()
+                                    .id(("insp-lut-preset", preset as usize))
+                                    .flex_1()
+                                    .h(px(23.0))
+                                    .px(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(if selected { active_bg } else { p.surface })
+                                    .border_1()
+                                    .border_color(if selected { p.accent } else { p.border })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .text_color(if selected { p.accent } else { p.text_muted })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if selected { active_bg } else { p.surface_hover })
+                                    })
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.apply_lut_preset(preset, w, cx);
+                                    }))
+                                    .child(preset.label())
+                            })),
+                    )
+                })
+                .when_some(active_lut, |el, lut| {
+                    let lut_title = format!("{} ({}³)", lut.display_name(), lut.size);
+                    let is_cube = lut.is_cube_file;
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text)
+                            .truncate()
+                            .child(lut_title),
+                    )
+                    .child(
+                        // Enable / Split Compare toggle row
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("insp-lut-toggle")
+                                    .flex_1()
+                                    .h(px(24.0))
+                                    .px(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(if lut_on { active_bg } else { p.surface })
+                                    .border_1()
+                                    .border_color(if lut_on { p.accent } else { p.border })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(if lut_on { p.accent } else { p.text_muted })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if lut_on { active_bg } else { p.surface_hover })
+                                    })
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.toggle_lut_enabled(w, cx);
+                                    }))
+                                    .child(if lut_on {
+                                        tr("滤镜开启", "LUT On")
+                                    } else {
+                                        tr("原图对比", "Original")
+                                    }),
+                            )
+                            .when(!is_video, |el| {
+                                el.child(
+                                    div()
+                                        .id("insp-lut-split")
+                                        .flex_1()
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(5.0))
+                                        .bg(if split_on { active_bg } else { p.surface })
+                                        .border_1()
+                                        .border_color(if split_on { p.accent } else { p.border })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .text_color(if split_on { p.accent } else { p.text_muted })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(if split_on {
+                                                active_bg
+                                            } else {
+                                                p.surface_hover
+                                            })
+                                        })
+                                        .on_click(cx.listener(|t, _, w, cx| {
+                                            cx.stop_propagation();
+                                            t.toggle_lut_split_compare(w, cx);
+                                        }))
+                                        .child(tr("分屏对比", "Split 50/50")),
+                                )
+                            }),
+                    )
+                    .when(!is_video, |el| {
+                        // Intensity controls + Save Filtered Copy button
+                        let steps: [(i32, &'static str); 4] =
+                            [(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_dim)
+                                                .child(tr("滤镜强度", "Intensity")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text)
+                                                .child(format!("{strength_pct}%")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("insp-lut-minus")
+                                                .w(px(24.0))
+                                                .h(px(22.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .on_click(cx.listener(|t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.set_lut_strength(
+                                                        t.lut_strength - 0.1,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("−"),
+                                        )
+                                        .children(steps.into_iter().map(|(pct, lbl)| {
+                                            let is_sel = strength_pct == pct;
+                                            div()
+                                                .id(("insp-lut-pct", pct as usize))
+                                                .flex_1()
+                                                .h(px(22.0))
+                                                .rounded(px(4.0))
+                                                .bg(if is_sel { active_bg } else { p.surface })
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    p.accent
+                                                } else {
+                                                    p.border
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .text_color(if is_sel {
+                                                    p.accent
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(if is_sel {
+                                                        active_bg
+                                                    } else {
+                                                        p.surface_hover
+                                                    })
+                                                })
+                                                .on_click(cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.set_lut_strength(pct as f32 / 100.0, w, cx);
+                                                }))
+                                                .child(lbl)
+                                        }))
+                                        .child(
+                                            div()
+                                                .id("insp-lut-plus")
+                                                .w(px(24.0))
+                                                .h(px(22.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .on_click(cx.listener(|t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.set_lut_strength(
+                                                        t.lut_strength + 0.1,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("+"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("insp-lut-export")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(active_bg)
+                                .border_1()
+                                .border_color(p.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover))
+                                .tooltip(icons::build_tooltip(
+                                    tr(
+                                        "按原图完整分辨率应用当前 LUT 并另存副本（绝不覆盖原图/RAW）",
+                                        "Apply current LUT at full native resolution and save as a new copy (never overwrites original/RAW)",
+                                    ),
+                                    p.panel_bg,
+                                    p.border,
+                                    p.text,
+                                ))
+                                .on_click(cx.listener(|t, _, w, cx| {
+                                    cx.stop_propagation();
+                                    t.save_as_dialog(w, cx);
+                                }))
+                                .child(tr("另存滤镜副本…", "Save Filtered Copy…")),
+                        )
+                    })
+                    .when(is_video, |el| {
+                        let note = if !is_mpv {
+                            tr(
+                                "视频实时 LUT 预览需使用 libmpv 引擎",
+                                "Live video LUT preview requires libmpv engine",
+                            )
+                        } else if !is_cube {
+                            tr(
+                                "libmpv 视频仅支持 .cube 格式，Hald/预设仅对图片生效",
+                                "libmpv video supports .cube files only; Hald/presets apply to images",
+                            )
+                        } else if mpv_lut_active {
+                            tr(
+                                "已通过 libmpv --image-lut 实时作用于视频画面",
+                                "Active on live video via libmpv --image-lut",
+                            )
+                        } else {
+                            tr("视频 LUT 预览已暂停", "Video LUT preview paused")
+                        };
+                        el.child(div().text_size(px(10.5)).text_color(p.text_dim).child(note))
+                    })
+                }),
         )
 }
 

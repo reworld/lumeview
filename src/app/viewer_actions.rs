@@ -598,11 +598,32 @@ impl LumeView {
         note
     }
 
+    pub fn is_lut_effect_active(&self) -> bool {
+        self.active_lut.is_some() && self.lut_enabled && self.lut_strength > 1e-4
+    }
+
+    pub fn active_video_cube_lut_path(&self) -> Option<String> {
+        if !self.lut_enabled {
+            return None;
+        }
+        let lut = self.active_lut.as_ref()?;
+        if !lut.is_cube_file {
+            return None;
+        }
+        lut.source_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
     pub fn rebuild_diag_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((old, _, _)) = self.diag_override.take() {
             cx.drop_image(old, Some(window));
         }
-        if !self.is_single_pro_mode() || !self.diag.is_any() || self.is_active_video() {
+        let lut_active = self.is_lut_effect_active();
+        if !self.is_single_pro_mode()
+            || (!self.diag.is_any() && !lut_active)
+            || self.is_active_video()
+        {
             return;
         }
         let (src_img, w, h) = if let Some((ov, w, h)) = &self.transformed_override {
@@ -612,11 +633,223 @@ impl LumeView {
         } else {
             return;
         };
-        if let Some(bytes) = src_img.as_bytes(0)
-            && let Some(ov) = crate::color::render_diagnostic_frame(bytes, w, h, self.diag)
+        let Some(bytes) = src_img.as_bytes(0) else {
+            return;
+        };
+        let lut_buf = if lut_active && let Some(lut) = &self.active_lut {
+            let split = self.lut_split_compare.then_some(0.5);
+            crate::lut::apply_lut_to_bgra_copy(bytes, w, h, lut, self.lut_strength, split)
+        } else {
+            None
+        };
+        if self.diag.is_any() {
+            let input = lut_buf.as_deref().unwrap_or(bytes);
+            if let Some(ov) = crate::color::render_diagnostic_frame(input, w, h, self.diag) {
+                self.diag_override = Some((ov, w, h));
+            }
+        } else if let Some(out) = lut_buf
+            && let Some(img) = image::RgbaImage::from_raw(w, h, out)
         {
+            let ov = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                img
+            )]));
             self.diag_override = Some((ov, w, h));
         }
+    }
+
+    fn sync_active_video_lut(&mut self, cx: &mut Context<Self>) {
+        let cube_path = if self.lut_enabled {
+            self.active_lut
+                .as_ref()
+                .filter(|l| l.is_cube_file)
+                .and_then(|l| l.source_path.clone())
+        } else {
+            None
+        };
+        if let Some(player) = self.active_video.as_mut() {
+            if player.is_mpv() {
+                let ok = player.set_image_lut(cube_path.as_deref());
+                if cube_path.is_some() && !ok {
+                    self.show_toast(
+                        tr(
+                            "当前 libmpv 不支持实时 image-lut（需 vo=gpu-next）",
+                            "Current libmpv does not support live image-lut (requires vo=gpu-next)",
+                        ),
+                        cx,
+                    );
+                }
+            } else if cube_path.is_some() {
+                self.show_toast(
+                    tr(
+                        "视频 LUT 实时预览需要 libmpv 引擎（当前为 FFmpeg 兜底）",
+                        "Live video LUT preview requires libmpv (currently using FFmpeg fallback)",
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn open_lut_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                tr(
+                    "选择 3D LUT 文件（.cube / Hald CLUT PNG）",
+                    "Select 3D LUT file (.cube / Hald CLUT PNG)",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::lut::Lut3D::load_from_path(&path).map_err(|e| format!("{e:#}"))
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| match loaded {
+                    Ok(lut) => {
+                        let name = lut.display_name();
+                        let size = lut.size;
+                        let is_cube = lut.is_cube_file;
+                        this.active_lut = Some(Arc::new(lut));
+                        this.lut_enabled = true;
+                        this.rebuild_diag_override(window, cx);
+                        this.sync_active_video_lut(cx);
+                        let msg = if this.is_active_video() && !is_cube {
+                            if is_en() {
+                                format!(
+                                    "Loaded LUT: {name} ({size}³) — image preview only (libmpv video requires .cube)"
+                                )
+                            } else {
+                                format!(
+                                    "已加载 LUT：{name}（{size}³），视频实时预览仅支持 .cube 文件"
+                                )
+                            }
+                        } else if is_en() {
+                            format!("Loaded 3D LUT: {name} ({size}³)")
+                        } else {
+                            format!("已加载 3D LUT：{name}（{size}³）")
+                        };
+                        this.show_toast(msg, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.show_toast(
+                            if is_en() {
+                                format!("Failed to load LUT: {e}")
+                            } else {
+                                format!("加载 LUT 失败: {e}")
+                            },
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn apply_lut_preset(
+        &mut self,
+        preset: crate::lut::LutPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lut = Arc::new(preset.build());
+        let name = lut.display_name();
+        self.active_lut = Some(lut);
+        self.lut_enabled = true;
+        self.rebuild_diag_override(window, cx);
+        self.sync_active_video_lut(cx);
+        let msg = if self.is_active_video() {
+            if is_en() {
+                format!("Preset {name} selected (image preview only; load a .cube file for video)")
+            } else {
+                format!("已选预设「{name}」（仅图片预览生效；视频预览请加载 .cube 文件）")
+            }
+        } else if is_en() {
+            format!("Applied 3D LUT preset: {name}")
+        } else {
+            format!("已应用 3D LUT 预设：{name}")
+        };
+        self.show_toast(msg, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_lut_enabled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_lut.is_none() {
+            return;
+        }
+        self.lut_enabled = !self.lut_enabled;
+        self.rebuild_diag_override(window, cx);
+        self.sync_active_video_lut(cx);
+        self.show_toast(
+            if self.lut_enabled {
+                tr("已启用 3D LUT 预览", "3D LUT Preview: On")
+            } else {
+                tr(
+                    "已切换为原图对比（LUT 暂停）",
+                    "Original Preview (LUT bypassed)",
+                )
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_lut_split_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_lut.is_none() {
+            return;
+        }
+        self.lut_split_compare = !self.lut_split_compare;
+        if self.lut_split_compare {
+            self.lut_enabled = true;
+        }
+        self.rebuild_diag_override(window, cx);
+        self.show_toast(
+            if self.lut_split_compare {
+                tr(
+                    "已开启 LUT 分屏对比（左=原图 · 右=滤镜）",
+                    "LUT Split Compare: On (Left = Original · Right = LUT)",
+                )
+            } else {
+                tr("已关闭 LUT 分屏对比", "LUT Split Compare: Off")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_lut_strength(&mut self, strength: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = (strength.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if (self.lut_strength - clamped).abs() < 1e-4 {
+            return;
+        }
+        self.lut_strength = clamped;
+        if clamped > 0.0 {
+            self.lut_enabled = true;
+        }
+        self.rebuild_diag_override(window, cx);
+        cx.notify();
+    }
+
+    pub fn clear_lut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_lut.is_none() {
+            return;
+        }
+        self.active_lut = None;
+        self.lut_split_compare = false;
+        self.rebuild_diag_override(window, cx);
+        self.sync_active_video_lut(cx);
+        self.show_toast(tr("已清除 3D LUT 滤镜", "3D LUT cleared"), cx);
+        cx.notify();
     }
 
     pub fn toggle_diag_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {

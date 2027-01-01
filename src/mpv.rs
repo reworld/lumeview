@@ -132,6 +132,7 @@ pub struct MpvOpenOptions {
     pub interp_mode: VideoInterpMode,
     pub start_pos: Option<Duration>,
     pub start_paused: bool,
+    pub image_lut: Option<String>,
 }
 
 /// Track category reported by `libmpv`'s `track-list`.
@@ -393,6 +394,12 @@ impl MpvPlayer {
         _rtx_hdr: bool,
         _interp_mode: VideoInterpMode,
     ) -> bool {
+        false
+    }
+    pub fn set_image_lut(&mut self, _path: Option<&Path>) -> bool {
+        false
+    }
+    pub fn image_lut_active(&self) -> bool {
         false
     }
     pub fn enhance_status(&self) -> &MpvEnhanceStatus {
@@ -758,6 +765,7 @@ mod win_mpv {
         meta_probed_after_load: bool,
         verbose_logs_enabled: bool,
         applied_vf: String,
+        image_lut_active: bool,
         last_runtime_probe: Instant,
         pending_start_seek: Option<Duration>,
         meta: VideoMeta,
@@ -781,6 +789,7 @@ mod win_mpv {
         d3d11vpp_allowed: bool,
         interp_active: bool,
         applied_vf: String,
+        image_lut_active: bool,
         notice: Option<String>,
     }
 
@@ -865,6 +874,7 @@ mod win_mpv {
                 meta_probed_after_load: false,
                 verbose_logs_enabled: false,
                 applied_vf: init.applied_vf,
+                image_lut_active: init.image_lut_active,
                 last_runtime_probe: Instant::now(),
                 pending_start_seek: opts.start_pos.filter(|&d| d > Duration::from_millis(50)),
                 meta: VideoMeta {
@@ -1092,6 +1102,20 @@ mod win_mpv {
             if opts.start_paused {
                 let _ = set_opt("pause", "yes");
             }
+            let mut image_lut_active = false;
+            if let Some(lut_path) = opts.image_lut.as_deref().filter(|s| !s.is_empty()) {
+                if set_opt("image-lut", lut_path).is_ok() || set_opt("lut", lut_path).is_ok() {
+                    image_lut_active = true;
+                } else {
+                    push_notice(
+                        crate::i18n::tr(
+                            "当前 libmpv 不支持 image-lut，已跳过视频 LUT 预览",
+                            "Current libmpv does not support image-lut; video LUT preview skipped",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
 
             let init_rc = unsafe { (lib.mpv_initialize)(ctx) };
             if init_rc < 0 {
@@ -1107,6 +1131,7 @@ mod win_mpv {
                 d3d11vpp_allowed,
                 interp_active,
                 applied_vf,
+                image_lut_active,
                 notice,
             })
         }
@@ -1891,6 +1916,28 @@ mod win_mpv {
             true
         }
 
+        pub fn set_image_lut(&mut self, path: Option<&Path>) -> bool {
+            match path {
+                Some(p) => {
+                    let s = p.to_string_lossy();
+                    let ok = self.set_prop_str_checked("image-lut", &s)
+                        || self.set_prop_str_checked("lut", &s);
+                    self.image_lut_active = ok;
+                    ok
+                }
+                None => {
+                    let _ = self.set_prop_str_checked("image-lut", "");
+                    let _ = self.set_prop_str_checked("lut", "");
+                    self.image_lut_active = false;
+                    true
+                }
+            }
+        }
+
+        pub fn image_lut_active(&self) -> bool {
+            self.image_lut_active
+        }
+
         pub fn enhance_status(&self) -> &MpvEnhanceStatus {
             &self.enhance
         }
@@ -1993,6 +2040,9 @@ mod win_mpv {
             }
             if self.meta.is_hdr() && self.hdr_passthrough {
                 extras.push(crate::i18n::tr("HDR直通", "HDR Passthrough"));
+            }
+            if self.image_lut_active {
+                extras.push("LUT");
             }
             if extras.is_empty() {
                 format!("libmpv ({} · {hw})", self.vo_used)

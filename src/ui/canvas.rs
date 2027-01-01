@@ -155,22 +155,42 @@ pub(super) fn render_viewport_canvas(
             .size_full(),
         )
         .when(
-            !is_video && !this.compare_active && this.diag.is_any(),
+            !is_video
+                && !this.compare_active
+                && (this.diag.is_any() || this.is_lut_effect_active()),
             |el| {
-                let mut tags: Vec<&'static str> = Vec::new();
+                let mut tags: Vec<String> = Vec::new();
+                if this.is_lut_effect_active()
+                    && let Some(lut) = &this.active_lut
+                {
+                    let pct = (this.lut_strength * 100.0).round() as i32;
+                    if this.lut_split_compare {
+                        tags.push(format!(
+                            "LUT: {} ({pct}% · {})",
+                            lut.display_name(),
+                            tr("分屏", "Split")
+                        ));
+                    } else {
+                        tags.push(format!("LUT: {} ({pct}%)", lut.display_name()));
+                    }
+                }
                 if this.diag.exposure_warning {
-                    tags.push(tr("曝光预警", "Exposure"));
+                    tags.push(tr("曝光预警", "Exposure").to_string());
                 }
                 if this.diag.focus_peaking {
-                    tags.push(tr("对焦峰值", "Focus Peaking"));
+                    tags.push(tr("对焦峰值", "Focus Peaking").to_string());
                 }
                 if this.diag.shadow_boost {
-                    tags.push(tr("暗部提亮", "Shadow Boost"));
+                    tags.push(tr("暗部提亮", "Shadow Boost").to_string());
                 }
-                let summary = diag_quality_note.as_deref().unwrap_or_else(|| {
-                    tr("曝光与锐度看起来正常", "Exposure and sharpness look good")
-                });
-                let text = format!("{} · {}", tags.join(" / "), summary);
+                let text = if this.diag.is_any() {
+                    let summary = diag_quality_note.as_deref().unwrap_or_else(|| {
+                        tr("曝光与锐度看起来正常", "Exposure and sharpness look good")
+                    });
+                    format!("{} · {}", tags.join(" / "), summary)
+                } else {
+                    tags.join(" / ")
+                };
                 el.child(
                     div().absolute().top(px(12.0)).left(px(16.0)).child(
                         glass_panel_surface(div(), p, liquid_glass, 999.0, false, true)

@@ -60,7 +60,7 @@
 - [ ] **E1b. WinGet 官方便携源上架**：已完成 `en-US` / `zh-CN` 双语 WinGet 清单、`update-winget-manifest.ps1` 自动更新脚本及本地 `winget validate` 校验通过（`InstallerType: zip` + `NestedInstallerType: portable`）；待正式发布 `v0.6.5` GitHub Release 后填入真实 `SHA256` 并向 `microsoft/winget-pkgs` 提 PR。
 
 ### `v0.7.0` — 轻量 3D LUT 滤镜预览与导出
-- [ ] **F1. 轻量 3D LUT 滤镜预览与导出（`.cube` / Hald CLUT PNG）**：
+- [x] **F1. 轻量 3D LUT 滤镜预览与导出（`.cube` / Hald CLUT PNG）**：
   - 纯 Rust 零新增依赖解析 Adobe `.cube`（四面体 Tetrahedral 插值，减少天空/肤色断层）与 Hald CLUT PNG，支持强度滑块、实时预览及内置对比验收，**强制另存副本（不覆盖原图/RAW）**；
   - 同步联动 `libmpv`（`vo=gpu-next`）原生 `--image-lut` / `--lut` 属性，为 Log/普通视频提供实时 `.cube` 预览。
 

@@ -117,6 +117,7 @@ impl LumeView {
                     interp_mode: self.config.video_interp_mode,
                     start_pos,
                     start_paused,
+                    image_lut: self.active_video_cube_lut_path(),
                 };
                 match MpvPlayer::open(target_path.clone(), &dll_path, parent_hwnd, opts) {
                     Ok(mut mpv) => {

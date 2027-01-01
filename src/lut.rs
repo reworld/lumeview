@@ -1,0 +1,771 @@
+//! Pure-Rust zero-dependency 3D LUT engine supporting Adobe `.cube` files, Hald CLUT PNG images,
+//! and built-in procedural look presets, with tetrahedral interpolation for smooth sky & skin-tone
+//! transitions.
+
+use crate::i18n::{is_en, tr};
+use anyhow::{Context, Result, anyhow, bail};
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
+use smallvec::smallvec;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+/// Maximum supported 3D LUT grid dimension (`129^3` ≈ 2.1M entries ≈ 25 MiB).
+const MAX_LUT_SIZE: usize = 129;
+
+/// Precomputed `u8 -> [0.0, 1.0]` lookup table for hot pixel loops.
+static BYTE_TO_F32: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut t = [0.0f32; 256];
+    for (i, slot) in t.iter_mut().enumerate() {
+        *slot = i as f32 / 255.0;
+    }
+    t
+});
+
+/// Built-in lightweight procedural 3D LUT presets (generated on demand, zero binary bloat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LutPreset {
+    FilmWarm,
+    TealOrange,
+    ClassicBw,
+}
+
+impl LutPreset {
+    pub const ALL: [Self; 3] = [Self::FilmWarm, Self::TealOrange, Self::ClassicBw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FilmWarm => tr("暖调胶片", "Film Warm"),
+            Self::TealOrange => tr("青橙电影", "Teal & Orange"),
+            Self::ClassicBw => tr("经典黑白", "Classic B&W"),
+        }
+    }
+
+    pub fn filename_slug(self) -> &'static str {
+        match self {
+            Self::FilmWarm => "film_warm",
+            Self::TealOrange => "teal_orange",
+            Self::ClassicBw => "classic_bw",
+        }
+    }
+
+    /// Generates a smooth `17^3` 3D LUT table procedurally.
+    pub fn build(self) -> Lut3D {
+        const N: usize = 17;
+        let denom = (N - 1) as f32;
+        let mut table = Vec::with_capacity(N * N * N);
+        for b_idx in 0..N {
+            let b = b_idx as f32 / denom;
+            for g_idx in 0..N {
+                let g = g_idx as f32 / denom;
+                for r_idx in 0..N {
+                    let r = r_idx as f32 / denom;
+                    let out = match self {
+                        Self::FilmWarm => {
+                            // Subtle S-curve contrast + warm golden highlights + gentle shadow lift
+                            let s = |x: f32| {
+                                let c = x * x * (3.0 - 2.0 * x);
+                                (x * 0.72 + c * 0.28).clamp(0.0, 1.0)
+                            };
+                            let rr = (s(r) * 1.04 + 0.015).min(1.0);
+                            let gg = (s(g) * 1.01 + 0.008).min(1.0);
+                            let bb = (s(b) * 0.91 + 0.025 * (1.0 - b)).clamp(0.0, 1.0);
+                            [rr, gg, bb]
+                        }
+                        Self::TealOrange => {
+                            // Push shadows toward cinematic teal and highlights/skin toward warm orange
+                            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            let shadow = (1.0 - luma).powf(1.6);
+                            let hi = luma.powf(1.2);
+                            let rr = (r + hi * 0.085 - shadow * 0.055).clamp(0.0, 1.0);
+                            let gg = (g + hi * 0.015 + shadow * 0.025).clamp(0.0, 1.0);
+                            let bb = (b - hi * 0.075 + shadow * 0.085).clamp(0.0, 1.0);
+                            [rr, gg, bb]
+                        }
+                        Self::ClassicBw => {
+                            // Film-like monochrome weighting with subtle contrast curve
+                            let y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                            let s = y * y * (3.0 - 2.0 * y);
+                            let v = (y * 0.55 + s * 0.45).clamp(0.0, 1.0);
+                            [v, v, v]
+                        }
+                    };
+                    table.push(out);
+                }
+            }
+        }
+        Lut3D {
+            title: self.label().to_string(),
+            source_path: None,
+            is_cube_file: false,
+            preset: Some(self),
+            size: N,
+            domain_min: [0.0, 0.0, 0.0],
+            domain_max: [1.0, 1.0, 1.0],
+            table,
+        }
+    }
+}
+
+/// Loaded 3D Lookup Table (`size^3` RGB lattice in Adobe `.cube` order: R fastest, then G, then B).
+#[derive(Debug, Clone)]
+pub struct Lut3D {
+    pub title: String,
+    pub source_path: Option<PathBuf>,
+    pub is_cube_file: bool,
+    pub preset: Option<LutPreset>,
+    pub size: usize,
+    pub domain_min: [f32; 3],
+    pub domain_max: [f32; 3],
+    table: Vec<[f32; 3]>,
+}
+
+impl Lut3D {
+    /// Display name respecting current UI language for built-in presets.
+    pub fn display_name(&self) -> String {
+        if let Some(p) = self.preset {
+            p.label().to_string()
+        } else {
+            self.title.clone()
+        }
+    }
+
+    /// Safe filename slug for exported copies (e.g. `photo_lut_kodak2383.png`).
+    pub fn export_slug(&self) -> String {
+        if let Some(p) = self.preset {
+            return p.filename_slug().to_string();
+        }
+        let raw = self
+            .source_path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.title.clone());
+        let cleaned: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches('_');
+        if trimmed.is_empty() {
+            "lut".to_string()
+        } else {
+            trimmed.chars().take(32).collect()
+        }
+    }
+
+    /// Loads either an Adobe `.cube` 3D LUT or a Hald CLUT PNG/TIFF image from disk.
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let fallback_title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "LUT".to_string());
+
+        let mut lut = match ext.as_str() {
+            "cube" => {
+                let text = std::fs::read_to_string(path).with_context(|| {
+                    if is_en() {
+                        format!("Failed to read .cube file: {}", path.display())
+                    } else {
+                        format!("无法读取 .cube 文件: {}", path.display())
+                    }
+                })?;
+                let mut l = Self::from_cube_str(&text, &fallback_title)?;
+                l.is_cube_file = true;
+                l
+            }
+            "png" | "tif" | "tiff" => Self::from_hald_image_path(path, &fallback_title)?,
+            _ => {
+                bail!(
+                    "{}",
+                    tr(
+                        "仅支持 Adobe .cube 或 Hald CLUT PNG/TIFF 滤镜文件",
+                        "Only Adobe .cube or Hald CLUT PNG/TIFF LUT files are supported",
+                    )
+                );
+            }
+        };
+        lut.source_path = Some(path.to_path_buf());
+        Ok(lut)
+    }
+
+    /// Parses an Adobe `.cube` 3D LUT from text.
+    pub fn from_cube_str(text: &str, fallback_title: &str) -> Result<Self> {
+        let mut title: Option<String> = None;
+        let mut size: Option<usize> = None;
+        let mut domain_min = [0.0f32, 0.0, 0.0];
+        let mut domain_max = [1.0f32, 1.0, 1.0];
+        let mut table: Vec<[f32; 3]> = Vec::new();
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_start_matches('\u{feff}').trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Strip inline `#` comments if present
+            let code = line.split('#').next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+
+            if let Some(rest) = strip_keyword(code, "TITLE") {
+                let cleaned = rest.trim().trim_matches('"').trim();
+                if !cleaned.is_empty() {
+                    title = Some(cleaned.to_string());
+                }
+                continue;
+            }
+            if strip_keyword(code, "LUT_1D_SIZE").is_some() {
+                bail!(
+                    "{}",
+                    tr(
+                        "暂不支持 1D .cube LUT，请加载 3D LUT（LUT_3D_SIZE）",
+                        "1D .cube LUTs are not supported yet; please load a 3D LUT (LUT_3D_SIZE)",
+                    )
+                );
+            }
+            if let Some(rest) = strip_keyword(code, "LUT_3D_SIZE") {
+                let n: usize = rest.trim().parse().map_err(|_| {
+                    anyhow!(
+                        "{}",
+                        tr("无效的 LUT_3D_SIZE 数值", "Invalid LUT_3D_SIZE value")
+                    )
+                })?;
+                if !(2..=MAX_LUT_SIZE).contains(&n) {
+                    bail!(
+                        "{}",
+                        if is_en() {
+                            format!("LUT_3D_SIZE {n} out of supported range (2..={MAX_LUT_SIZE})")
+                        } else {
+                            format!("LUT_3D_SIZE {n} 超出支持范围（2..={MAX_LUT_SIZE}）")
+                        }
+                    );
+                }
+                size = Some(n);
+                table.reserve(n * n * n);
+                continue;
+            }
+            if let Some(rest) = strip_keyword(code, "DOMAIN_MIN") {
+                domain_min = parse_rgb_triplet(rest)?;
+                continue;
+            }
+            if let Some(rest) = strip_keyword(code, "DOMAIN_MAX") {
+                domain_max = parse_rgb_triplet(rest)?;
+                continue;
+            }
+            // Skip other optional metadata keywords (e.g. LUT_3D_INPUT_RANGE)
+            if code.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+
+            table.push(parse_rgb_triplet(code)?);
+        }
+
+        let size = size.ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr(
+                    ".cube 文件缺少 LUT_3D_SIZE 声明",
+                    ".cube file is missing LUT_3D_SIZE declaration",
+                )
+            )
+        })?;
+        let expected = size * size * size;
+        if table.len() != expected {
+            bail!(
+                "{}",
+                if is_en() {
+                    format!(
+                        ".cube entry count mismatch: expected {expected} ({size}^3), got {}",
+                        table.len()
+                    )
+                } else {
+                    format!(
+                        ".cube 数据行数不匹配：期望 {expected}（{size}³），实际 {}",
+                        table.len()
+                    )
+                }
+            );
+        }
+        for c in 0..3 {
+            if (domain_max[c] - domain_min[c]).abs() < 1e-6 {
+                bail!(
+                    "{}",
+                    tr(
+                        ".cube 文件的 DOMAIN_MIN 与 DOMAIN_MAX 范围无效",
+                        "Invalid DOMAIN_MIN / DOMAIN_MAX range in .cube file",
+                    )
+                );
+            }
+        }
+
+        Ok(Self {
+            title: title.unwrap_or_else(|| fallback_title.to_string()),
+            source_path: None,
+            is_cube_file: true,
+            preset: None,
+            size,
+            domain_min,
+            domain_max,
+            table,
+        })
+    }
+
+    /// Loads a Hald CLUT PNG/TIFF image from disk.
+    pub fn from_hald_image_path(path: &Path, fallback_title: &str) -> Result<Self> {
+        let dyn_img = image::open(path).with_context(|| {
+            if is_en() {
+                format!("Failed to decode Hald CLUT image: {}", path.display())
+            } else {
+                format!("无法解码 Hald CLUT 图片: {}", path.display())
+            }
+        })?;
+        let rgba = dyn_img.to_rgba8();
+        Self::from_hald_rgba(rgba.width(), rgba.height(), rgba.as_raw(), fallback_title)
+    }
+
+    /// Builds a `Lut3D` from an RGBA8 Hald CLUT image buffer.
+    ///
+    /// A Hald CLUT of level `L` has dimensions `L^3 × L^3` and represents an `N^3` 3D LUT where
+    /// `N = L^2` (e.g., Hald 8 is `512 × 512` → `64^3`). Its row-major pixel order matches Adobe
+    /// `.cube` (R fastest, then G, then B).
+    pub fn from_hald_rgba(width: u32, height: u32, rgba: &[u8], title: &str) -> Result<Self> {
+        if width != height || width == 0 {
+            bail!(
+                "{}",
+                tr(
+                    "Hald CLUT 图片必须为正方形（如 512×512 或 64×64）",
+                    "Hald CLUT image must be square (e.g. 512×512 or 64×64)",
+                )
+            );
+        }
+        let mut level: Option<usize> = None;
+        for l in 2usize..=11 {
+            if l * l * l == width as usize {
+                level = Some(l);
+                break;
+            }
+        }
+        let l = level.ok_or_else(|| {
+            anyhow!(
+                "{}",
+                if is_en() {
+                    format!(
+                        "Unsupported Hald CLUT dimensions {width}×{height} (expected L³×L³, e.g. 64, 125, 216, 343, 512)"
+                    )
+                } else {
+                    format!(
+                        "不支持的 Hald CLUT 尺寸 {width}×{height}（需为 L³×L³，如 64、125、216、343、512）"
+                    )
+                }
+            )
+        })?;
+        let n = l * l;
+        if n > MAX_LUT_SIZE {
+            bail!(
+                "{}",
+                if is_en() {
+                    format!("Hald CLUT level {l} ({n}^3) exceeds maximum supported size")
+                } else {
+                    format!("Hald CLUT 级别 {l}（{n}³）超出最大支持尺寸")
+                }
+            );
+        }
+        let expected_pixels = n * n * n;
+        if rgba.len() < expected_pixels * 4 {
+            bail!(
+                "{}",
+                tr(
+                    "Hald CLUT 像素数据不完整",
+                    "Incomplete Hald CLUT pixel buffer"
+                )
+            );
+        }
+
+        let b2f = &*BYTE_TO_F32;
+        let mut table = Vec::with_capacity(expected_pixels);
+        for px in rgba[..expected_pixels * 4].as_chunks::<4>().0 {
+            table.push([
+                b2f[px[0] as usize],
+                b2f[px[1] as usize],
+                b2f[px[2] as usize],
+            ]);
+        }
+
+        Ok(Self {
+            title: title.to_string(),
+            source_path: None,
+            is_cube_file: false,
+            preset: None,
+            size: n,
+            domain_min: [0.0, 0.0, 0.0],
+            domain_max: [1.0, 1.0, 1.0],
+            table,
+        })
+    }
+
+    #[inline(always)]
+    fn at(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
+        let n = self.size;
+        self.table[(b * n + g) * n + r]
+    }
+
+    /// Evaluates the 3D LUT at `(r, g, b)` using exact 6-tetrahedra tetrahedral interpolation.
+    #[inline]
+    pub fn sample_tetrahedral(&self, r: f32, g: f32, b: f32) -> [f32; 3] {
+        let nr =
+            ((r - self.domain_min[0]) / (self.domain_max[0] - self.domain_min[0])).clamp(0.0, 1.0);
+        let ng =
+            ((g - self.domain_min[1]) / (self.domain_max[1] - self.domain_min[1])).clamp(0.0, 1.0);
+        let nb =
+            ((b - self.domain_min[2]) / (self.domain_max[2] - self.domain_min[2])).clamp(0.0, 1.0);
+
+        let max_idx = (self.size - 1) as f32;
+        let sr = nr * max_idx;
+        let sg = ng * max_idx;
+        let sb = nb * max_idx;
+
+        let r0 = (sr.floor() as usize).min(self.size - 1);
+        let g0 = (sg.floor() as usize).min(self.size - 1);
+        let b0 = (sb.floor() as usize).min(self.size - 1);
+        let r1 = (r0 + 1).min(self.size - 1);
+        let g1 = (g0 + 1).min(self.size - 1);
+        let b1 = (b0 + 1).min(self.size - 1);
+
+        let fr = sr - r0 as f32;
+        let fg = sg - g0 as f32;
+        let fb = sb - b0 as f32;
+
+        let c000 = self.at(r0, g0, b0);
+        let c111 = self.at(r1, g1, b1);
+
+        let (c_a, c_b, wa, wb, wc) = if fr >= fg {
+            if fg >= fb {
+                // T1: fr >= fg >= fb
+                (
+                    self.at(r1, g0, b0),
+                    self.at(r1, g1, b0),
+                    fr - fg,
+                    fg - fb,
+                    fb,
+                )
+            } else if fr >= fb {
+                // T2: fr >= fb > fg
+                (
+                    self.at(r1, g0, b0),
+                    self.at(r1, g0, b1),
+                    fr - fb,
+                    fb - fg,
+                    fg,
+                )
+            } else {
+                // T3: fb > fr >= fg
+                (
+                    self.at(r0, g0, b1),
+                    self.at(r1, g0, b1),
+                    fb - fr,
+                    fr - fg,
+                    fg,
+                )
+            }
+        } else if fb > fg {
+            // T4: fb > fg > fr
+            (
+                self.at(r0, g0, b1),
+                self.at(r0, g1, b1),
+                fb - fg,
+                fg - fr,
+                fr,
+            )
+        } else if fb > fr {
+            // T5: fg >= fb > fr
+            (
+                self.at(r0, g1, b0),
+                self.at(r0, g1, b1),
+                fg - fb,
+                fb - fr,
+                fr,
+            )
+        } else {
+            // T6: fg > fr >= fb
+            (
+                self.at(r0, g1, b0),
+                self.at(r1, g1, b0),
+                fg - fr,
+                fr - fb,
+                fb,
+            )
+        };
+
+        let w0 = 1.0 - (wa + wb + wc);
+        [
+            (c000[0] * w0 + c_a[0] * wa + c_b[0] * wb + c111[0] * wc).clamp(0.0, 1.0),
+            (c000[1] * w0 + c_a[1] * wa + c_b[1] * wb + c111[1] * wc).clamp(0.0, 1.0),
+            (c000[2] * w0 + c_a[2] * wa + c_b[2] * wb + c111[2] * wc).clamp(0.0, 1.0),
+        ]
+    }
+}
+
+fn strip_keyword<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
+    if line.len() < kw.len() {
+        return None;
+    }
+    let (head, tail) = line.split_at(kw.len());
+    if head.eq_ignore_ascii_case(kw) && tail.chars().next().is_some_and(char::is_whitespace) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+fn parse_rgb_triplet(s: &str) -> Result<[f32; 3]> {
+    let mut it = s.split_whitespace();
+    let r: f32 = it
+        .next()
+        .ok_or_else(|| anyhow!("{}", tr("缺少 R 分量", "Missing R component")))?
+        .parse()
+        .map_err(|_| anyhow!("{}", tr("无效的浮点数值", "Invalid floating-point value")))?;
+    let g: f32 = it
+        .next()
+        .ok_or_else(|| anyhow!("{}", tr("缺少 G 分量", "Missing G component")))?
+        .parse()
+        .map_err(|_| anyhow!("{}", tr("无效的浮点数值", "Invalid floating-point value")))?;
+    let b: f32 = it
+        .next()
+        .ok_or_else(|| anyhow!("{}", tr("缺少 B 分量", "Missing B component")))?
+        .parse()
+        .map_err(|_| anyhow!("{}", tr("无效的浮点数值", "Invalid floating-point value")))?;
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        bail!("{}", tr("LUT 中包含非有限数值", "Non-finite value in LUT"));
+    }
+    Ok([r, g, b])
+}
+
+/// Applies `lut` in-place to a BGRA8 pixel buffer (`[B, G, R, A]`) with blend `strength` (`0.0..=1.0`).
+pub fn apply_lut_to_bgra_in_place(bgra: &mut [u8], lut: &Lut3D, strength: f32) {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 1e-4 {
+        return;
+    }
+    let inv = 1.0 - s;
+    let b2f = &*BYTE_TO_F32;
+    for px in bgra.as_chunks_mut::<4>().0 {
+        let b = b2f[px[0] as usize];
+        let g = b2f[px[1] as usize];
+        let r = b2f[px[2] as usize];
+        let mapped = lut.sample_tetrahedral(r, g, b);
+        let nr = r * inv + mapped[0] * s;
+        let ng = g * inv + mapped[1] * s;
+        let nb = b * inv + mapped[2] * s;
+        px[0] = (nb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (ng * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (nr * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Applies `lut` to a BGRA8 buffer and returns a new `Vec<u8>`.
+/// When `split_before_ratio` is `Some(ratio)` (e.g. `0.5`), pixels to the left of `ratio * w`
+/// remain untouched (Before), pixels to the right receive the LUT (After), and a crisp 2px vertical
+/// divider marks the boundary.
+pub fn apply_lut_to_bgra_copy(
+    src_bgra: &[u8],
+    w: u32,
+    h: u32,
+    lut: &Lut3D,
+    strength: f32,
+    split_before_ratio: Option<f32>,
+) -> Option<Vec<u8>> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let expected = wu.checked_mul(hu)?.checked_mul(4)?;
+    if expected == 0 || src_bgra.len() < expected {
+        return None;
+    }
+
+    let mut out = src_bgra[..expected].to_vec();
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 1e-4 {
+        return Some(out);
+    }
+
+    match split_before_ratio {
+        None => {
+            apply_lut_to_bgra_in_place(&mut out, lut, s);
+        }
+        Some(ratio) => {
+            let split_x = ((wu as f32) * ratio.clamp(0.0, 1.0)).round() as usize;
+            let split_x = split_x.min(wu);
+            let stride = wu * 4;
+            for y in 0..hu {
+                let row_start = y * stride;
+                if split_x < wu {
+                    let after_slice = &mut out[row_start + split_x * 4..row_start + stride];
+                    apply_lut_to_bgra_in_place(after_slice, lut, s);
+                }
+                // Crisp 2px semi-bright vertical split line
+                for dx in 0..2usize {
+                    if let Some(x) = split_x.checked_sub(1).map(|v| v + dx)
+                        && x < wu
+                    {
+                        let idx = row_start + x * 4;
+                        out[idx] = ((out[idx] as u16 + 255 * 2) / 3) as u8;
+                        out[idx + 1] = ((out[idx + 1] as u16 + 255 * 2) / 3) as u8;
+                        out[idx + 2] = ((out[idx + 2] as u16 + 255 * 2) / 3) as u8;
+                        out[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// Applies `lut` to a specific frame of a GPUI `RenderImage` and returns a new `Arc<RenderImage>`
+/// suitable for full-resolution export or canvas preview.
+pub fn apply_lut_to_render_image(
+    src: &RenderImage,
+    frame_idx: usize,
+    lut: &Lut3D,
+    strength: f32,
+) -> Option<Arc<RenderImage>> {
+    let size = src.size(frame_idx);
+    let w = size.width.0.max(0) as u32;
+    let h = size.height.0.max(0) as u32;
+    let bytes = src.as_bytes(frame_idx)?;
+    let out = apply_lut_to_bgra_copy(bytes, w, h, lut, strength, None)?;
+    let img = RgbaImage::from_raw(w, h, out)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_identity_cube(n: usize) -> String {
+        let mut s = format!("TITLE \"Identity {n}\"\nLUT_3D_SIZE {n}\n");
+        let denom = (n - 1) as f32;
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    s.push_str(&format!(
+                        "{:.6} {:.6} {:.6}\n",
+                        r as f32 / denom,
+                        g as f32 / denom,
+                        b as f32 / denom
+                    ));
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn identity_cube_roundtrips_across_all_six_tetrahedra() {
+        let text = build_identity_cube(5);
+        let lut = Lut3D::from_cube_str(&text, "fallback").expect("parse identity cube");
+        assert_eq!(lut.title, "Identity 5");
+        assert_eq!(lut.size, 5);
+
+        // Samples chosen to exercise all 6 tetrahedral regions (fr, fg, fb permutations)
+        let samples = [
+            [0.85, 0.55, 0.20], // fr >= fg >= fb
+            [0.85, 0.20, 0.55], // fr >= fb > fg
+            [0.55, 0.20, 0.85], // fb > fr >= fg
+            [0.20, 0.55, 0.85], // fb > fg > fr
+            [0.20, 0.85, 0.55], // fg >= fb > fr
+            [0.55, 0.85, 0.20], // fg > fr >= fb
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ];
+        for [r, g, b] in samples {
+            let out = lut.sample_tetrahedral(r, g, b);
+            assert!(
+                (out[0] - r).abs() < 1e-4,
+                "R mismatch for {r},{g},{b}: {out:?}"
+            );
+            assert!(
+                (out[1] - g).abs() < 1e-4,
+                "G mismatch for {r},{g},{b}: {out:?}"
+            );
+            assert!(
+                (out[2] - b).abs() < 1e-4,
+                "B mismatch for {r},{g},{b}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cube_parser_handles_domain_comments_and_rejects_1d() {
+        let cube = "# comment\r\nTITLE \"Warm\"\r\nDOMAIN_MIN 0.0 0.0 0.0\r\nDOMAIN_MAX 2.0 2.0 2.0\r\nLUT_3D_SIZE 2\r\n\
+0 0 0\r\n1 0 0\r\n0 1 0\r\n1 1 0\r\n\
+0 0 1\r\n1 0 1\r\n0 1 1\r\n1 1 1\r\n";
+        let lut = Lut3D::from_cube_str(cube, "fb").expect("parse");
+        let mid = lut.sample_tetrahedral(1.0, 1.0, 1.0);
+        assert!((mid[0] - 0.5).abs() < 1e-4);
+        assert!((mid[1] - 0.5).abs() < 1e-4);
+        assert!((mid[2] - 0.5).abs() < 1e-4);
+
+        let err_1d = Lut3D::from_cube_str("LUT_1D_SIZE 256\n0 0 0\n", "bad");
+        assert!(err_1d.is_err());
+    }
+
+    #[test]
+    fn hald_clut_level_2_identity_roundtrips() {
+        // Level 2 -> width = 8, height = 8, N = 4 (64 pixels)
+        let n = 4usize;
+        let mut rgba = Vec::with_capacity(64 * 4);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    rgba.push((r * 255 / (n - 1)) as u8);
+                    rgba.push((g * 255 / (n - 1)) as u8);
+                    rgba.push((b * 255 / (n - 1)) as u8);
+                    rgba.push(255);
+                }
+            }
+        }
+        let lut = Lut3D::from_hald_rgba(8, 8, &rgba, "Hald2").expect("parse hald");
+        assert_eq!(lut.size, 4);
+        let out = lut.sample_tetrahedral(0.3, 0.7, 0.5);
+        assert!((out[0] - 0.3).abs() < 1e-2);
+        assert!((out[1] - 0.7).abs() < 1e-2);
+        assert!((out[2] - 0.5).abs() < 1e-2);
+
+        // Non-L^3 dimension rejected
+        assert!(Lut3D::from_hald_rgba(10, 10, &vec![0u8; 400], "bad").is_err());
+    }
+
+    #[test]
+    fn strength_blend_and_split_copy_work() {
+        let bw = LutPreset::ClassicBw.build();
+        // Pure red pixel in BGRA: B=0, G=0, R=255, A=255
+        let src = [0u8, 0, 255, 255, 0, 0, 255, 255];
+        let mut full = src;
+        apply_lut_to_bgra_in_place(&mut full, &bw, 1.0);
+        // After Classic B&W, R == G == B
+        assert_eq!(full[0], full[1]);
+        assert_eq!(full[1], full[2]);
+
+        let mut zero = src;
+        apply_lut_to_bgra_in_place(&mut zero, &bw, 0.0);
+        assert_eq!(zero, src);
+
+        // 4x1 split at 0.5: pixel 0 stays original red, pixel 3 becomes monochrome
+        let wide = [0u8, 0, 255, 255].repeat(4);
+        let split = apply_lut_to_bgra_copy(&wide, 4, 1, &bw, 1.0, Some(0.5)).expect("split");
+        assert_eq!(&split[0..4], &[0, 0, 255, 255]);
+        assert_eq!(split[12], split[13]);
+        assert_eq!(split[13], split[14]);
+    }
+}

@@ -244,6 +244,20 @@ impl ActiveVideoPlayer {
         }
     }
 
+    pub fn set_image_lut(&mut self, path: Option<&Path>) -> bool {
+        match self {
+            Self::Mpv(p) => p.set_image_lut(path),
+            Self::Ffmpeg(_) => false,
+        }
+    }
+
+    pub fn image_lut_active(&self) -> bool {
+        match self {
+            Self::Mpv(p) => p.image_lut_active(),
+            Self::Ffmpeg(_) => false,
+        }
+    }
+
     pub fn enhance_status(&self) -> Option<&MpvEnhanceStatus> {
         match self {
             Self::Mpv(p) => Some(p.enhance_status()),
@@ -310,6 +324,11 @@ pub struct LumeView {
     /// Toggleable mass-friendly diagnostic overlays (default all OFF; non-destructive).
     pub diag: crate::color::DiagOptions,
     pub diag_override: Option<(Arc<RenderImage>, u32, u32)>,
+    /// Active 3D LUT filter (`.cube`, Hald CLUT PNG, or built-in preset; non-destructive).
+    pub active_lut: Option<Arc<crate::lut::Lut3D>>,
+    pub lut_enabled: bool,
+    pub lut_strength: f32,
+    pub lut_split_compare: bool,
     /// Lazily computed quality warning summary (only evaluated when Inspector or diagnostics open).
     active_quality_note: Option<(PathBuf, u32, u32, Option<String>)>,
     pub load_error: Option<String>,
@@ -549,6 +568,10 @@ impl LumeView {
             transform: ViewTransform::default(),
             diag: crate::color::DiagOptions::default(),
             diag_override: None,
+            active_lut: None,
+            lut_enabled: true,
+            lut_strength: 1.0,
+            lut_split_compare: false,
             active_quality_note: None,
             load_error: None,
             loading_active: false,
