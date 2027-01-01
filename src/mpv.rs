@@ -216,6 +216,7 @@ pub struct MpvOpenOptions {
     pub start_paused: bool,
     pub image_lut: Option<String>,
     pub is_stream: bool,
+    pub is_loopback_stream: bool,
     pub ytdlp_path: Option<PathBuf>,
 }
 
@@ -1191,7 +1192,16 @@ mod win_mpv {
                 let _ = set_opt("demuxer-max-bytes", "64MiB");
                 let _ = set_opt("demuxer-max-back-bytes", "16MiB");
                 let _ = set_opt("network-timeout", "20");
-                if let Some(ytdlp) = opts.ytdlp_path.as_deref() {
+                if opts.is_loopback_stream {
+                    // Local media proxies (e.g. LumeVault) often serve HLS sub-playlists and
+                    // segments on extensionless routes; bypass ytdl_hook and relax FFmpeg's
+                    // HLS extension whitelist for loopback streams only.
+                    let _ = set_opt("ytdl", "no");
+                    let _ = set_opt(
+                        "demuxer-lavf-o",
+                        "allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0",
+                    );
+                } else if let Some(ytdlp) = opts.ytdlp_path.as_deref() {
                     let _ = set_opt("ytdl", "yes");
                     let _ = set_opt(
                         "script-opts",

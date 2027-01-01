@@ -311,13 +311,7 @@ pub(super) fn render_viewport_canvas(
             )
         })
         .when_some(vid_err, |el, msg| {
-            let missing_engine = {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("ffmpeg")
-                    || lower.contains("libmpv")
-                    || lower.contains("video engine")
-                    || msg.contains("未找到视频引擎")
-            };
+            let missing_engine = is_missing_video_engine_error(&msg);
             let direct_install = if missing_engine {
                 if this.mpv_dll_path.is_none() {
                     Some(ComponentKind::Mpv)
@@ -1463,4 +1457,47 @@ pub(super) fn render_empty_state(
                     )
                 }),
         )
+}
+
+/// Returns `true` only when a video error message specifically indicates that a required
+/// playback engine (`libmpv` or `ffmpeg`) is not installed, rather than a runtime playback
+/// failure from an already-loaded engine (such as `libmpv 播放失败: loading failed`).
+fn is_missing_video_engine_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("未找到视频引擎")
+        || msg.contains("需要 libmpv 组件")
+        || lower.contains("video engine not found")
+        || lower.contains("requires libmpv")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_missing_video_engine_error;
+
+    #[test]
+    fn missing_video_engine_error_does_not_misclassify_runtime_failures() {
+        assert!(!is_missing_video_engine_error(
+            "libmpv 播放失败: loading failed"
+        ));
+        assert!(!is_missing_video_engine_error(
+            "libmpv playback failed: loading failed"
+        ));
+        assert!(!is_missing_video_engine_error(
+            "mpv_initialize (gpu-next) 失败: error initializing"
+        ));
+        assert!(!is_missing_video_engine_error("ffmpeg decode error: EOF"));
+
+        assert!(is_missing_video_engine_error(
+            "未找到视频引擎（libmpv 或 ffmpeg / ffprobe）。"
+        ));
+        assert!(is_missing_video_engine_error(
+            "Video engine not found (libmpv or ffmpeg / ffprobe)."
+        ));
+        assert!(is_missing_video_engine_error(
+            "播放在线视频需要 libmpv 组件。请点击下方「一键安装 libmpv」"
+        ));
+        assert!(is_missing_video_engine_error(
+            "Playing online video streams requires libmpv. Click \"Install libmpv\" below."
+        ));
+    }
 }

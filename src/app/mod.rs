@@ -15,9 +15,9 @@ use crate::decoder::{
 use crate::file_assoc;
 use crate::folder::{
     ImageEntry, MediaFilter, SortBy, attach_raw_companions, fav_key_for_path,
-    filter_and_sort_entries, is_stream_url, is_supported_media, is_supported_raw,
-    is_supported_video, make_entry, normalize_stream_url, scan_directory, sort_entries,
-    summarize_extensions,
+    filter_and_sort_entries, is_loopback_stream_url, is_stream_url, is_supported_media,
+    is_supported_raw, is_supported_video, make_entry, normalize_stream_url, scan_directory,
+    sort_entries, summarize_extensions,
 };
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
 use crate::i18n::{is_en, tr};

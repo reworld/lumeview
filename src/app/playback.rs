@@ -90,6 +90,7 @@ impl LumeView {
                 self.startup_tools_probed = true;
             }
             let is_stream = is_stream_url(&target_path);
+            let is_loopback_stream = is_loopback_stream_url(&target_path);
             self.cache.set_active_target(None);
             self.active_image = None;
             self.clear_active_video(window, cx);
@@ -124,7 +125,8 @@ impl LumeView {
                     start_paused,
                     image_lut: self.active_video_cube_lut_path(),
                     is_stream,
-                    ytdlp_path: if is_stream {
+                    is_loopback_stream,
+                    ytdlp_path: if is_stream && !is_loopback_stream {
                         self.ytdlp_path.clone()
                     } else {
                         None

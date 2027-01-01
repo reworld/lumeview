@@ -40,6 +40,38 @@ pub fn is_stream_url(path: &Path) -> bool {
     path.to_str().is_some_and(is_stream_url_str)
 }
 
+/// Returns `true` if `raw` is a network stream URL targeting a loopback host
+/// (`localhost`, `127.0.0.0/8`, or `[::1]`), such as a local media proxy.
+pub fn is_loopback_stream_url_str(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if !is_stream_url_str(trimmed) {
+        return false;
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Returns `true` if `path` is a loopback network stream URL.
+pub fn is_loopback_stream_url(path: &Path) -> bool {
+    path.to_str().is_some_and(is_loopback_stream_url_str)
+}
+
 /// Normalizes a user-pasted network stream URL, returning `None` if it is empty or not a valid stream scheme.
 pub fn normalize_stream_url(raw: &str) -> Option<String> {
     let trimmed = raw
@@ -687,5 +719,42 @@ mod tests {
         assert!(page.is_stream());
         assert_eq!(page.kind(), MediaKind::Video);
         assert_eq!(page.ext, "url");
+    }
+
+    #[test]
+    fn loopback_stream_url_detection() {
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://127.0.0.1:18080/hls/tok?u=abc"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://127.0.0.2:9000/stream"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://localhost:3000/video.m3u8"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://[::1]:8080/hls/master"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "https",
+            "://user:pass@127.0.0.1:8443/live"
+        )));
+        assert!(!is_loopback_stream_url_str(concat!(
+            "http",
+            "://127.0.0.1.evil.test/a.m3u8"
+        )));
+        assert!(!is_loopback_stream_url_str(concat!(
+            "http",
+            "://localhost.evil.test/a.m3u8"
+        )));
+        assert!(!is_loopback_stream_url_str(concat!(
+            "https",
+            "://cdn.test/127.0.0.1/a.m3u8"
+        )));
+        assert!(!is_loopback_stream_url_str(r"C:\Videos\localhost.mp4"));
     }
 }
