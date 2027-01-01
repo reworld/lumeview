@@ -2287,8 +2287,8 @@ fn render_grading_and_curve_section(
                         .hover(move |s| s.bg(p.surface_hover))
                         .tooltip(icons::build_tooltip(
                             tr(
-                                "自动分析画面并校正偏色、白平衡、曝光与反差（结果直接回填到下方滑块，可随时微调）",
-                                "Auto-correct color cast, white balance, exposure & contrast (fills sliders below for fine-tuning)",
+                                "自动分析画面并校正偏色、白平衡、曝光与反差（与 3D LUT 互斥，会自动关闭当前 LUT 避免叠色冲突）",
+                                "Auto-correct cast, WB, exposure & contrast (mutually exclusive with 3D LUT; clears active LUT to avoid double-grading)",
                             ),
                             p.panel_bg,
                             p.border,
@@ -2376,278 +2376,7 @@ fn render_grading_and_curve_section(
                         .child(tr("吸管", "Pick")),
                 ),
         )
-        // Card A: 5-Point Monotone Tone Curve
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent)
-                                .child(tr("色调曲线", "Tone Curve")),
-                        )
-                        .when(curve_changed, |el| {
-                            el.child(
-                                div()
-                                    .id("insp-curve-reset")
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(10.5))
-                                    .text_color(p.text_muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                    .on_click(cx.listener(|t, _, w, cx| {
-                                        cx.stop_propagation();
-                                        t.reset_grading_curve(w, cx);
-                                    }))
-                                    .child(tr("重置", "Reset")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(10.0))
-                        .bg(p.glass_control)
-                        .border_1()
-                        .border_color(p.glass_border_outer)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        // Live Tone Curve Graph Canvas
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(110.0))
-                                .rounded(px(7.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .overflow_hidden()
-                                .child(
-                                    canvas(
-                                        move |bounds, _, _| bounds,
-                                        move |bounds, _, window, _| {
-                                            let pad = 6.0f32;
-                                            let ox = f32::from(bounds.origin.x) + pad;
-                                            let oy = f32::from(bounds.origin.y) + pad;
-                                            let w =
-                                                (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
-                                            let h = (f32::from(bounds.size.height) - pad * 2.0)
-                                                .max(1.0);
 
-                                            for i in 1..4 {
-                                                let frac = i as f32 * 0.25;
-                                                window.paint_quad(quad(
-                                                    Bounds {
-                                                        origin: point(px(ox + w * frac), px(oy)),
-                                                        size: size(px(1.0), px(h)),
-                                                    },
-                                                    Corners::default(),
-                                                    curve_grid,
-                                                    Edges::default(),
-                                                    rgba(0x00000000),
-                                                    BorderStyle::Solid,
-                                                ));
-                                                window.paint_quad(quad(
-                                                    Bounds {
-                                                        origin: point(px(ox), px(oy + h * frac)),
-                                                        size: size(px(w), px(1.0)),
-                                                    },
-                                                    Corners::default(),
-                                                    curve_grid,
-                                                    Edges::default(),
-                                                    rgba(0x00000000),
-                                                    BorderStyle::Solid,
-                                                ));
-                                            }
-
-                                            for i in 0..24 {
-                                                let t = i as f32 / 23.0;
-                                                let dx = ox + t * w;
-                                                let dy = oy + (1.0 - t) * h;
-                                                window.paint_quad(quad(
-                                                    Bounds {
-                                                        origin: point(px(dx - 0.75), px(dy - 0.75)),
-                                                        size: size(px(1.5), px(1.5)),
-                                                    },
-                                                    Corners::default(),
-                                                    curve_diag,
-                                                    Edges::default(),
-                                                    rgba(0x00000000),
-                                                    BorderStyle::Solid,
-                                                ));
-                                            }
-
-                                            let samples = 64usize;
-                                            let mut prev_x = ox;
-                                            let mut prev_y = oy + (1.0 - grading.eval_curve(0.0)) * h;
-                                            for i in 1..=samples {
-                                                let t = i as f32 / samples as f32;
-                                                let cx_p = ox + t * w;
-                                                let cy_p = oy + (1.0 - grading.eval_curve(t)) * h;
-                                                let min_x = prev_x.min(cx_p);
-                                                let min_y = prev_y.min(cy_p);
-                                                let seg_w = (cx_p - prev_x).abs().max(2.2);
-                                                let seg_h = (cy_p - prev_y).abs().max(2.2);
-                                                window.paint_quad(quad(
-                                                    Bounds {
-                                                        origin: point(
-                                                            px(min_x - 0.5),
-                                                            px(min_y - 0.5),
-                                                        ),
-                                                        size: size(px(seg_w), px(seg_h)),
-                                                    },
-                                                    Corners::all(px(1.0)),
-                                                    curve_accent,
-                                                    Edges::default(),
-                                                    rgba(0x00000000),
-                                                    BorderStyle::Solid,
-                                                ));
-                                                prev_x = cx_p;
-                                                prev_y = cy_p;
-                                            }
-
-                                            let ys = grading.curve_ys();
-                                            for (i, &yv) in ys.iter().enumerate() {
-                                                let ax = ox + (i as f32 * 0.25) * w;
-                                                let ay = oy + (1.0 - yv) * h;
-                                                window.paint_quad(quad(
-                                                    Bounds {
-                                                        origin: point(px(ax - 3.5), px(ay - 3.5)),
-                                                        size: size(px(7.0), px(7.0)),
-                                                    },
-                                                    Corners::all(px(3.5)),
-                                                    curve_accent,
-                                                    Edges::default(),
-                                                    rgba(0x00000000),
-                                                    BorderStyle::Solid,
-                                                ));
-                                                window.paint_quad(quad(
-                                                    Bounds {
-                                                        origin: point(px(ax - 1.5), px(ay - 1.5)),
-                                                        size: size(px(3.0), px(3.0)),
-                                                    },
-                                                    Corners::all(px(1.5)),
-                                                    curve_dot,
-                                                    Edges::default(),
-                                                    rgba(0x00000000),
-                                                    BorderStyle::Solid,
-                                                ));
-                                            }
-                                        },
-                                    )
-                                    .size_full(),
-                                ),
-                        )
-                        // 5 Curve Presets
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .children(crate::lut::CurvePreset::ALL.into_iter().map(|preset| {
-                                    let selected = grading.curve == preset.points();
-                                    div()
-                                        .id(("insp-curve-preset", preset as usize))
-                                        .h(px(22.0))
-                                        .px(px(7.0))
-                                        .rounded(px(5.0))
-                                        .bg(if selected { active_bg } else { p.surface })
-                                        .border_1()
-                                        .border_color(if selected { p.accent } else { p.border })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.0))
-                                        .text_color(if selected { p.accent } else { p.text_muted })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(if selected {
-                                                active_bg
-                                            } else {
-                                                p.surface_hover
-                                            })
-                                        })
-                                        .on_click(cx.listener(move |t, _, w, cx| {
-                                            cx.stop_propagation();
-                                            t.update_grading(
-                                                |g| g.curve = preset.points(),
-                                                w,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(preset.label())
-                                })),
-                        )
-                        // 5 Tone Curve Point Controls
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .children((0..5usize).map(|idx| {
-                                    let v = grading.curve[idx];
-                                    let id_prefix: &'static str = match idx {
-                                        0 => "insp-curve-0",
-                                        1 => "insp-curve-1",
-                                        2 => "insp-curve-2",
-                                        3 => "insp-curve-3",
-                                        _ => "insp-curve-4",
-                                    };
-                                    adjust_row(
-                                        id_prefix,
-                                        curve_labels[idx],
-                                        fmt_signed_i32(v),
-                                        v as f32 / 30.0,
-                                        true,
-                                        v != 0,
-                                        None,
-                                        p,
-                                        move |t, w, cx| {
-                                            t.update_grading(
-                                                |g| {
-                                                    g.curve[idx] =
-                                                        (g.curve[idx] - 3).clamp(-30, 30)
-                                                },
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        move |t, w, cx| {
-                                            t.update_grading(
-                                                |g| {
-                                                    g.curve[idx] =
-                                                        (g.curve[idx] + 3).clamp(-30, 30)
-                                                },
-                                                w,
-                                                cx,
-                                            );
-                                        },
-                                        move |t, norm, w, cx| {
-                                            let nv = (norm * 30.0).round().clamp(-30.0, 30.0) as i32;
-                                            t.update_grading(|g| g.curve[idx] = nv, w, cx);
-                                        },
-                                        move |t, w, cx| {
-                                            t.update_grading(|g| g.curve[idx] = 0, w, cx);
-                                        },
-                                        cx,
-                                    )
-                                })),
-                        ),
-                ),
-        )
         // Card B: Basic Light, Color & Luminance Sharpness
         .child(
             div()
@@ -2665,7 +2394,7 @@ fn render_grading_and_curve_section(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.accent)
-                                .child(tr("基础调色与锐度", "Light, Color & Sharpness")),
+                                .child(tr("基础调色、去雾与锐度", "Light, Dehaze, Color & Sharpness")),
                         )
                         .when(basic_changed, |el| {
                             el.child(
@@ -3017,6 +2746,278 @@ fn render_grading_and_curve_section(
                                     "提示：可直接拖动滑条；双击滑条/名称或点数值单项归零；按 \\ 快速切换原图对比。",
                                     "Tip: drag sliders directly; double-click bar/label or click value to reset; press \\ to toggle Before/After.",
                                 )),
+                        ),
+                ),
+        )
+        // Card A: 5-Point Monotone Tone Curve
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child(tr("色调曲线", "Tone Curve")),
+                        )
+                        .when(curve_changed, |el| {
+                            el.child(
+                                div()
+                                    .id("insp-curve-reset")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.reset_grading_curve(w, cx);
+                                    }))
+                                    .child(tr("重置", "Reset")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(p.glass_control)
+                        .border_1()
+                        .border_color(p.glass_border_outer)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        // Live Tone Curve Graph Canvas
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(110.0))
+                                .rounded(px(7.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .overflow_hidden()
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| bounds,
+                                        move |bounds, _, window, _| {
+                                            let pad = 6.0f32;
+                                            let ox = f32::from(bounds.origin.x) + pad;
+                                            let oy = f32::from(bounds.origin.y) + pad;
+                                            let w =
+                                                (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
+                                            let h = (f32::from(bounds.size.height) - pad * 2.0)
+                                                .max(1.0);
+
+                                            for i in 1..4 {
+                                                let frac = i as f32 * 0.25;
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ox + w * frac), px(oy)),
+                                                        size: size(px(1.0), px(h)),
+                                                    },
+                                                    Corners::default(),
+                                                    curve_grid,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ox), px(oy + h * frac)),
+                                                        size: size(px(w), px(1.0)),
+                                                    },
+                                                    Corners::default(),
+                                                    curve_grid,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+
+                                            for i in 0..24 {
+                                                let t = i as f32 / 23.0;
+                                                let dx = ox + t * w;
+                                                let dy = oy + (1.0 - t) * h;
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(dx - 0.75), px(dy - 0.75)),
+                                                        size: size(px(1.5), px(1.5)),
+                                                    },
+                                                    Corners::default(),
+                                                    curve_diag,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+
+                                            let samples = 64usize;
+                                            let mut prev_x = ox;
+                                            let mut prev_y = oy + (1.0 - grading.eval_curve(0.0)) * h;
+                                            for i in 1..=samples {
+                                                let t = i as f32 / samples as f32;
+                                                let cx_p = ox + t * w;
+                                                let cy_p = oy + (1.0 - grading.eval_curve(t)) * h;
+                                                let min_x = prev_x.min(cx_p);
+                                                let min_y = prev_y.min(cy_p);
+                                                let seg_w = (cx_p - prev_x).abs().max(2.2);
+                                                let seg_h = (cy_p - prev_y).abs().max(2.2);
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(
+                                                            px(min_x - 0.5),
+                                                            px(min_y - 0.5),
+                                                        ),
+                                                        size: size(px(seg_w), px(seg_h)),
+                                                    },
+                                                    Corners::all(px(1.0)),
+                                                    curve_accent,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                                prev_x = cx_p;
+                                                prev_y = cy_p;
+                                            }
+
+                                            let ys = grading.curve_ys();
+                                            for (i, &yv) in ys.iter().enumerate() {
+                                                let ax = ox + (i as f32 * 0.25) * w;
+                                                let ay = oy + (1.0 - yv) * h;
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ax - 3.5), px(ay - 3.5)),
+                                                        size: size(px(7.0), px(7.0)),
+                                                    },
+                                                    Corners::all(px(3.5)),
+                                                    curve_accent,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(ax - 1.5), px(ay - 1.5)),
+                                                        size: size(px(3.0), px(3.0)),
+                                                    },
+                                                    Corners::all(px(1.5)),
+                                                    curve_dot,
+                                                    Edges::default(),
+                                                    rgba(0x00000000),
+                                                    BorderStyle::Solid,
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        // 5 Curve Presets
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(crate::lut::CurvePreset::ALL.into_iter().map(|preset| {
+                                    let selected = grading.curve == preset.points();
+                                    div()
+                                        .id(("insp-curve-preset", preset as usize))
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .bg(if selected { active_bg } else { p.surface })
+                                        .border_1()
+                                        .border_color(if selected { p.accent } else { p.border })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.0))
+                                        .text_color(if selected { p.accent } else { p.text_muted })
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(if selected {
+                                                active_bg
+                                            } else {
+                                                p.surface_hover
+                                            })
+                                        })
+                                        .on_click(cx.listener(move |t, _, w, cx| {
+                                            cx.stop_propagation();
+                                            t.update_grading(
+                                                |g| g.curve = preset.points(),
+                                                w,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(preset.label())
+                                })),
+                        )
+                        // 5 Tone Curve Point Controls
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .children((0..5usize).map(|idx| {
+                                    let v = grading.curve[idx];
+                                    let id_prefix: &'static str = match idx {
+                                        0 => "insp-curve-0",
+                                        1 => "insp-curve-1",
+                                        2 => "insp-curve-2",
+                                        3 => "insp-curve-3",
+                                        _ => "insp-curve-4",
+                                    };
+                                    adjust_row(
+                                        id_prefix,
+                                        curve_labels[idx],
+                                        fmt_signed_i32(v),
+                                        v as f32 / 30.0,
+                                        true,
+                                        v != 0,
+                                        None,
+                                        p,
+                                        move |t, w, cx| {
+                                            t.update_grading(
+                                                |g| {
+                                                    g.curve[idx] =
+                                                        (g.curve[idx] - 3).clamp(-30, 30)
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        move |t, w, cx| {
+                                            t.update_grading(
+                                                |g| {
+                                                    g.curve[idx] =
+                                                        (g.curve[idx] + 3).clamp(-30, 30)
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                        move |t, norm, w, cx| {
+                                            let nv = (norm * 30.0).round().clamp(-30.0, 30.0) as i32;
+                                            t.update_grading(|g| g.curve[idx] = nv, w, cx);
+                                        },
+                                        move |t, w, cx| {
+                                            t.update_grading(|g| g.curve[idx] = 0, w, cx);
+                                        },
+                                        cx,
+                                    )
+                                })),
                         ),
                 ),
         )

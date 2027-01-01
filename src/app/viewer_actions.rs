@@ -1095,6 +1095,7 @@ impl LumeView {
         let Some(bytes) = src_img.as_bytes(0) else {
             return;
         };
+        let cleared_lut = self.active_lut.take().is_some();
         let prev_sharpness = self.color_grading.sharpness;
         let mut auto = crate::lut::estimate_auto_color(bytes, w, h);
         auto.sharpness = prev_sharpness;
@@ -1104,20 +1105,30 @@ impl LumeView {
         }
         self.lut_sub_tab = LutSubTab::Adjust;
         self.rebuild_diag_override(window, cx);
+        let lut_note_zh = if cleared_lut {
+            " · 已关闭 3D LUT"
+        } else {
+            ""
+        };
+        let lut_note_en = if cleared_lut {
+            " · 3D LUT cleared"
+        } else {
+            ""
+        };
         let msg = if auto.is_identity() {
-            tr(
-                "画面影调与白平衡已较为均衡",
-                "Tone & white balance are already well balanced",
-            )
-            .to_string()
+            if is_en() {
+                format!("Tone & white balance are already well balanced{lut_note_en}")
+            } else {
+                format!("画面影调与白平衡已较为均衡{lut_note_zh}")
+            }
         } else if is_en() {
             format!(
-                "Auto Color applied (Exp {:+.1} · Temp {:+} · Tint {:+} · Con {:+})",
+                "Auto Color applied (Exp {:+.1} · Temp {:+} · Tint {:+} · Con {:+}{lut_note_en})",
                 auto.exposure, auto.temperature, auto.tint, auto.contrast
             )
         } else {
             format!(
-                "一键自动调色完成（曝光 {:+.1} · 色温 {:+} · 色调 {:+} · 对比 {:+}）",
+                "一键自动调色完成（曝光 {:+.1} · 色温 {:+} · 色调 {:+} · 对比 {:+}{lut_note_zh}）",
                 auto.exposure, auto.temperature, auto.tint, auto.contrast
             )
         };
