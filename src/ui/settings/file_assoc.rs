@@ -30,9 +30,19 @@ pub(super) fn render_settings_tab_file_assoc(
     };
 
     let reg_status_badge = if registered {
-        settings_status_badge("已注册", p.success, p.success, p.accent_bg)
+        settings_status_badge(
+            tr("已注册", "Registered"),
+            p.success,
+            p.success,
+            p.accent_bg,
+        )
     } else {
-        settings_status_badge("未注册", p.text_dim, p.text_muted, p.surface)
+        settings_status_badge(
+            tr("未注册", "Not Registered"),
+            p.text_dim,
+            p.text_muted,
+            p.surface,
+        )
     };
 
     div()
@@ -41,19 +51,35 @@ pub(super) fn render_settings_tab_file_assoc(
         .gap(px(16.0))
         // Section 1: Instant Explorer Context Menu
         .child(settings_section(
-            "资源管理器右键菜单",
+            tr("资源管理器右键菜单", "Explorer Context Menu"),
             Some(
                 if ctx_menu {
-                    settings_status_badge("已启用", p.success, p.success, p.accent_bg)
+                    settings_status_badge(
+                        tr("已启用", "Enabled"),
+                        p.success,
+                        p.success,
+                        p.accent_bg,
+                    )
                 } else {
-                    settings_status_badge("未启用", p.text_dim, p.text_muted, p.surface)
+                    settings_status_badge(
+                        tr("未启用", "Disabled"),
+                        p.text_dim,
+                        p.text_muted,
+                        p.surface,
+                    )
                 }
                 .into_any_element(),
             ),
             div().flex().flex_col().child(settings_toggle_row(
                 "set-ctx-menu",
-                "添加右键「用 LumeView 查看 / 播放 / 浏览」",
-                "在图片、视频及文件夹右键菜单中添加快捷入口，一键即时生效",
+                tr(
+                    "添加右键「用 LumeView 查看 / 播放 / 浏览」",
+                    "Add \"Open / Play / Browse with LumeView\" context menu",
+                ),
+                tr(
+                    "在图片、视频及文件夹右键菜单中添加快捷入口，一键即时生效",
+                    "Add right-click entries for images, videos, and folders (takes effect instantly)",
+                ),
                 ctx_menu,
                 false,
                 p,
@@ -63,20 +89,24 @@ pub(super) fn render_settings_tab_file_assoc(
         ))
         // Section 2: Default App Registration (clean per-user HKCU)
         .child(settings_section(
-            "系统默认打开方式",
+            tr("系统默认打开方式", "Windows Default App Registration"),
             Some(reg_status_badge.into_any_element()),
             div()
                 .flex()
                 .flex_col()
                 .child(settings_control_row(
-                    "注册格式范围",
-                    format!("当前基础图片 {img_n} 项，范围越精简点选越快"),
+                    tr("注册格式范围", "Format Scope"),
+                    if is_en() {
+                        format!("{img_n} base image formats — smaller scope is faster to confirm")
+                    } else {
+                        format!("当前基础图片 {img_n} 项，范围越精简点选越快")
+                    },
                     false,
                     p,
                     settings_segment_group(p)
                         .child(settings_segment_item(
                             "set-assoc-core",
-                            "极速核心",
+                            tr("极速核心", "Core"),
                             scope == FileAssocScope::Core,
                             p,
                             cx.listener(|t, _, _, cx| {
@@ -85,7 +115,7 @@ pub(super) fn render_settings_tab_file_assoc(
                         ))
                         .child(settings_segment_item(
                             "set-assoc-compact",
-                            "常用精简",
+                            tr("常用精简", "Common"),
                             scope == FileAssocScope::Common,
                             p,
                             cx.listener(|t, _, _, cx| {
@@ -94,7 +124,7 @@ pub(super) fn render_settings_tab_file_assoc(
                         ))
                         .child(settings_segment_item(
                             "set-assoc-all",
-                            "全量",
+                            tr("全量", "Full"),
                             scope == FileAssocScope::Full,
                             p,
                             cx.listener(|t, _, _, cx| {
@@ -104,8 +134,15 @@ pub(super) fn render_settings_tab_file_assoc(
                 ))
                 .child(settings_toggle_row(
                     "set-assoc-raw",
-                    format!("包含相机 RAW（{raw_n} 项）"),
-                    "ARW / CR2 / CR3 / NEF / DNG 等主流相机原片",
+                    if is_en() {
+                        format!("Include Camera RAW ({raw_n} formats)")
+                    } else {
+                        format!("包含相机 RAW（{raw_n} 项）")
+                    },
+                    tr(
+                        "ARW / CR2 / CR3 / NEF / DNG 等主流相机原片",
+                        "ARW / CR2 / CR3 / NEF / DNG and major camera RAW formats",
+                    ),
                     inc_raw,
                     true,
                     p,
@@ -113,8 +150,15 @@ pub(super) fn render_settings_tab_file_assoc(
                 ))
                 .child(settings_toggle_row(
                     "set-assoc-vid",
-                    format!("包含视频格式（{vid_n} 项）"),
-                    "MP4 / MKV / MOV 等常用视频容器",
+                    if is_en() {
+                        format!("Include Video Formats ({vid_n} formats)")
+                    } else {
+                        format!("包含视频格式（{vid_n} 项）")
+                    },
+                    tr(
+                        "MP4 / MKV / MOV 等常用视频容器",
+                        "MP4 / MKV / MOV and common video containers",
+                    ),
                     inc_vid,
                     true,
                     p,
@@ -142,7 +186,9 @@ pub(super) fn render_settings_tab_file_assoc(
                                 .child(settings_btn(
                                     "set-reg-open",
                                     if busy {
-                                        "处理中…".to_string()
+                                        tr("处理中…", "Working…").to_string()
+                                    } else if is_en() {
+                                        format!("Register {reg_count} & Open Default Apps")
                                     } else {
                                         format!("注册 {reg_count} 项并打开默认应用")
                                     },
@@ -161,7 +207,7 @@ pub(super) fn render_settings_tab_file_assoc(
                                         .gap(px(6.0))
                                         .child(settings_btn(
                                             "set-open-only",
-                                            "打开系统设置",
+                                            tr("打开系统设置", "Open Windows Settings"),
                                             None,
                                             SettingsBtnStyle::Subtle,
                                             true,
@@ -173,7 +219,7 @@ pub(super) fn render_settings_tab_file_assoc(
                                         .when(registered, |el| {
                                             el.child(settings_btn(
                                                 "set-unreg",
-                                                "取消注册",
+                                                tr("取消注册", "Unregister"),
                                                 None,
                                                 SettingsBtnStyle::Danger,
                                                 !busy,
@@ -189,25 +235,38 @@ pub(super) fn render_settings_tab_file_assoc(
                             div()
                                 .text_xs()
                                 .text_color(p.text_dim)
-                                .child("受 Windows 11 限制，注册后需在弹出的系统设置页点选确认。"),
+                                .child(tr(
+                                    "受 Windows 11 限制，注册后需在弹出的系统设置页点选确认。",
+                                    "Due to Windows 11 policy, confirm defaults in the System Settings page after registering.",
+                                )),
                         ),
                 ),
             p,
         ))
         // Section 3: Live format ownership grid
         .child(settings_section(
-            format!("实时接管状态（{owned_statuses} / {total_statuses} 已设为默认）"),
+            if is_en() {
+                format!("Live Association Status ({owned_statuses} / {total_statuses} set as default)")
+            } else {
+                format!("实时接管状态（{owned_statuses} / {total_statuses} 已设为默认）")
+            },
             Some(
                 settings_btn(
                     "set-assoc-refresh",
-                    "刷新",
+                    tr("刷新", "Refresh"),
                     Some(icons::REFRESH),
                     SettingsBtnStyle::Subtle,
                     true,
                     p,
                     cx.listener(|t, _, _, cx| {
                         t.refresh_file_assoc_status(cx);
-                        t.show_toast("已刷新系统默认关联状态", cx);
+                        t.show_toast(
+                            tr(
+                                "已刷新系统默认关联状态",
+                                "Refreshed Windows file association status",
+                            ),
+                            cx,
+                        );
                     }),
                 )
                 .into_any_element(),
@@ -224,7 +283,10 @@ pub(super) fn render_settings_tab_file_assoc(
                             div()
                                 .text_xs()
                                 .text_color(p.text_dim)
-                                .child("正在后台检测系统默认关联状态…"),
+                                .child(tr(
+                                    "正在后台检测系统默认关联状态…",
+                                    "Probing Windows default app associations…",
+                                )),
                         )
                     },
                 )
@@ -284,7 +346,10 @@ pub(super) fn render_settings_tab_file_assoc(
                         div()
                             .text_xs()
                             .text_color(p.text_dim)
-                            .child("点击灰色后缀可跳转系统默认应用页确认。"),
+                            .child(tr(
+                                "点击灰色后缀可跳转系统默认应用页确认。",
+                                "Click any gray extension to open Windows Default Apps and assign it.",
+                            )),
                     )
                 }),
             p,

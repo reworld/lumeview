@@ -39,18 +39,18 @@ pub(super) fn render_video_controls(
     };
     let enhance_label = match &enhance_badge {
         Some(tag) if compact_mode => tag.clone(),
-        Some(tag) => format!("增强 · {tag}"),
-        None => "增强".to_string(),
+        Some(tag) => format!("{} · {tag}", tr("增强", "Enhance")),
+        None => tr("增强", "Enhance").to_string(),
     };
     let enhance_open = this.show_video_enhance_menu && player.is_mpv();
     let audio_label = if !has_audio {
-        "无音轨".to_string()
+        tr("无音轨", "No Audio").to_string()
     } else if !supports_audio {
-        "静音 (FF)".to_string()
+        tr("静音 (FF)", "Muted (FF)").to_string()
     } else if muted {
-        "静音".to_string()
+        tr("静音", "Muted").to_string()
     } else {
-        format!("音量 {volume}%")
+        format!("{} {volume}%", tr("音量", "Vol"))
     };
 
     div()
@@ -63,9 +63,9 @@ pub(super) fn render_video_controls(
         .child(if compact_mode {
             // Compact/phone RDP two-row layout so every core control stays reachable at 360px.
             let compact_audio = if !has_audio {
-                "无音轨".to_string()
+                tr("无音轨", "No Audio").to_string()
             } else if !supports_audio || muted {
-                "静音".to_string()
+                tr("静音", "Mute").to_string()
             } else {
                 format!("{volume}%")
             };
@@ -125,7 +125,7 @@ pub(super) fn render_video_controls(
                                     icons::STEP_PREV,
                                     icons::IconMotion::NudgeLeft,
                                     14.0,
-                                    "上一帧 ([)",
+                                    tr("上一帧 ([)", "Previous Frame ([)"),
                                     false,
                                     true,
                                     p,
@@ -148,9 +148,9 @@ pub(super) fn render_video_controls(
                                     },
                                     14.0,
                                     if is_playing {
-                                        "暂停 (Space)"
+                                        tr("暂停 (Space)", "Pause (Space)")
                                     } else {
-                                        "播放 (Space)"
+                                        tr("播放 (Space)", "Play (Space)")
                                     },
                                     is_playing,
                                     true,
@@ -165,7 +165,7 @@ pub(super) fn render_video_controls(
                                     icons::STEP_NEXT,
                                     icons::IconMotion::NudgeRight,
                                     14.0,
-                                    "下一帧 (])",
+                                    tr("下一帧 (])", "Next Frame (])"),
                                     false,
                                     true,
                                     p,
@@ -203,7 +203,7 @@ pub(super) fn render_video_controls(
                                 )
                                 .child(glass_pill_btn_accent(
                                     "vc-loop",
-                                    "循环",
+                                    tr("循环", "Loop"),
                                     looping,
                                     true,
                                     p,
@@ -248,9 +248,9 @@ pub(super) fn render_video_controls(
                                     el.child(glass_pill_btn_accent(
                                         "vc-get-mpv",
                                         if need_mpv {
-                                            "安装 mpv"
+                                            tr("安装 mpv", "Get mpv")
                                         } else {
-                                            "视频引擎"
+                                            tr("视频引擎", "Engine")
                                         },
                                         need_mpv,
                                         true,
@@ -284,7 +284,7 @@ pub(super) fn render_video_controls(
                     icons::STEP_PREV,
                     icons::IconMotion::NudgeLeft,
                     14.0,
-                    "上一帧 ([)",
+                    tr("上一帧 ([)", "Previous Frame ([)"),
                     false,
                     true,
                     p,
@@ -307,9 +307,9 @@ pub(super) fn render_video_controls(
                     },
                     14.0,
                     if is_playing {
-                        "暂停 (Space)"
+                        tr("暂停 (Space)", "Pause (Space)")
                     } else {
-                        "播放 (Space)"
+                        tr("播放 (Space)", "Play (Space)")
                     },
                     is_playing,
                     true,
@@ -324,7 +324,7 @@ pub(super) fn render_video_controls(
                     icons::STEP_NEXT,
                     icons::IconMotion::NudgeRight,
                     14.0,
-                    "下一帧 (])",
+                    tr("下一帧 (])", "Next Frame (])"),
                     false,
                     true,
                     p,
@@ -400,7 +400,7 @@ pub(super) fn render_video_controls(
                 )
                 .child(glass_pill_btn_accent(
                     "vc-loop",
-                    "循环",
+                    tr("循环", "Loop"),
                     looping,
                     true,
                     p,
@@ -483,9 +483,9 @@ pub(super) fn render_video_controls(
                     el.child(glass_pill_btn_accent(
                         "vc-get-mpv",
                         if need_mpv {
-                            "安装 libmpv"
+                            tr("安装 libmpv", "Install libmpv")
                         } else {
-                            "视频组件"
+                            tr("视频组件", "Video Deps")
                         },
                         need_mpv,
                         true,
@@ -561,7 +561,10 @@ pub(super) fn render_video_enhance_menu(
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child("视频增强（N 卡 / libmpv）"),
+                                .child(tr(
+                                    "视频增强（N 卡 / libmpv）",
+                                    "Video Enhancements (NVIDIA / libmpv)",
+                                )),
                         )
                         .child(
                             div()
@@ -588,8 +591,11 @@ pub(super) fn render_video_enhance_menu(
                         .flex_col()
                         .child(settings_toggle_row(
                             "ve-vsr",
-                            "RTX VSR 2× 超分",
-                            "D3D11VA 零拷贝 · 需 RTX 20+ 且在 NVIDIA App 开启",
+                            tr("RTX VSR 2× 超分", "RTX VSR 2× Super Res"),
+                            tr(
+                                "D3D11VA 零拷贝 · 需 RTX 20+ 且在 NVIDIA App 开启",
+                                "Zero-copy D3D11VA · Requires RTX 20+ & NVIDIA App",
+                            ),
                             vsr_on,
                             true,
                             p,
@@ -598,7 +604,10 @@ pub(super) fn render_video_enhance_menu(
                         .child(settings_toggle_row(
                             "ve-rtx-hdr",
                             "RTX Video HDR",
-                            "SDR→HDR10 · 仅 Windows HDR 开启时生效",
+                            tr(
+                                "SDR→HDR10 · 仅 Windows HDR 开启时生效",
+                                "SDR→HDR10 · Active only when Windows HDR is on",
+                            ),
                             rtx_hdr_on,
                             true,
                             p,
@@ -615,13 +624,16 @@ pub(super) fn render_video_enhance_menu(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_muted)
-                                .child("HDR 输出模式（target-colorspace-hint-mode）"),
+                                .child(tr(
+                                    "HDR 输出模式（target-colorspace-hint-mode）",
+                                    "HDR Output Mode (target-colorspace-hint-mode)",
+                                )),
                         )
                         .child(
                             settings_segment_group(p)
                                 .child(settings_segment_item(
                                     "ve-hdr-target",
-                                    "精准映射",
+                                    tr("精准映射", "Target"),
                                     hdr_hint_mode == VideoHdrHintMode::Target,
                                     p,
                                     cx.listener(|t, _, w, cx| {
@@ -630,7 +642,7 @@ pub(super) fn render_video_enhance_menu(
                                 ))
                                 .child(settings_segment_item(
                                     "ve-hdr-source",
-                                    "原片直出",
+                                    tr("原片直出", "Source"),
                                     hdr_hint_mode == VideoHdrHintMode::Source,
                                     p,
                                     cx.listener(|t, _, w, cx| {
@@ -649,13 +661,16 @@ pub(super) fn render_video_enhance_menu(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_muted)
-                                .child("补帧与平滑（开启后后续视频默认沿用）"),
+                                .child(tr(
+                                    "补帧与平滑（开启后后续视频默认沿用）",
+                                    "Frame Smoothing (persists for subsequent videos)",
+                                )),
                         )
                         .child(
                             settings_segment_group(p)
                                 .child(settings_segment_item(
                                     "ve-interp-off",
-                                    "关",
+                                    tr("关", "Off"),
                                     interp == VideoInterpMode::Off,
                                     p,
                                     cx.listener(|t, _, w, cx| {
@@ -664,7 +679,7 @@ pub(super) fn render_video_enhance_menu(
                                 ))
                                 .child(settings_segment_item(
                                     "ve-interp-res",
-                                    "平滑",
+                                    tr("平滑", "Smooth"),
                                     interp == VideoInterpMode::DisplayResample,
                                     p,
                                     cx.listener(|t, _, w, cx| {
@@ -677,7 +692,7 @@ pub(super) fn render_video_enhance_menu(
                                 ))
                                 .child(settings_segment_item(
                                     "ve-interp-mot",
-                                    "运动",
+                                    tr("运动", "Motion"),
                                     interp == VideoInterpMode::PlaceboMotion,
                                     p,
                                     cx.listener(|t, _, w, cx| {
@@ -690,12 +705,10 @@ pub(super) fn render_video_enhance_menu(
                                 )),
                         ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_dim)
-                        .child("三项均运行于 D3D11 管线，可同时开启且自动跟随屏幕刷新率。"),
-                )
+                .child(div().text_xs().text_color(p.text_dim).child(tr(
+                    "三项均运行于 D3D11 管线，可同时开启且自动跟随屏幕刷新率。",
+                    "All run on D3D11, can be combined, and adapt to display refresh rate.",
+                )))
                 .when(
                     this.active_video
                         .as_ref()
@@ -708,9 +721,9 @@ pub(super) fn render_video_enhance_menu(
                             .map(|v| v.ab_loop_state())
                             .unwrap_or((None, None));
                         let ab_label = match (ab_a, ab_b) {
-                            (None, _) => "A-B 循环",
-                            (Some(_), None) => "设 B 点",
-                            (Some(_), Some(_)) => "清 A-B",
+                            (None, _) => tr("A-B 循环", "A-B Loop"),
+                            (Some(_), None) => tr("设 B 点", "Set B"),
+                            (Some(_), Some(_)) => tr("清 A-B", "Clear A-B"),
                         };
                         el.child(div().w_full().h(px(1.0)).bg(p.border))
                             .child(
@@ -718,7 +731,7 @@ pub(super) fn render_video_enhance_menu(
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_muted)
-                                    .child("音轨 · 字幕 · 工具"),
+                                    .child(tr("音轨 · 字幕 · 工具", "Audio · Subtitles · Tools")),
                             )
                             .child(
                                 div()
@@ -728,7 +741,7 @@ pub(super) fn render_video_enhance_menu(
                                     .gap(px(6.0))
                                     .child(settings_segment_item(
                                         "ve-shot",
-                                        "无损截帧",
+                                        tr("无损截帧", "Screenshot"),
                                         false,
                                         p,
                                         cx.listener(|t, _, _, cx| {
@@ -745,7 +758,7 @@ pub(super) fn render_video_enhance_menu(
                                     ))
                                     .child(settings_segment_item(
                                         "ve-sub-add",
-                                        "外挂字幕…",
+                                        tr("外挂字幕…", "Load Sub…"),
                                         false,
                                         p,
                                         cx.listener(|t, _, w, cx| {
@@ -788,7 +801,12 @@ pub(super) fn render_video_enhance_menu(
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.0))
-                                        .child(div().text_xs().text_color(p.text_dim).child("音轨"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_dim)
+                                                .child(crate::i18n::tr("音轨", "Audio Tracks")),
+                                        )
                                         .child(row),
                                 )
                             })
@@ -816,7 +834,7 @@ pub(super) fn render_video_enhance_menu(
                                             .on_click(cx.listener(|t, _, _, cx| {
                                                 t.video_set_sub_track(None, cx);
                                             }))
-                                            .child("关闭"),
+                                            .child(crate::i18n::tr("关闭", "Off")),
                                     );
                                 for tr in sub_tracks {
                                     let sid = tr.id;
@@ -850,7 +868,12 @@ pub(super) fn render_video_enhance_menu(
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.0))
-                                        .child(div().text_xs().text_color(p.text_dim).child("字幕"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_dim)
+                                                .child(crate::i18n::tr("字幕", "Subtitles")),
+                                        )
                                         .child(row),
                                 )
                             })

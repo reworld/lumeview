@@ -11,7 +11,7 @@ pub(super) fn render_quick_archive_overlay(
     let cur_name = this
         .current_entry()
         .map(|e| e.name.clone())
-        .unwrap_or_else(|| "未选中文件".to_string());
+        .unwrap_or_else(|| tr("未选中文件", "No file selected").to_string());
 
     div()
         .id("quick-archive-backdrop")
@@ -63,14 +63,16 @@ pub(super) fn render_quick_archive_overlay(
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text)
-                                        .child("快捷归档面板 (按 1–9 瞬间归档)"),
+                                        .child(tr(
+                                            "快捷归档面板 (按 1–9 瞬间归档)",
+                                            "Quick Archive (Press 1–9)",
+                                        )),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_dim)
-                                        .child(format!("当前文件：{cur_name}")),
-                                ),
+                                .child(div().text_xs().text_color(p.text_dim).child(if is_en() {
+                                    format!("Current file: {cur_name}")
+                                } else {
+                                    format!("当前文件：{cur_name}")
+                                })),
                         )
                         .child(
                             div()
@@ -86,7 +88,7 @@ pub(super) fn render_quick_archive_overlay(
                                     t.show_quick_archive = false;
                                     cx.notify();
                                 }))
-                                .child("关闭 (Esc)"),
+                                .child(tr("关闭 (Esc)", "Close (Esc)")),
                         ),
                 )
                 .child(
@@ -104,7 +106,7 @@ pub(super) fn render_quick_archive_overlay(
                                 .gap(px(6.0))
                                 .child(filter_chip(
                                     "qa-mode-copy",
-                                    "复制模式",
+                                    tr("复制模式", "Copy Mode"),
                                     !move_mode,
                                     p,
                                     cx.listener(|t, _, _, cx| {
@@ -115,7 +117,7 @@ pub(super) fn render_quick_archive_overlay(
                                 ))
                                 .child(filter_chip(
                                     "qa-mode-move",
-                                    "移动模式",
+                                    tr("移动模式", "Move Mode"),
                                     move_mode,
                                     p,
                                     cx.listener(|t, _, _, cx| {
@@ -134,9 +136,9 @@ pub(super) fn render_quick_archive_overlay(
                                     p.text_dim
                                 })
                                 .child(if pair_raw {
-                                    "Tab 切模式 · 已联动同名 RAW"
+                                    tr("Tab 切模式 · 已联动同名 RAW", "Tab to switch · RAW paired")
                                 } else {
-                                    "Tab 切模式"
+                                    tr("Tab 切模式", "Tab to switch")
                                 }),
                         ),
                 )
@@ -218,7 +220,11 @@ pub(super) fn render_quick_archive_overlay(
                                                     (Some(sn), Some(full)) => {
                                                         format!("{sn}  ({full})")
                                                     }
-                                                    _ => "点击绑定目标文件夹…".to_string(),
+                                                    _ => tr(
+                                                        "点击绑定目标文件夹…",
+                                                        "Click to bind destination folder…",
+                                                    )
+                                                    .to_string(),
                                                 }),
                                         ),
                                 )
@@ -244,7 +250,7 @@ pub(super) fn render_quick_archive_overlay(
                                                         cx.stop_propagation();
                                                         t.quick_archive_bind_slot(slot, w, cx);
                                                     }))
-                                                    .child("更改"),
+                                                    .child(tr("更改", "Change")),
                                             )
                                             .child(
                                                 div()
@@ -319,7 +325,7 @@ pub(super) fn render_rename_overlay(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .child("重命名文件 (F2)"),
+                        .child(tr("重命名文件 (F2)", "Rename File (F2)")),
                 )
                 .child(
                     div()
@@ -342,9 +348,15 @@ pub(super) fn render_rename_overlay(
                         .child(div().text_sm().text_color(p.text_dim).child(ext_suffix)),
                 )
                 .child(div().text_xs().text_color(p.text_muted).child(if has_raw {
-                    "直接键入或 Ctrl+V 粘贴新名称，Enter 确认（将同步重命名同名 RAW），Esc 取消"
+                    tr(
+                        "直接键入或 Ctrl+V 粘贴新名称，Enter 确认（将同步重命名同名 RAW），Esc 取消",
+                        "Type or paste (Ctrl+V) a new name, Enter to confirm (paired RAW renamed too), Esc to cancel",
+                    )
                 } else {
-                    "直接键入或 Ctrl+V 粘贴新名称，Enter 确认，Esc 取消"
+                    tr(
+                        "直接键入或 Ctrl+V 粘贴新名称，Enter 确认，Esc 取消",
+                        "Type or paste (Ctrl+V) a new name, Enter to confirm, Esc to cancel",
+                    )
                 }))
                 .child(
                     div()
@@ -364,7 +376,7 @@ pub(super) fn render_rename_overlay(
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
                                 .on_click(cx.listener(|t, _, _, cx| t.cancel_rename(cx)))
-                                .child("取消"),
+                                .child(tr("取消", "Cancel")),
                         )
                         .child(
                             div()
@@ -378,7 +390,7 @@ pub(super) fn render_rename_overlay(
                                 .text_color(p.accent_text)
                                 .cursor_pointer()
                                 .on_click(cx.listener(|t, _, w, cx| t.commit_rename(w, cx)))
-                                .child("确认重命名"),
+                                .child(tr("确认重命名", "Rename")),
                         ),
                 ),
         )
@@ -431,7 +443,10 @@ pub(super) fn render_color_picker_hud(
         div()
             .text_xs()
             .text_color(p.text_muted)
-            .child("移动鼠标到像素上取色，左键复制 HEX，Esc 退出")
+            .child(tr(
+                "移动鼠标到像素上取色，左键复制 HEX，Esc 退出",
+                "Hover over pixels to sample color, click to copy HEX, Esc to exit",
+            ))
             .into_any_element()
     };
 
@@ -499,13 +514,24 @@ pub(super) fn render_help_overlay(
     let k = |action: AppAction| effective_chord(action, &this.config.keybindings).format_label();
     let shortcuts: Vec<(String, String)> = vec![
         (
-            "← / → / A / D / Shift+滚轮".into(),
-            "上一项 / 下一项（对比模式下平移）".into(),
+            tr("← / → / A / D / Shift+滚轮", "← / → / A / D / Shift+Wheel").into(),
+            tr(
+                "上一项 / 下一项（对比模式下平移）",
+                "Previous / Next (pans in Compare mode)",
+            )
+            .into(),
         ),
-        ("Home / End".into(), "跳到首项 / 末项".into()),
         (
-            "滚轮 / + / - / 双击左键".into(),
-            "鼠标锚定缩放 / 适应↔1:1".into(),
+            "Home / End".into(),
+            tr("跳到首项 / 末项", "Jump to first / last").into(),
+        ),
+        (
+            tr("滚轮 / + / - / 双击左键", "Wheel / + / - / Double-click").into(),
+            tr(
+                "鼠标锚定缩放 / 适应↔1:1",
+                "Cursor-anchored zoom / Fit ↔ 1:1",
+            )
+            .into(),
         ),
         (
             format!(
@@ -516,7 +542,11 @@ pub(super) fn render_help_overlay(
                 k(AppAction::ZoomFitWidth),
                 k(AppAction::ToggleLockZoom)
             ),
-            "适应 / 100% / 适应窗 / 适宽 / 锁缩放".into(),
+            tr(
+                "适应 / 100% / 适应窗 / 适宽 / 锁缩放",
+                "Auto Fit / 100% / Fit Window / Fit Width / Lock Zoom",
+            )
+            .into(),
         ),
         (
             format!(
@@ -524,11 +554,11 @@ pub(super) fn render_help_overlay(
                 k(AppAction::RotateCw),
                 k(AppAction::RotateCcw)
             ),
-            "顺时针 / 逆时针旋转 90°".into(),
+            tr("顺时针 / 逆时针旋转 90°", "Rotate 90° CW / CCW").into(),
         ),
         (
             format!("{} / {}", k(AppAction::FlipH), k(AppAction::FlipV)),
-            "水平 / 垂直翻转".into(),
+            tr("水平 / 垂直翻转", "Flip horizontal / vertical").into(),
         ),
         (
             format!(
@@ -537,15 +567,27 @@ pub(super) fn render_help_overlay(
                 k(AppAction::StepFramePrev),
                 k(AppAction::StepFrameNext)
             ),
-            "播放暂停 / 上一帧 / 下一帧（动图/视频/对比）".into(),
+            tr(
+                "播放暂停 / 上一帧 / 下一帧（动图/视频/对比）",
+                "Play/Pause / Prev Frame / Next Frame (GIF/Video/Compare)",
+            )
+            .into(),
         ),
         (
             "Shift+← / Shift+→".into(),
-            "视频或对比统一快退 / 快进 5 秒".into(),
+            tr(
+                "视频或对比统一快退 / 快进 5 秒",
+                "Seek backward / forward 5s (video & compare)",
+            )
+            .into(),
         ),
         (
             "Ctrl+↑ / Ctrl+↓".into(),
-            "单视频倍速加 / 减（0.5x–2x）".into(),
+            tr(
+                "单视频倍速加 / 减（0.5x–2x）",
+                "Increase / decrease playback speed (0.5x–2x)",
+            )
+            .into(),
         ),
         (
             format!(
@@ -553,7 +595,11 @@ pub(super) fn render_help_overlay(
                 k(AppAction::VideoScreenshot),
                 k(AppAction::VideoAbLoop)
             ),
-            "视频无损截帧 / A-B 循环（设 A → 设 B → 清除）".into(),
+            tr(
+                "视频无损截帧 / A-B 循环（设 A → 设 B → 清除）",
+                "Lossless screenshot / A-B loop (Set A → Set B → Clear)",
+            )
+            .into(),
         ),
         (
             format!(
@@ -561,11 +607,15 @@ pub(super) fn render_help_overlay(
                 k(AppAction::VideoToggleLoop),
                 k(AppAction::VideoToggleMute)
             ),
-            "循环开关 / 静音切换".into(),
+            tr("循环开关 / 静音切换", "Toggle loop / Toggle mute").into(),
         ),
         (
             k(AppAction::ToggleCompareMode),
-            "进入 / 退出对比模式（开启后缩略图显示 +）".into(),
+            tr(
+                "进入 / 退出对比模式（开启后缩略图显示 +）",
+                "Enter / exit Compare mode (shows + on thumbnails)",
+            )
+            .into(),
         ),
         (
             format!(
@@ -574,7 +624,11 @@ pub(super) fn render_help_overlay(
                 k(AppAction::ToggleReadingDirection),
                 k(AppAction::ToggleReaderCoverSingle)
             ),
-            "循环阅读模式（双页/卷轴/条漫/网格）/ LTR⇄RTL / 封面单页".into(),
+            tr(
+                "循环阅读模式（双页/卷轴/条漫/网格）/ LTR⇄RTL / 封面单页",
+                "Cycle reading mode (2-Page/Scroll/Webtoon/Grid) / LTR⇄RTL / Single cover",
+            )
+            .into(),
         ),
         (
             format!(
@@ -582,15 +636,31 @@ pub(super) fn render_help_overlay(
                 k(AppAction::ToggleFavoriteCurrent),
                 k(AppAction::ExportFavorites)
             ),
-            "收藏当前项 / 一键导出当前目录收藏（联动同名 RAW）".into(),
+            tr(
+                "收藏当前项 / 一键导出当前目录收藏（联动同名 RAW）",
+                "Favorite current / Export folder favorites (with paired RAW)",
+            )
+            .into(),
         ),
         (
-            format!("{}（1–9 / Tab）", k(AppAction::ToggleQuickArchive)),
-            "快捷归档面板：按 1–9 瞬间复制或移动至预设目录".into(),
+            if is_en() {
+                format!("{} (1–9 / Tab)", k(AppAction::ToggleQuickArchive))
+            } else {
+                format!("{}（1–9 / Tab）", k(AppAction::ToggleQuickArchive))
+            },
+            tr(
+                "快捷归档面板：按 1–9 瞬间复制或移动至预设目录",
+                "Quick Archive: press 1–9 to copy/move to preset folders",
+            )
+            .into(),
         ),
         (
             k(AppAction::RenameCurrent),
-            "重命名当前文件（开启联动时同步重命名同名 RAW）".into(),
+            tr(
+                "重命名当前文件（开启联动时同步重命名同名 RAW）",
+                "Rename current file (renames paired RAW when enabled)",
+            )
+            .into(),
         ),
         (
             format!(
@@ -598,22 +668,45 @@ pub(super) fn render_help_overlay(
                 k(AppAction::CompareToggleCurrent),
                 k(AppAction::CompareClearSelection)
             ),
-            "加入或移出当前项 / 清空对比选区".into(),
+            tr(
+                "加入或移出当前项 / 清空对比选区",
+                "Add/remove current in Compare / Clear Compare selection",
+            )
+            .into(),
         ),
         (
-            format!(
-                "{} / 缩略图 Ctrl/Shift+点击",
-                k(AppAction::SelectAllGallery)
-            ),
-            "全选 / 多选与范围选择".into(),
+            if is_en() {
+                format!(
+                    "{} / Ctrl/Shift+Click thumbnail",
+                    k(AppAction::SelectAllGallery)
+                )
+            } else {
+                format!(
+                    "{} / 缩略图 Ctrl/Shift+点击",
+                    k(AppAction::SelectAllGallery)
+                )
+            },
+            tr("全选 / 多选与范围选择", "Select all / Multi-select & range").into(),
         ),
         (
-            "N / Tab（对比模式）".into(),
-            "布局循环 / 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图".into(),
+            tr("N / Tab（对比模式）", "N / Tab (Compare)").into(),
+            tr(
+                "布局循环 / 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图",
+                "Cycle layout / Full ↔ Sync ↔ Swipe ↔ Overlay",
+            )
+            .into(),
         ),
         (
-            "WASD / 方向键 / 0（对比模式）".into(),
-            "上下左右平移 / 重置对比视角".into(),
+            tr(
+                "WASD / 方向键 / 0（对比模式）",
+                "WASD / Arrows / 0 (Compare)",
+            )
+            .into(),
+            tr(
+                "上下左右平移 / 重置对比视角",
+                "Pan view / Reset Compare view",
+            )
+            .into(),
         ),
         (
             format!(
@@ -623,11 +716,15 @@ pub(super) fn render_help_overlay(
                 k(AppAction::ToggleColorPicker),
                 k(AppAction::ToggleSlideshow)
             ),
-            "棋盘格 / 灰度 / 取色器 / 幻灯片".into(),
+            tr(
+                "棋盘格 / 灰度 / 取色器 / 幻灯片",
+                "Checkerboard / Grayscale / Color Picker / Slideshow",
+            )
+            .into(),
         ),
         (
             k(AppAction::ToggleMinimalMode),
-            "极简模式 ↔ 专业模式".into(),
+            tr("极简模式 ↔ 专业模式", "Minimal mode ↔ Pro mode").into(),
         ),
         (
             format!(
@@ -637,7 +734,11 @@ pub(super) fn render_help_overlay(
                 k(AppAction::ToggleInspector),
                 k(AppAction::ToggleCleanMode)
             ),
-            "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏".into(),
+            tr(
+                "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏",
+                "Thumbnails / Folder Tree / Inspector / Clean Mode / Fullscreen",
+            )
+            .into(),
         ),
         (
             format!(
@@ -646,11 +747,19 @@ pub(super) fn render_help_overlay(
                 k(AppAction::OpenFolder),
                 k(AppAction::SaveAs)
             ),
-            "打开文件 / 打开文件夹 / 另存为".into(),
+            tr(
+                "打开文件 / 打开文件夹 / 另存为",
+                "Open File / Open Folder / Save As",
+            )
+            .into(),
         ),
         (
             k(AppAction::OpenWith),
-            "唤起系统「打开方式」选择其他软件打开".into(),
+            tr(
+                "唤起系统「打开方式」选择其他软件打开",
+                "Open Windows \"Open With\" dialog",
+            )
+            .into(),
         ),
         (
             format!(
@@ -659,11 +768,19 @@ pub(super) fn render_help_overlay(
                 k(AppAction::CopyPath),
                 k(AppAction::RevealInExplorer)
             ),
-            "复制图片 / 复制路径 / 资源管理器定位".into(),
+            tr(
+                "复制图片 / 复制路径 / 资源管理器定位",
+                "Copy Image / Copy Path / Reveal in Explorer",
+            )
+            .into(),
         ),
         (
-            "画布右键菜单".into(),
-            "精简高频操作 + 右侧二级菜单「视图与工具」（诊断开关在信息面板直方图旁）".into(),
+            tr("画布右键菜单", "Canvas Context Menu").into(),
+            tr(
+                "精简高频操作 + 右侧二级菜单「视图与工具」（诊断开关在信息面板直方图旁）",
+                "Frequent actions + View & Tools submenu (diagnostics live next to Histogram)",
+            )
+            .into(),
         ),
         (
             format!(
@@ -671,7 +788,11 @@ pub(super) fn render_help_overlay(
                 k(AppAction::DeleteToTrash),
                 k(AppAction::RefreshDir)
             ),
-            "移至回收站 / 刷新 / 帮助（可在「设置 → 快捷键」自定义）".into(),
+            tr(
+                "移至回收站 / 刷新 / 帮助（可在「设置 → 快捷键」自定义）",
+                "Move to Trash / Refresh / Help (customizable in Settings → Shortcuts)",
+            )
+            .into(),
         ),
     ];
 
@@ -720,7 +841,7 @@ pub(super) fn render_help_overlay(
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child("LumeView 快捷键一览"),
+                                .child(tr("LumeView 快捷键一览", "LumeView Keyboard Shortcuts")),
                         )
                         .child(
                             div()
@@ -733,14 +854,14 @@ pub(super) fn render_help_overlay(
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_dim)
-                                        .child("F1 / ? / Esc 关闭"),
+                                        .child(tr("F1 / ? / Esc 关闭", "F1 / ? / Esc to close")),
                                 )
                                 .child(glass_icon_btn(
                                     "help-close-btn",
                                     icons::WIN_CLOSE,
                                     icons::IconMotion::CloseTwist,
                                     13.0,
-                                    "关闭 (Esc)",
+                                    tr("关闭 (Esc)", "Close (Esc)"),
                                     false,
                                     true,
                                     p,
@@ -899,7 +1020,7 @@ pub(super) fn render_context_menu(
                 .when(!is_active, |el| {
                     el.child(item(
                         "ctx-t-view",
-                        "查看此项".into(),
+                        tr("查看此项", "View Item").into(),
                         "",
                         false,
                         false,
@@ -914,7 +1035,7 @@ pub(super) fn render_context_menu(
                 })
                 .child(item(
                     "ctx-t-open-with",
-                    "打开方式…".into(),
+                    tr("打开方式…", "Open With…").into(),
                     "",
                     false,
                     false,
@@ -925,7 +1046,7 @@ pub(super) fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-t-reveal",
-                    "资源管理器定位".into(),
+                    tr("资源管理器定位", "Reveal in Explorer").into(),
                     "",
                     false,
                     false,
@@ -938,9 +1059,9 @@ pub(super) fn render_context_menu(
                 .child(item(
                     "ctx-t-fav",
                     if is_fav {
-                        "★ 取消收藏".into()
+                        tr("★ 取消收藏", "★ Unfavorite").into()
                     } else {
-                        "☆ 加入收藏".into()
+                        tr("☆ 加入收藏", "☆ Favorite").into()
                     },
                     "",
                     false,
@@ -953,9 +1074,9 @@ pub(super) fn render_context_menu(
                 .child(item(
                     "ctx-t-cmp",
                     if in_cmp {
-                        "移出对比选区".into()
+                        tr("移出对比选区", "Remove from Compare").into()
                     } else {
-                        "加入对比选区".into()
+                        tr("加入对比选区", "Add to Compare").into()
                     },
                     "",
                     false,
@@ -967,7 +1088,7 @@ pub(super) fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-t-copy-path",
-                    "复制文件路径".into(),
+                    tr("复制文件路径", "Copy File Path").into(),
                     "",
                     false,
                     false,
@@ -979,7 +1100,7 @@ pub(super) fn render_context_menu(
                 .child(divider())
                 .child(item(
                     "ctx-t-del",
-                    "移至回收站".into(),
+                    tr("移至回收站", "Move to Trash").into(),
                     "",
                     true,
                     false,
@@ -1000,11 +1121,12 @@ pub(super) fn render_context_menu(
     let is_video = this.is_active_video();
     let has_entry = this.current_entry().is_some();
     let checker_lbl = format!(
-        "透明背景 · {}",
+        "{} · {}",
+        tr("透明背景", "Transparency"),
         match this.config.checker {
-            CheckerMode::None => "无",
-            CheckerMode::Dark => "深色",
-            CheckerMode::Light => "浅色",
+            CheckerMode::None => tr("无", "None"),
+            CheckerMode::Dark => tr("深色", "Dark"),
+            CheckerMode::Light => tr("浅色", "Light"),
         }
     );
     let main_est_h: f32 = if is_video { 386.0 } else { 378.0 };
@@ -1040,9 +1162,9 @@ pub(super) fn render_context_menu(
         .child(item(
             "ctx-toggle-mode",
             if this.minimal_mode {
-                "切换到专业模式".into()
+                tr("切换到专业模式", "Switch to Pro Mode").into()
             } else {
-                "切换到极简模式".into()
+                tr("切换到极简模式", "Switch to Minimal Mode").into()
             },
             "E",
             false,
@@ -1056,7 +1178,7 @@ pub(super) fn render_context_menu(
             el.child(divider())
                 .child(item(
                     "ctx-open-with",
-                    "打开方式…".into(),
+                    tr("打开方式…", "Open With…").into(),
                     "Ctrl+Alt+O",
                     false,
                     false,
@@ -1067,7 +1189,7 @@ pub(super) fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-reveal",
-                    "资源管理器定位".into(),
+                    tr("资源管理器定位", "Reveal in Explorer").into(),
                     "Ctrl+E",
                     false,
                     false,
@@ -1081,9 +1203,9 @@ pub(super) fn render_context_menu(
         .child(item(
             "ctx-fav",
             if is_fav {
-                "★ 取消收藏".into()
+                tr("★ 取消收藏", "★ Unfavorite").into()
             } else {
-                "☆ 加入收藏".into()
+                tr("☆ 加入收藏", "☆ Favorite").into()
             },
             "Q",
             false,
@@ -1096,9 +1218,9 @@ pub(super) fn render_context_menu(
         .child(item(
             "ctx-cmp-add",
             if in_cmp {
-                "移出对比选区".into()
+                tr("移出对比选区", "Remove from Compare").into()
             } else {
-                "加入对比选区".into()
+                tr("加入对比选区", "Add to Compare").into()
             },
             "X",
             false,
@@ -1110,7 +1232,7 @@ pub(super) fn render_context_menu(
         ))
         .child(item(
             "ctx-cmp-mode",
-            "开启对比模式".into(),
+            tr("开启对比模式", "Enter Compare Mode").into(),
             "C",
             false,
             false,
@@ -1123,7 +1245,7 @@ pub(super) fn render_context_menu(
         .when(!is_video, |el| {
             el.child(item(
                 "ctx-copy-img",
-                "复制图片".into(),
+                tr("复制图片", "Copy Image").into(),
                 "Ctrl+C",
                 false,
                 false,
@@ -1134,7 +1256,7 @@ pub(super) fn render_context_menu(
             ))
             .child(item(
                 "ctx-save",
-                "另存为…".into(),
+                tr("另存为…", "Save As…").into(),
                 "Ctrl+S",
                 false,
                 false,
@@ -1148,7 +1270,7 @@ pub(super) fn render_context_menu(
             let is_mpv = this.is_active_mpv();
             el.child(item(
                 "ctx-vid-shot",
-                "无损截帧".into(),
+                tr("无损截帧", "Lossless Screenshot").into(),
                 "Ctrl+Alt+S",
                 false,
                 false,
@@ -1160,7 +1282,7 @@ pub(super) fn render_context_menu(
             .when(is_mpv, |el| {
                 el.child(item(
                     "ctx-vid-ab",
-                    "A-B 循环".into(),
+                    tr("A-B 循环", "A-B Loop").into(),
                     "Ctrl+L",
                     false,
                     this.active_video
@@ -1173,7 +1295,7 @@ pub(super) fn render_context_menu(
                 ))
                 .child(item(
                     "ctx-vid-sub",
-                    "加载外挂字幕…".into(),
+                    tr("加载外挂字幕…", "Load Subtitle…").into(),
                     "",
                     false,
                     false,
@@ -1186,7 +1308,7 @@ pub(super) fn render_context_menu(
         })
         .child(item(
             "ctx-copy-path",
-            "复制文件路径".into(),
+            tr("复制文件路径", "Copy File Path").into(),
             "Ctrl+Shift+C",
             false,
             false,
@@ -1197,7 +1319,7 @@ pub(super) fn render_context_menu(
         ))
         .child(item(
             "ctx-rename",
-            "重命名文件".into(),
+            tr("重命名文件", "Rename File").into(),
             "F2",
             false,
             false,
@@ -1241,7 +1363,7 @@ pub(super) fn render_context_menu(
                     cx.stop_propagation();
                     t.toggle_ctx_menu_expanded(cx);
                 }))
-                .child("视图与工具")
+                .child(tr("视图与工具", "View & Tools"))
                 .child(icons::icon(
                     if open_left {
                         icons::CHEVRON_LEFT
@@ -1259,7 +1381,7 @@ pub(super) fn render_context_menu(
         .child(divider())
         .child(item(
             "ctx-del",
-            "移至回收站".into(),
+            tr("移至回收站", "Move to Trash").into(),
             "Del",
             true,
             false,
@@ -1289,7 +1411,7 @@ pub(super) fn render_context_menu(
         .when(!is_video, |el| {
             el.child(item(
                 "ctx-rot",
-                "顺时针旋转 90°".into(),
+                tr("顺时针旋转 90°", "Rotate 90° CW").into(),
                 "R",
                 false,
                 false,
@@ -1300,7 +1422,7 @@ pub(super) fn render_context_menu(
             ))
             .child(item(
                 "ctx-rot-ccw",
-                "逆时针旋转 90°".into(),
+                tr("逆时针旋转 90°", "Rotate 90° CCW").into(),
                 "L",
                 false,
                 false,
@@ -1311,7 +1433,7 @@ pub(super) fn render_context_menu(
             ))
             .child(item(
                 "ctx-fliph",
-                "水平翻转".into(),
+                tr("水平翻转", "Flip Horizontal").into(),
                 "Shift+H",
                 false,
                 this.transform.flip_h,
@@ -1322,7 +1444,7 @@ pub(super) fn render_context_menu(
             ))
             .child(item(
                 "ctx-flipv",
-                "垂直翻转".into(),
+                tr("垂直翻转", "Flip Vertical").into(),
                 "Shift+V",
                 false,
                 this.transform.flip_v,
@@ -1346,7 +1468,7 @@ pub(super) fn render_context_menu(
         ))
         .child(item(
             "ctx-gray",
-            "灰度预览".into(),
+            tr("灰度预览", "Grayscale").into(),
             "G",
             false,
             this.grayscale,
@@ -1358,7 +1480,7 @@ pub(super) fn render_context_menu(
         .when(!is_video, |el| {
             el.child(item(
                 "ctx-pick",
-                "取色器".into(),
+                tr("取色器", "Color Picker").into(),
                 "K",
                 false,
                 this.color_picker_active,
@@ -1370,7 +1492,7 @@ pub(super) fn render_context_menu(
         })
         .child(item(
             "ctx-zlock",
-            "锁定缩放".into(),
+            tr("锁定缩放", "Lock Zoom").into(),
             "Z",
             false,
             this.config.lock_zoom,
@@ -1381,7 +1503,7 @@ pub(super) fn render_context_menu(
         ))
         .child(item(
             "ctx-slide",
-            "幻灯片".into(),
+            tr("幻灯片", "Slideshow").into(),
             "S",
             false,
             this.slideshow_active,
@@ -1393,7 +1515,7 @@ pub(super) fn render_context_menu(
         .child(divider())
         .child(item(
             "ctx-arch",
-            "快捷归档 (1–9)".into(),
+            tr("快捷归档 (1–9)", "Quick Archive (1–9)").into(),
             "V",
             false,
             false,
@@ -1404,7 +1526,7 @@ pub(super) fn render_context_menu(
         ))
         .child(item(
             "ctx-refresh",
-            "刷新目录".into(),
+            tr("刷新目录", "Refresh Folder").into(),
             "F5",
             false,
             false,

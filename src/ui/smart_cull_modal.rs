@@ -32,18 +32,37 @@ pub(super) fn render_smart_cull_overlay(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .child("聪明选图 · 连拍分组与相似图筛选"),
+                        .child(tr(
+                            "聪明选图 · 连拍分组与相似图筛选",
+                            "Smart Cull · Burst Grouping & Duplicate Finder",
+                        )),
                 )
                 .child(div().text_xs().text_color(p.text_dim).child(if busy {
-                    format!("正在分析 EXIF 连拍、dHash 相似度与清晰度… ({done}/{total})")
+                    if is_en() {
+                        format!("Analyzing EXIF bursts, dHash similarity & sharpness… ({done}/{total})")
+                    } else {
+                        format!("正在分析 EXIF 连拍、dHash 相似度与清晰度… ({done}/{total})")
+                    }
                 } else if let Some(r) = report {
-                    format!(
-                        "已扫描 {} 张图片 · 检出 {} 组连拍/相似图（金色标记为组内最清晰）",
-                        r.scanned_count,
-                        r.groups.len()
-                    )
+                    if is_en() {
+                        format!(
+                            "Scanned {} photos · Found {} burst/similar group(s) (gold = sharpest)",
+                            r.scanned_count,
+                            r.groups.len()
+                        )
+                    } else {
+                        format!(
+                            "已扫描 {} 张图片 · 检出 {} 组连拍/相似图（金色标记为组内最清晰）",
+                            r.scanned_count,
+                            r.groups.len()
+                        )
+                    }
                 } else {
-                    "基于 EXIF 间隔 + 纯 Rust 感知哈希 + 清晰度粗评，快速挑出最佳一张".to_string()
+                    tr(
+                        "基于 EXIF 间隔 + 纯 Rust 感知哈希 + 清晰度粗评，快速挑出最佳一张",
+                        "Uses EXIF burst timing, perceptual dHash, and Laplacian sharpness to pick the best shot",
+                    )
+                    .to_string()
                 })),
         )
         .child(
@@ -72,7 +91,7 @@ pub(super) fn render_smart_cull_overlay(
                             .on_click(cx.listener(|t, _, _, cx| {
                                 t.smart_cull_favorite_all_best(cx);
                             }))
-                            .child("★ 收藏全部最佳"),
+                            .child(tr("★ 收藏全部最佳", "★ Favorite All Best")),
                     )
                 })
                 .when(!busy, |el| {
@@ -95,7 +114,7 @@ pub(super) fn render_smart_cull_overlay(
                             .on_click(cx.listener(|t, _, _, cx| {
                                 t.start_smart_cull_scan(cx);
                             }))
-                            .child("重扫"),
+                            .child(tr("重扫", "Rescan")),
                     )
                 })
                 .child(glass_icon_btn(
@@ -103,7 +122,7 @@ pub(super) fn render_smart_cull_overlay(
                     icons::WIN_CLOSE,
                     icons::IconMotion::CloseTwist,
                     13.0,
-                    "关闭 (Esc)",
+                    tr("关闭 (Esc)", "Close (Esc)"),
                     false,
                     true,
                     p,
@@ -146,10 +165,11 @@ pub(super) fn render_smart_cull_overlay(
                             .bg(p.accent),
                     ),
             )
-            .child(div().text_xs().text_color(p.text_muted).child(format!(
-                "已完成 {done} / {total} 张（{:.0}%）",
-                ratio * 100.0
-            )))
+            .child(div().text_xs().text_color(p.text_muted).child(if is_en() {
+                format!("Analyzed {done} / {total} ({:.0}%)", ratio * 100.0)
+            } else {
+                format!("已完成 {done} / {total} 张（{:.0}%）", ratio * 100.0)
+            }))
             .child(
                 div()
                     .id("scull-cancel-btn")
@@ -168,7 +188,7 @@ pub(super) fn render_smart_cull_overlay(
                     .on_click(cx.listener(|t, _, _, cx| {
                         t.cancel_smart_cull_scan(cx);
                     }))
-                    .child("取消扫描"),
+                    .child(tr("取消扫描", "Cancel Scan")),
             )
             .into_any_element()
     } else if let Some(r) = report {
@@ -184,14 +204,15 @@ pub(super) fn render_smart_cull_overlay(
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
-                        .child("未检出连拍或相似重复图片"),
+                        .child(tr(
+                            "未检出连拍或相似重复图片",
+                            "No burst or similar duplicate photos found",
+                        )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_dim)
-                        .child("当前目录中每张图片的构图与拍摄时间差异均较明显"),
-                )
+                .child(div().text_xs().text_color(p.text_dim).child(tr(
+                    "当前目录中每张图片的构图与拍摄时间差异均较明显",
+                    "Every photo in this folder appears visually distinct",
+                )))
                 .into_any_element()
         } else {
             div()
@@ -249,7 +270,11 @@ pub(super) fn render_smart_cull_overlay(
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.text_muted)
-                                                .child(format!("共 {} 张", group.items.len())),
+                                                .child(if is_en() {
+                                                    format!("{} photos", group.items.len())
+                                                } else {
+                                                    format!("共 {} 张", group.items.len())
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -278,7 +303,7 @@ pub(super) fn render_smart_cull_overlay(
                                                 .on_click(cx.listener(move |t, _, w, cx| {
                                                     t.smart_cull_compare_group(g_idx, w, cx);
                                                 }))
-                                                .child("同屏对比"),
+                                                .child(tr("同屏对比", "Compare")),
                                         )
                                         .child(
                                             div()
@@ -299,7 +324,7 @@ pub(super) fn render_smart_cull_overlay(
                                                 .on_click(cx.listener(move |t, _, _, cx| {
                                                     t.smart_cull_favorite_group_best(g_idx, cx);
                                                 }))
-                                                .child("★ 收藏最佳"),
+                                                .child(tr("★ 收藏最佳", "★ Fav Best")),
                                         ),
                                 ),
                         );
@@ -357,7 +382,7 @@ pub(super) fn render_smart_cull_overlay(
                                                     .text_size(px(10.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(rgb(0x111827))
-                                                    .child("最佳"),
+                                                    .child(tr("最佳", "BEST")),
                                             )
                                         })
                                         .when(is_fav, |el| {
@@ -378,7 +403,11 @@ pub(super) fn render_smart_cull_overlay(
                                         } else {
                                             p.text_dim
                                         })
-                                        .child(format!("清晰 {:.1}", item.sharpness)),
+                                        .child(if is_en() {
+                                            format!("Sharp {:.1}", item.sharpness)
+                                        } else {
+                                            format!("清晰 {:.1}", item.sharpness)
+                                        }),
                                 ),
                         );
                     }

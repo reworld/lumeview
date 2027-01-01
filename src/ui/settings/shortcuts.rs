@@ -33,26 +33,46 @@ pub(super) fn render_settings_tab_shortcuts(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .child(if let Some(target) = this.recording_shortcut {
-                            format!(
-                                "正在录制「{}」— 请直接按下新快捷键（Esc 取消）",
-                                target.label()
-                            )
+                            if is_en() {
+                                format!(
+                                    "Recording \"{}\" — press a new shortcut (Esc to cancel)",
+                                    target.label()
+                                )
+                            } else {
+                                format!(
+                                    "正在录制「{}」— 请直接按下新快捷键（Esc 取消）",
+                                    target.label()
+                                )
+                            }
                         } else if custom_count > 0 {
-                            format!("已自定义 {custom_count} 项快捷键，点击右侧按键胶囊可重新录制")
+                            if is_en() {
+                                format!(
+                                    "{custom_count} custom shortcut(s) — click any key pill to rebind"
+                                )
+                            } else {
+                                format!("已自定义 {custom_count} 项快捷键，点击右侧按键胶囊可重新录制")
+                            }
                         } else {
-                            "当前全部为默认键位，点击任意按键胶囊即可重新录制".to_string()
+                            tr(
+                                "当前全部为默认键位，点击任意按键胶囊即可重新录制",
+                                "All shortcuts are using defaults — click any key pill to rebind",
+                            )
+                            .to_string()
                         }),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_dim)
-                        .child("Esc / F1 / F11 为系统保留键；支持组合键（Ctrl / Alt / Shift）"),
+                        .child(tr(
+                            "Esc / F1 / F11 为系统保留键；支持组合键（Ctrl / Alt / Shift）",
+                            "Esc / F1 / F11 are reserved; modifiers (Ctrl / Alt / Shift) supported",
+                        )),
                 ),
         )
         .child(settings_btn(
             "shortcut-reset-all",
-            "全部恢复默认",
+            tr("全部恢复默认", "Reset All"),
             Some(icons::REFRESH),
             SettingsBtnStyle::Subtle,
             custom_count > 0 || this.recording_shortcut.is_some(),
@@ -62,7 +82,10 @@ pub(super) fn render_settings_tab_shortcuts(
                 t.config.save();
                 t.recording_shortcut = None;
                 t.shortcut_conflict_msg = None;
-                t.show_toast("已恢复全部默认快捷键", cx);
+                t.show_toast(
+                    tr("已恢复全部默认快捷键", "All shortcuts reset to defaults"),
+                    cx,
+                );
                 cx.notify();
             }),
         ));
@@ -101,7 +124,7 @@ pub(super) fn render_settings_tab_shortcuts(
                         t.shortcut_conflict_msg = None;
                         cx.notify();
                     }))
-                    .child("关闭"),
+                    .child(tr("关闭", "Dismiss")),
             )
     });
 
@@ -122,7 +145,7 @@ pub(super) fn render_settings_tab_shortcuts(
             let key_btn_id = format!("sc-bind-{}", action.id());
             let reset_btn_id = format!("sc-reset-{}", action.id());
             let key_text = if recording {
-                "按下新快捷键…".to_string()
+                tr("按下新快捷键…", "Press keys…").to_string()
             } else {
                 chord.format_label()
             };
@@ -163,7 +186,7 @@ pub(super) fn render_settings_tab_shortcuts(
                             .text_color(p.accent)
                             .text_size(px(10.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("已改"),
+                            .child(tr("已改", "Custom")),
                     )
                 });
 
@@ -248,18 +271,20 @@ pub(super) fn render_settings_tab_shortcuts(
                                     t.recording_shortcut = None;
                                 }
                                 t.shortcut_conflict_msg = None;
+                                let chord_lbl =
+                                    keymap::effective_chord(action, &t.config.keybindings)
+                                        .format_label();
                                 t.show_toast(
-                                    format!(
-                                        "已恢复「{}」为 {}",
-                                        action.label(),
-                                        keymap::effective_chord(action, &t.config.keybindings)
-                                            .format_label()
-                                    ),
+                                    if is_en() {
+                                        format!("Reset \"{}\" to {chord_lbl}", action.label())
+                                    } else {
+                                        format!("已恢复「{}」为 {chord_lbl}", action.label())
+                                    },
                                     cx,
                                 );
                                 cx.notify();
                             }))
-                            .child("重置"),
+                            .child(tr("重置", "Reset")),
                     )
                 })
                 .child(key_pill);

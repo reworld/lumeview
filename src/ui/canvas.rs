@@ -52,9 +52,9 @@ pub(super) fn render_viewport_canvas(
     let displayed_dims = displayed.as_ref().map(|(_, w, h, _)| (*w, *h));
     let entity = cx.entity().clone();
     let loading_text = if is_video {
-        "正在启动视频解码…"
+        tr("正在启动视频解码…", "Starting video decoder…")
     } else {
-        "正在高速解码…"
+        tr("正在高速解码…", "Decoding…")
     };
 
     div()
@@ -159,17 +159,17 @@ pub(super) fn render_viewport_canvas(
             |el| {
                 let mut tags: Vec<&'static str> = Vec::new();
                 if this.diag.exposure_warning {
-                    tags.push("曝光预警");
+                    tags.push(tr("曝光预警", "Exposure"));
                 }
                 if this.diag.focus_peaking {
-                    tags.push("对焦峰值");
+                    tags.push(tr("对焦峰值", "Focus Peaking"));
                 }
                 if this.diag.shadow_boost {
-                    tags.push("暗部提亮");
+                    tags.push(tr("暗部提亮", "Shadow Boost"));
                 }
-                let summary = diag_quality_note
-                    .as_deref()
-                    .unwrap_or("曝光与锐度看起来正常");
+                let summary = diag_quality_note.as_deref().unwrap_or_else(|| {
+                    tr("曝光与锐度看起来正常", "Exposure and sharpness look good")
+                });
                 let text = format!("{} · {}", tags.join(" / "), summary);
                 el.child(
                     div().absolute().top(px(12.0)).left(px(16.0)).child(
@@ -219,7 +219,7 @@ pub(super) fn render_viewport_canvas(
                             .text_size(px(11.0))
                             .text_color(p.text_muted)
                             .child(glass_highlight_strip(p, liquid_glass))
-                            .child("原图细节加载中…"),
+                            .child(tr("原图细节加载中…", "Loading full resolution…")),
                     ),
             )
         })
@@ -228,6 +228,7 @@ pub(super) fn render_viewport_canvas(
                 let lower = msg.to_ascii_lowercase();
                 lower.contains("ffmpeg")
                     || lower.contains("libmpv")
+                    || lower.contains("video engine")
                     || msg.contains("未找到视频引擎")
             };
             let direct_install = if missing_engine {
@@ -245,16 +246,16 @@ pub(super) fn render_viewport_canvas(
             let direct_btn_label = match direct_install {
                 Some(ComponentKind::Mpv) => {
                     if this.active_transfer_component == Some(ComponentKind::Mpv) {
-                        "正在安装 libmpv…"
+                        tr("正在安装 libmpv…", "Installing libmpv…")
                     } else {
-                        "一键安装 libmpv（~29 MB）"
+                        tr("一键安装 libmpv（~29 MB）", "Install libmpv (~29 MB)")
                     }
                 }
                 Some(ComponentKind::Ffmpeg) => {
                     if this.active_transfer_component == Some(ComponentKind::Ffmpeg) {
-                        "正在安装 FFmpeg…"
+                        tr("正在安装 FFmpeg…", "Installing FFmpeg…")
                     } else {
-                        "一键安装 FFmpeg（~82 MB）"
+                        tr("一键安装 FFmpeg（~82 MB）", "Install FFmpeg (~82 MB)")
                     }
                 }
                 None => "",
@@ -312,9 +313,9 @@ pub(super) fn render_viewport_canvas(
                                                 p.danger_hover
                                             })
                                             .child(if missing_engine {
-                                                "未检测到视频播放组件"
+                                                tr("未检测到视频播放组件", "Video engine not found")
                                             } else {
-                                                "视频加载失败"
+                                                tr("视频加载失败", "Failed to load video")
                                             }),
                                     ),
                             )
@@ -368,7 +369,7 @@ pub(super) fn render_viewport_canvas(
                                     .when(missing_engine, |el| {
                                         el.child(glass_pill_btn(
                                             "vid-err-install",
-                                            "前往设置安装组件",
+                                            tr("前往设置安装组件", "Open Video Settings"),
                                             false,
                                             true,
                                             p,
@@ -383,7 +384,7 @@ pub(super) fn render_viewport_canvas(
                                     })
                                     .child(glass_pill_btn(
                                         "vid-err-open",
-                                        "打开其他文件",
+                                        tr("打开其他文件", "Open Another File"),
                                         false,
                                         true,
                                         p,
@@ -392,7 +393,7 @@ pub(super) fn render_viewport_canvas(
                                     ))
                                     .child(glass_pill_btn(
                                         "vid-err-next",
-                                        "下一项 ›",
+                                        tr("下一项 ›", "Next ›"),
                                         false,
                                         this.entries.len() > 1,
                                         p,
@@ -426,7 +427,7 @@ pub(super) fn render_viewport_canvas(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.danger_hover)
-                                    .child("图片加载失败"),
+                                    .child(tr("图片加载失败", "Failed to load image")),
                             )
                             .child(div().text_xs().text_color(p.text_muted).child(msg)),
                     ),
@@ -563,7 +564,7 @@ pub(super) fn render_minimal_image_bar(
     let can_nav = this.entries.len() > 1;
     let is_actual = matches!(this.viewport.mode, ZoomMode::ActualSize);
     let zoom_label = if matches!(this.viewport.mode, ZoomMode::AutoFit | ZoomMode::FitWindow) {
-        "适应".to_string()
+        tr("适应", "Fit").to_string()
     } else {
         format!("{}%", (this.last_rect.4 * 100.0).round().max(1.0) as u32)
     };
@@ -625,7 +626,7 @@ pub(super) fn render_minimal_image_bar(
                 "min-prev",
                 icons::CHEVRON_LEFT,
                 icons::IconMotion::NudgeLeft,
-                "上一张 (←)",
+                tr("上一张 (←)", "Previous (←)"),
                 p,
                 this,
                 cx,
@@ -635,7 +636,7 @@ pub(super) fn render_minimal_image_bar(
                 "min-next",
                 icons::CHEVRON_RIGHT,
                 icons::IconMotion::NudgeRight,
-                "下一张 (→)",
+                tr("下一张 (→)", "Next (→)"),
                 p,
                 this,
                 cx,
@@ -647,7 +648,7 @@ pub(super) fn render_minimal_image_bar(
             "min-zoom-out",
             icons::ZOOM_OUT,
             icons::IconMotion::PopDown,
-            "缩小 (-)",
+            tr("缩小 (-)", "Zoom out (-)"),
             p,
             this,
             cx,
@@ -673,7 +674,7 @@ pub(super) fn render_minimal_image_bar(
                 .text_color(if is_actual { p.accent } else { p.text })
                 .cursor_pointer()
                 .tooltip(icons::build_tooltip(
-                    "切换 适应 / 1:1 原始像素",
+                    tr("切换 适应 / 1:1 原始像素", "Toggle Fit / 1:1"),
                     p.panel_bg,
                     p.border,
                     p.text,
@@ -689,7 +690,7 @@ pub(super) fn render_minimal_image_bar(
             "min-zoom-in",
             icons::ZOOM_IN,
             icons::IconMotion::PopUp,
-            "放大 (+)",
+            tr("放大 (+)", "Zoom in (+)"),
             p,
             this,
             cx,
@@ -710,7 +711,7 @@ pub(super) fn render_minimal_image_bar(
                 .text_color(p.text_muted)
                 .cursor_pointer()
                 .tooltip(icons::build_tooltip(
-                    "切换到专业模式 (E)",
+                    tr("切换到专业模式 (E)", "Switch to Pro mode (E)"),
                     p.panel_bg,
                     p.border,
                     p.text,
@@ -720,7 +721,7 @@ pub(super) fn render_minimal_image_bar(
                     cx.stop_propagation();
                     t.set_minimal_mode(false, w, cx);
                 }))
-                .child("专业"),
+                .child(tr("专业", "Pro")),
         );
 
     div()
@@ -816,7 +817,11 @@ pub(super) fn render_compact_touch_bar(
                 })
                 .child(touch_btn(
                     "ctb-fav",
-                    if is_fav { "★ 已藏" } else { "☆ 收藏" },
+                    if is_fav {
+                        tr("★ 已藏", "★ Saved")
+                    } else {
+                        tr("☆ 收藏", "☆ Favorite")
+                    },
                     is_fav,
                     rgb(0xf59e0b),
                     rgb(0x111827),
@@ -824,7 +829,11 @@ pub(super) fn render_compact_touch_bar(
                 ))
                 .child(touch_btn(
                     "ctb-zoom",
-                    if is_actual { "适应" } else { "1:1" },
+                    if is_actual {
+                        tr("适应", "Fit")
+                    } else {
+                        "1:1"
+                    },
                     is_actual,
                     p.surface_active,
                     p.accent,
@@ -842,7 +851,7 @@ pub(super) fn render_compact_touch_bar(
                 })
                 .child(touch_btn(
                     "ctb-arch",
-                    "归档",
+                    tr("归档", "Archive"),
                     this.show_quick_archive,
                     p.surface_active,
                     p.accent,
@@ -898,7 +907,7 @@ pub(super) fn render_anim_controls(
                     icons::STEP_PREV,
                     icons::IconMotion::NudgeLeft,
                     14.0,
-                    "上一帧 ([)",
+                    tr("上一帧 ([)", "Previous frame ([)"),
                     false,
                     true,
                     p,
@@ -921,9 +930,9 @@ pub(super) fn render_anim_controls(
                     },
                     14.0,
                     if this.anim_playing {
-                        "暂停 (Space)"
+                        tr("暂停 (Space)", "Pause (Space)")
                     } else {
-                        "播放 (Space)"
+                        tr("播放 (Space)", "Play (Space)")
                     },
                     this.anim_playing,
                     true,
@@ -938,7 +947,7 @@ pub(super) fn render_anim_controls(
                     icons::STEP_NEXT,
                     icons::IconMotion::NudgeRight,
                     14.0,
-                    "下一帧 (])",
+                    tr("下一帧 (])", "Next frame (])"),
                     false,
                     true,
                     p,
@@ -952,7 +961,11 @@ pub(super) fn render_anim_controls(
                         .pl(px(4.0))
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child(format!("帧 {cur}/{frame_count}")),
+                        .child(if is_en() {
+                            format!("Frame {cur}/{frame_count}")
+                        } else {
+                            format!("帧 {cur}/{frame_count}")
+                        }),
                 ),
         )
         .into_any_element()
@@ -969,7 +982,7 @@ pub(super) fn render_empty_folder_state(
         .current_dir
         .as_deref()
         .map(crate::folder_tree::folder_display_name)
-        .unwrap_or_else(|| "当前文件夹".to_string());
+        .unwrap_or_else(|| tr("当前文件夹", "Current folder").to_string());
     let dir_full = this
         .current_dir
         .as_ref()
@@ -1035,7 +1048,7 @@ pub(super) fn render_empty_folder_state(
                                 .text_xs()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
-                                .child("打开其他文件夹"),
+                                .child(tr("打开其他文件夹", "Open Another Folder")),
                         )
                         .when(
                             !this.effective_show_raw()
@@ -1043,7 +1056,7 @@ pub(super) fn render_empty_folder_state(
                             |el| {
                                 el.child(glass_pill_btn_accent(
                                     "empty-dir-show-raw",
-                                    "显示 RAW",
+                                    tr("显示 RAW", "Show RAW"),
                                     true,
                                     true,
                                     p,
@@ -1062,7 +1075,7 @@ pub(super) fn render_empty_folder_state(
                             |el| {
                                 el.child(glass_pill_btn_accent(
                                     "empty-dir-clear-filter",
-                                    "重置筛选",
+                                    tr("重置筛选", "Reset Filters"),
                                     true,
                                     true,
                                     p,
@@ -1077,7 +1090,7 @@ pub(super) fn render_empty_folder_state(
                         .when(!this.config.show_folder_tree, |el| {
                             el.child(glass_pill_btn(
                                 "empty-dir-show-tree",
-                                "显示目录树 (F)",
+                                tr("显示目录树 (F)", "Show Folder Tree (F)"),
                                 false,
                                 true,
                                 p,
@@ -1104,7 +1117,12 @@ pub(super) fn render_empty_state(
         .filter(|d| d.is_dir())
         .take(4)
         .collect();
-    let format_badges = ["RAW 相机", "HEIC / AVIF", "JXL / SVG", "HDR 视频"];
+    let format_badges = [
+        tr("RAW 相机", "Camera RAW"),
+        "HEIC / AVIF",
+        "JXL / SVG",
+        tr("HDR 视频", "HDR Video"),
+    ];
 
     div()
         .size_full()
@@ -1153,9 +1171,10 @@ pub(super) fn render_empty_state(
                         .text_xs()
                         .text_color(p.text_muted)
                         .text_center()
-                        .child(
+                        .child(tr(
                             "拖入图片、相机 RAW、视频或文件夹即可秒开；支持多图同步对比与极速选片",
-                        ),
+                            "Drop images, camera RAW, videos, or folders to open instantly; multi-image compare & fast culling built in",
+                        )),
                 )
                 .child(
                     div()
@@ -1200,7 +1219,7 @@ pub(super) fn render_empty_state(
                                 .hover(move |s| s.bg(p.accent).opacity(0.92))
                                 .active(move |s| s.opacity(0.84))
                                 .on_click(cx.listener(|t, _, w, cx| t.open_file_dialog(w, cx)))
-                                .child("打开图片/视频 (Ctrl+O)"),
+                                .child(tr("打开图片/视频 (Ctrl+O)", "Open Image / Video (Ctrl+O)")),
                         )
                         .child(
                             div()
@@ -1228,7 +1247,7 @@ pub(super) fn render_empty_state(
                                 .on_click(
                                     cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)),
                                 )
-                                .child("打开多个对比"),
+                                .child(tr("打开多个对比", "Compare Multiple")),
                         )
                         .child(
                             div()
@@ -1249,7 +1268,7 @@ pub(super) fn render_empty_state(
                                     s.bg(p.surface_pressed).shadow(p.recessed_shadow())
                                 })
                                 .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
-                                .child("打开文件夹"),
+                                .child(tr("打开文件夹", "Open Folder")),
                         ),
                 )
                 .when(!recent_dirs.is_empty(), |el| {
@@ -1268,7 +1287,7 @@ pub(super) fn render_empty_state(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(p.text_dim)
-                                    .child("最近打开"),
+                                    .child(tr("最近打开", "Recent Folders")),
                             )
                             .child(
                                 div()

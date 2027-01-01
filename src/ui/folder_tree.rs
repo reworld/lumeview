@@ -164,7 +164,7 @@ pub(super) fn render_folder_tree(
                         .hover(move |s| s.bg(p.surface_hover).border_color(p.border))
                         .active(move |s| s.bg(p.surface_active))
                         .tooltip(icons::build_tooltip(
-                            "收起侧边栏 (F)",
+                            tr("收起侧边栏 (F)", "Collapse Sidebar (F)"),
                             p.panel_bg,
                             p.border,
                             p.text,
@@ -205,21 +205,21 @@ pub(super) fn render_folder_tree(
                         .gap(px(1.0))
                         .child(tree_icon_btn(
                             "ft-up",
-                            "上级",
+                            tr("上级", "Up"),
                             has_root,
                             p,
                             cx.listener(|t, _, _, cx| t.folder_tree_go_up(cx)),
                         ))
                         .child(tree_icon_btn(
                             "ft-open",
-                            "打开",
+                            tr("打开", "Open"),
                             true,
                             p,
                             cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)),
                         ))
                         .child(tree_icon_btn(
                             "ft-refresh",
-                            "刷新",
+                            tr("刷新", "Sync"),
                             true,
                             p,
                             cx.listener(|t, _, w, cx| t.folder_tree_refresh(w, cx)),
@@ -231,8 +231,16 @@ pub(super) fn render_folder_tree(
                         .flex_row()
                         .items_center()
                         .gap(px(1.0))
-                        .child(tree_sort_btn("ft-srt-name", FolderSortBy::Name, "名称"))
-                        .child(tree_sort_btn("ft-srt-time", FolderSortBy::Modified, "时间")),
+                        .child(tree_sort_btn(
+                            "ft-srt-name",
+                            FolderSortBy::Name,
+                            tr("名称", "Name"),
+                        ))
+                        .child(tree_sort_btn(
+                            "ft-srt-time",
+                            FolderSortBy::Modified,
+                            tr("时间", "Time"),
+                        )),
                 ),
         )
         .child(

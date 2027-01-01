@@ -93,7 +93,7 @@ pub(super) fn render_settings_overlay(
         (
             "stab-gen",
             SettingsTab::General,
-            "浏览与性能",
+            tr("浏览与性能", "General"),
             icons::SLIDERS,
             icons::IconMotion::SlidersGlide,
             None,
@@ -101,7 +101,7 @@ pub(super) fn render_settings_overlay(
         (
             "stab-keys",
             SettingsTab::Shortcuts,
-            "快捷键",
+            tr("快捷键", "Shortcuts"),
             icons::KEYBOARD,
             icons::IconMotion::NudgeUp,
             custom_shortcuts_dot,
@@ -109,7 +109,7 @@ pub(super) fn render_settings_overlay(
         (
             "stab-assoc",
             SettingsTab::FileAssoc,
-            "文件关联",
+            tr("文件关联", "File Assoc"),
             icons::LINK_FILE,
             icons::IconMotion::CheckBounce,
             assoc_dot,
@@ -117,7 +117,7 @@ pub(super) fn render_settings_overlay(
         (
             "stab-vid",
             SettingsTab::VideoComponents,
-            "视频与组件",
+            tr("视频与组件", "Video & Deps"),
             icons::FILM,
             icons::IconMotion::FilmScroll,
             video_dot,
@@ -125,7 +125,7 @@ pub(super) fn render_settings_overlay(
         (
             "stab-upd",
             SettingsTab::AboutUpdate,
-            "关于与更新",
+            tr("关于与更新", "About & Update"),
             icons::INFO,
             icons::IconMotion::NudgeUp,
             update_dot,
@@ -134,28 +134,43 @@ pub(super) fn render_settings_overlay(
 
     let (page_title, page_subtitle, page_icon) = match tab {
         SettingsTab::General => (
-            "浏览与性能",
-            "控制默认面板布局、微动效、翻页循环与解码缓存",
+            tr("浏览与性能", "General & Performance"),
+            tr(
+                "控制默认面板布局、微动效、翻页循环与解码缓存",
+                "Language, default layout, animations, wrap-around & decode cache",
+            ),
             icons::SLIDERS,
         ),
         SettingsTab::Shortcuts => (
-            "快捷键",
-            "自定义全局与浏览快捷键，自动检测冲突并即时同步帮助面板",
+            tr("快捷键", "Keyboard Shortcuts"),
+            tr(
+                "自定义全局与浏览快捷键，自动检测冲突并即时同步帮助面板",
+                "Customize global and viewer shortcuts with automatic conflict detection",
+            ),
             icons::KEYBOARD,
         ),
         SettingsTab::FileAssoc => (
-            "文件关联",
-            "管理右键快捷菜单与 Windows 默认打开方式",
+            tr("文件关联", "File Associations"),
+            tr(
+                "管理右键快捷菜单与 Windows 默认打开方式",
+                "Manage Explorer context menus and Windows default app registration",
+            ),
             icons::LINK_FILE,
         ),
         SettingsTab::VideoComponents => (
-            "视频与组件",
-            "配置视频播放引擎、HDR 策略与按需可选外部组件",
+            tr("视频与组件", "Video & Components"),
+            tr(
+                "配置视频播放引擎、HDR 策略与按需可选外部组件",
+                "Configure video engine, HDR policy, and optional external components",
+            ),
             icons::FILM,
         ),
         SettingsTab::AboutUpdate => (
-            "关于与更新",
-            "应用信息与 GitHub Releases 手动按需版本更新",
+            tr("关于与更新", "About & Updates"),
+            tr(
+                "应用信息与 GitHub Releases 手动按需版本更新",
+                "App info and on-demand manual updates via GitHub Releases",
+            ),
             icons::INFO,
         ),
     };
@@ -175,7 +190,7 @@ pub(super) fn render_settings_overlay(
         .hover(move |s| s.bg(p.surface_hover).border_color(p.border))
         .active(move |s| s.bg(p.surface_active))
         .tooltip(icons::build_tooltip(
-            "关闭设置 (Esc)",
+            tr("关闭设置 (Esc)", "Close Settings (Esc)"),
             p.panel_bg,
             p.border,
             p.text,
@@ -277,7 +292,7 @@ pub(super) fn render_settings_overlay(
                                                 div()
                                                     .text_xs()
                                                     .text_color(p.text_dim)
-                                                    .child("偏好设置"),
+                                                    .child(tr("偏好设置", "Preferences")),
                                             ),
                                     ),
                             )
@@ -408,7 +423,12 @@ pub(super) fn render_settings_overlay(
                                             .text_color(p.text_muted)
                                             .child("Esc"),
                                     )
-                                    .child(div().text_xs().text_color(p.text_dim).child("关闭")),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_dim)
+                                            .child(tr("关闭", "Close")),
+                                    ),
                             ),
                     ),
             )
@@ -538,7 +558,7 @@ pub(super) fn render_settings_overlay(
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text)
-                                    .child("LumeView 设置"),
+                                    .child(tr("LumeView 设置", "LumeView Settings")),
                             )
                             .child(close_btn),
                     )

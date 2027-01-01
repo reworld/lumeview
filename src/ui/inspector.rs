@@ -15,9 +15,9 @@ pub(super) fn render_inspector(
     let video_meta = this.active_video_meta();
     let img_meta = this.active_image.as_ref().map(|i| &i.meta);
     let header_title = if is_video {
-        "视频信息"
+        tr("视频信息", "Video Info")
     } else {
-        "图片信息与 EXIF"
+        tr("图片信息与 EXIF", "Image Info & EXIF")
     };
 
     glass_panel_surface(div(), p, liquid_glass, 0.0, false, false)
@@ -110,20 +110,27 @@ pub(super) fn render_inspector(
                                 .unwrap_or_else(|| "—".into());
                             let res_text =
                                 if vm.width != vm.display_width || vm.height != vm.display_height {
-                                    format!(
-                                        "{} × {}（原始 {} × {}）",
-                                        vm.display_width, vm.display_height, vm.width, vm.height
-                                    )
+                                    if is_en() {
+                                        format!(
+                                            "{} × {} (raw {} × {})",
+                                            vm.display_width, vm.display_height, vm.width, vm.height
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} × {}（原始 {} × {}）",
+                                            vm.display_width, vm.display_height, vm.width, vm.height
+                                        )
+                                    }
                                 } else {
                                     format!("{} × {}", vm.display_width, vm.display_height)
                                 };
                             let dur_secs = vm.duration.as_secs_f64();
                             vec![
-                                ("文件名".into(), e.name.clone()),
-                                ("大小".into(), format_file_size(e.size_bytes)),
-                                ("容器格式".into(), vm.format_name.clone()),
-                                ("分辨率".into(), res_text),
-                                ("时长".into(), {
+                                (tr("文件名", "Filename").into(), e.name.clone()),
+                                (tr("大小", "Size").into(), format_file_size(e.size_bytes)),
+                                (tr("容器格式", "Container").into(), vm.format_name.clone()),
+                                (tr("分辨率", "Resolution").into(), res_text),
+                                (tr("时长", "Duration").into(), {
                                     let total = dur_secs.max(0.0);
                                     let h = (total / 3600.0) as u64;
                                     let m = ((total % 3600.0) / 60.0) as u64;
@@ -135,13 +142,13 @@ pub(super) fn render_inspector(
                                     }
                                 }),
                                 (
-                                    "帧率 (FPS)".into(),
+                                    tr("帧率 (FPS)", "Frame Rate").into(),
                                     format!("{:.3} fps", vm.effective_fps()),
                                 ),
-                                ("视频编码".into(), vm.codec.clone()),
-                                ("播放引擎".into(), pl.backend_label()),
-                                ("动态范围".into(), vm.hdr_transfer.label().into()),
-                                ("像素 / 色彩".into(), {
+                                (tr("视频编码", "Codec").into(), vm.codec.clone()),
+                                (tr("播放引擎", "Engine").into(), pl.backend_label()),
+                                (tr("动态范围", "Dynamic Range").into(), vm.hdr_transfer.label().into()),
+                                (tr("像素 / 色彩", "Pixel / Color").into(), {
                                     let mut parts = Vec::new();
                                     if let Some(pf) = &vm.pix_fmt {
                                         parts.push(pf.as_str());
@@ -158,65 +165,88 @@ pub(super) fn render_inspector(
                                         parts.join(" · ")
                                     }
                                 }),
-                                ("码率".into(), bitrate_text),
-                                ("旋转角度".into(), format!("{}°", vm.rotation_degrees)),
+                                (tr("码率", "Bitrate").into(), bitrate_text),
+                                (tr("旋转角度", "Rotation").into(), format!("{}°", vm.rotation_degrees)),
                                 (
-                                    "音轨状态".into(),
+                                    tr("音轨状态", "Audio").into(),
                                     if !vm.has_audio {
-                                        "无音轨".into()
+                                        tr("无音轨", "No audio").into()
                                     } else if pl.supports_audio() {
                                         if pl.is_muted() {
-                                            "含音轨 · 已静音 (按 M 取消)".into()
+                                            tr("含音轨 · 已静音 (按 M 取消)", "Audio · Muted (M to unmute)").into()
+                                        } else if is_en() {
+                                            format!("Audio · Vol {}%", this.config.video_volume)
                                         } else {
                                             format!("含音轨 · 音量 {}%", this.config.video_volume)
                                         }
                                     } else {
-                                        "含音轨（FFmpeg 静音兜底）".into()
+                                        tr("含音轨（FFmpeg 静音兜底）", "Audio (FFmpeg muted fallback)").into()
                                     },
                                 ),
                                 (
-                                    "倍速 / 循环".into(),
+                                    tr("倍速 / 循环", "Speed / Loop").into(),
                                     format!(
                                         "{} / {}",
                                         format_speed_label(this.video_speed),
                                         if this.config.video_loop {
-                                            "循环"
+                                            tr("循环", "Loop")
                                         } else {
-                                            "单次"
+                                            tr("单次", "Once")
                                         }
                                     ),
                                 ),
                                 (
-                                    "LRU 缓存".into(),
-                                    format!(
-                                        "{} 张 · {:.1} MB",
-                                        this.cache.cached_count(),
-                                        this.cache.cache_usage_mb()
-                                    ),
+                                    tr("LRU 缓存", "LRU Cache").into(),
+                                    if is_en() {
+                                        format!(
+                                            "{} items · {:.1} MB",
+                                            this.cache.cached_count(),
+                                            this.cache.cache_usage_mb()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} 张 · {:.1} MB",
+                                            this.cache.cached_count(),
+                                            this.cache.cache_usage_mb()
+                                        )
+                                    },
                                 ),
                             ]
                         } else {
                             vec![
-                                ("文件名".into(), e.name.clone()),
-                                ("大小".into(), format_file_size(e.size_bytes)),
-                                ("格式".into(), e.ext.to_ascii_uppercase()),
+                                (tr("文件名", "Filename").into(), e.name.clone()),
+                                (tr("大小", "Size").into(), format_file_size(e.size_bytes)),
+                                (tr("格式", "Format").into(), e.ext.to_ascii_uppercase()),
                                 (
-                                    "状态".into(),
+                                    tr("状态", "Status").into(),
                                     this.video_error
                                         .clone()
-                                        .unwrap_or_else(|| "正在探测元数据…".into()),
+                                        .unwrap_or_else(|| tr("正在探测元数据…", "Probing metadata…").into()),
                                 ),
                                 (
-                                    "LRU 缓存".into(),
-                                    format!(
-                                        "{} 张 · {:.1} MB",
-                                        this.cache.cached_count(),
-                                        this.cache.cache_usage_mb()
-                                    ),
+                                    tr("LRU 缓存", "LRU Cache").into(),
+                                    if is_en() {
+                                        format!(
+                                            "{} items · {:.1} MB",
+                                            this.cache.cached_count(),
+                                            this.cache.cache_usage_mb()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} 张 · {:.1} MB",
+                                            this.cache.cached_count(),
+                                            this.cache.cache_usage_mb()
+                                        )
+                                    },
                                 ),
                             ]
                         };
-                        el.child(section_block_owned("视频信息", p.badge_video, p, rows))
+                        el.child(section_block_owned(
+                            tr("视频信息", "Video Info"),
+                            p.badge_video,
+                            p,
+                            rows,
+                        ))
                     })
                 })
                 .when(!is_video, |el| {
@@ -231,32 +261,50 @@ pub(super) fn render_inspector(
                     })
                     .when_some(entry, |el, e| {
                         el.child(section_block_owned(
-                            "基础信息",
+                            tr("基础信息", "Basic Info"),
                             p.accent,
                             p,
                             vec![
-                                ("文件名".into(), e.name.clone()),
-                                ("大小".into(), format_file_size(e.size_bytes)),
+                                (tr("文件名", "Filename").into(), e.name.clone()),
+                                (tr("大小", "Size").into(), format_file_size(e.size_bytes)),
                                 (
-                                    "格式".into(),
+                                    tr("格式", "Format").into(),
                                     img_meta
                                         .map(|m| m.format_name.clone())
                                         .unwrap_or_else(|| e.ext.to_ascii_uppercase()),
                                 ),
                                 (
-                                    "分辨率".into(),
+                                    tr("分辨率", "Resolution").into(),
                                     img_meta
                                         .map(|m| {
                                             if m.raw_is_preview {
                                                 if let Some((pw, ph)) = m.raw_preview_dims {
                                                     if pw != m.orig_width || ph != m.orig_height {
+                                                        if is_en() {
+                                                            format!(
+                                                                "{} × {} ({:.1} MP, preview {}×{})",
+                                                                m.orig_width,
+                                                                m.orig_height,
+                                                                m.megapixels(),
+                                                                pw,
+                                                                ph
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "{} × {} ({:.1} MP，机内预览 {}×{})",
+                                                                m.orig_width,
+                                                                m.orig_height,
+                                                                m.megapixels(),
+                                                                pw,
+                                                                ph
+                                                            )
+                                                        }
+                                                    } else if is_en() {
                                                         format!(
-                                                            "{} × {} ({:.1} MP，机内预览 {}×{})",
-                                                            m.orig_width,
-                                                            m.orig_height,
-                                                            m.megapixels(),
+                                                            "{} × {} (preview {:.2} MP)",
                                                             pw,
-                                                            ph
+                                                            ph,
+                                                            m.megapixels()
                                                         )
                                                     } else {
                                                         format!(
@@ -275,14 +323,25 @@ pub(super) fn render_inspector(
                                                     )
                                                 }
                                             } else if m.downscaled_for_gpu {
-                                                format!(
-                                                    "{} × {} ({:.1} MP, GPU限缩 {}×{})",
-                                                    m.orig_width,
-                                                    m.orig_height,
-                                                    m.megapixels(),
-                                                    m.display_width,
-                                                    m.display_height
-                                                )
+                                                if is_en() {
+                                                    format!(
+                                                        "{} × {} ({:.1} MP, GPU scaled {}×{})",
+                                                        m.orig_width,
+                                                        m.orig_height,
+                                                        m.megapixels(),
+                                                        m.display_width,
+                                                        m.display_height
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} × {} ({:.1} MP, GPU限缩 {}×{})",
+                                                        m.orig_width,
+                                                        m.orig_height,
+                                                        m.megapixels(),
+                                                        m.display_width,
+                                                        m.display_height
+                                                    )
+                                                }
                                             } else {
                                                 format!(
                                                     "{} × {} ({:.2} MP)",
@@ -295,60 +354,71 @@ pub(super) fn render_inspector(
                                         .unwrap_or_else(|| "—".into()),
                                 ),
                                 (
-                                    "色彩/透明".into(),
+                                    tr("色彩/透明", "Color / Alpha").into(),
                                     img_meta
                                         .map(|m| {
                                             format!(
                                                 "{} / {}",
                                                 m.color_type,
                                                 if m.has_alpha {
-                                                    "含透明通道"
+                                                    tr("含透明通道", "Alpha")
                                                 } else {
-                                                    "不透明"
+                                                    tr("不透明", "Opaque")
                                                 }
                                             )
                                         })
                                         .unwrap_or_else(|| "—".into()),
                                 ),
                                 (
-                                    "色彩配置".into(),
+                                    tr("色彩配置", "Color Profile").into(),
                                     img_meta
                                         .and_then(|m| m.icc_profile_name.clone())
-                                        .unwrap_or_else(|| "未嵌入（默认 sRGB）".into()),
+                                        .unwrap_or_else(|| {
+                                            tr("未嵌入（默认 sRGB）", "None (sRGB)").into()
+                                        }),
                                 ),
                                 (
-                                    "解码耗时".into(),
+                                    tr("解码耗时", "Decode Time").into(),
                                     img_meta
                                         .map(|m| format!("{:.2} ms", m.decode_ms))
                                         .unwrap_or_else(|| "—".into()),
                                 ),
                                 (
-                                    "帧数".into(),
+                                    tr("帧数", "Frames").into(),
                                     img_meta
                                         .map(|m| {
                                             if m.is_animated {
                                                 if m.frames_truncated {
-                                                    format!(
-                                                        "{} 帧（动图 · 已达内存上限截断）",
-                                                        m.frame_count
-                                                    )
+                                                    if is_en() {
+                                                        format!(
+                                                            "{} frames (animated · capped by memory)",
+                                                            m.frame_count
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} 帧（动图 · 已达内存上限截断）",
+                                                            m.frame_count
+                                                        )
+                                                    }
+                                                } else if is_en() {
+                                                    format!("{} frames (animated)", m.frame_count)
                                                 } else {
                                                     format!("{} 帧（动图）", m.frame_count)
                                                 }
                                             } else {
-                                                "1 帧".into()
+                                                tr("1 帧", "1 frame").into()
                                             }
                                         })
                                         .unwrap_or_else(|| "—".into()),
                                 ),
                                 (
-                                    "修改时间".into(),
+                                    tr("修改时间", "Modified").into(),
                                     img_meta
                                         .map(|m| m.modified_text.clone())
                                         .unwrap_or_else(|| "—".into()),
                                 ),
                                 (
-                                    "同名 RAW".into(),
+                                    tr("同名 RAW", "Paired RAW").into(),
                                     e.companion_raw
                                         .as_ref()
                                         .and_then(|r| r.file_name())
@@ -357,27 +427,40 @@ pub(super) fn render_inspector(
                                                 "{} ({})",
                                                 n.to_string_lossy(),
                                                 if this.config.pair_raw_jpg {
-                                                    "联动中"
+                                                    tr("联动中", "Paired")
                                                 } else {
-                                                    "未联动"
+                                                    tr("未联动", "Unpaired")
                                                 }
                                             )
                                         })
-                                        .unwrap_or_else(|| "无".into()),
+                                        .unwrap_or_else(|| tr("无", "None").into()),
                                 ),
                                 (
-                                    "LRU 缓存".into(),
-                                    format!(
-                                        "{} 张 · {:.1} MB",
-                                        this.cache.cached_count(),
-                                        this.cache.cache_usage_mb()
-                                    ),
+                                    tr("LRU 缓存", "LRU Cache").into(),
+                                    if is_en() {
+                                        format!(
+                                            "{} items · {:.1} MB",
+                                            this.cache.cached_count(),
+                                            this.cache.cache_usage_mb()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} 张 · {:.1} MB",
+                                            this.cache.cached_count(),
+                                            this.cache.cache_usage_mb()
+                                        )
+                                    },
                                 ),
                             ],
                         ))
                     })
                     .when_some(img_meta.filter(|m| !m.exif.is_empty()), |el, m| {
-                        el.child(section_block_refs("EXIF 拍摄参数", p.accent, p, &m.exif))
+                        el.child(section_block_refs(
+                            tr("EXIF 拍摄参数", "EXIF Metadata"),
+                            p.accent,
+                            p,
+                            &m.exif,
+                        ))
                     })
                 }),
         )
@@ -401,7 +484,9 @@ fn render_histogram_section(
     let peak_on = this.diag.focus_peaking;
     let shd_on = this.diag.shadow_boost;
     let has_warning = quality_note.is_some();
-    let note_text = quality_note.unwrap_or_else(|| "曝光与锐度看起来正常".to_string());
+    let note_text = quality_note.unwrap_or_else(|| {
+        tr("曝光与锐度看起来正常", "Exposure and sharpness look good").to_string()
+    });
 
     type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
     let chip = |id: &'static str,
@@ -460,9 +545,14 @@ fn render_histogram_section(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.accent)
-                        .child("RGB / 亮度直方图"),
+                        .child(tr("RGB / 亮度直方图", "RGB / Luma Histogram")),
                 )
-                .child(div().text_xs().text_color(p.text_dim).child("暗 ← → 亮")),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_dim)
+                        .child(tr("暗 ← → 亮", "Dark ← → Bright")),
+                ),
         )
         .child(
             div()
@@ -524,24 +614,33 @@ fn render_histogram_section(
                 .gap(px(5.0))
                 .child(chip(
                     "insp-diag-exp",
-                    "曝光预警",
-                    "红=高光过曝，蓝=暗部死黑（仅预览，不改原图）",
+                    tr("曝光预警", "Exposure"),
+                    tr(
+                        "红=高光过曝，蓝=暗部死黑（仅预览，不改原图）",
+                        "Red = blown highlights, Blue = crushed shadows (preview only)",
+                    ),
                     exp_on,
                     rgb(0xef4444),
                     Box::new(cx.listener(|t, _, w, cx| t.toggle_diag_exposure(w, cx))),
                 ))
                 .child(chip(
                     "insp-diag-peak",
-                    "对焦峰值",
-                    "绿边=清晰合焦边缘（快速判断有没有拍虚）",
+                    tr("对焦峰值", "Focus Peaking"),
+                    tr(
+                        "绿边=清晰合焦边缘（快速判断有没有拍虚）",
+                        "Green edges = sharp in-focus areas",
+                    ),
                     peak_on,
                     rgb(0x22c55e),
                     Box::new(cx.listener(|t, _, w, cx| t.toggle_diag_focus_peaking(w, cx))),
                 ))
                 .child(chip(
                     "insp-diag-shd",
-                    "暗部提亮",
-                    "临时提亮暗部看细节与噪点（不改原图）",
+                    tr("暗部提亮", "Shadow Boost"),
+                    tr(
+                        "临时提亮暗部看细节与噪点（不改原图）",
+                        "Temporarily lift shadows to inspect detail & noise (preview only)",
+                    ),
                     shd_on,
                     p.accent,
                     Box::new(cx.listener(|t, _, w, cx| t.toggle_diag_shadow_boost(w, cx))),

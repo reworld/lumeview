@@ -5,6 +5,7 @@ use crate::compare::{
     format_compare_time,
 };
 use crate::folder::is_supported_video;
+use crate::i18n::{is_en, tr};
 use crate::theme::{CheckerMode, Palette};
 use crate::ui::{
     badge_fg, format_speed_label, glass_bar_surface, glass_highlight_strip, glass_panel_surface,
@@ -198,11 +199,15 @@ fn render_compare_hud(
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(badge_fg(p.badge_compare))
-                .child(format!("已选 {count} 项")),
+                .child(if is_en() {
+                    format!("{count} selected")
+                } else {
+                    format!("已选 {count} 项")
+                }),
         )
         .child(glass_pill_btn(
             "cmp-add-all",
-            "加全部",
+            tr("加全部", "Add All"),
             false,
             !this.entries.is_empty(),
             p,
@@ -211,7 +216,7 @@ fn render_compare_hud(
         ))
         .child(glass_pill_btn(
             "cmp-open-multi",
-            "打开多个",
+            tr("打开多个", "Open Files"),
             false,
             true,
             p,
@@ -220,7 +225,7 @@ fn render_compare_hud(
         ))
         .child(glass_pill_btn(
             "cmp-clear",
-            "清空",
+            tr("清空", "Clear"),
             false,
             count > 0,
             p,
@@ -266,7 +271,7 @@ fn render_compare_hud(
         .child(view_mode_btn(
             "cmp-vm-collage",
             CompareViewMode::Collage,
-            "整图拼接",
+            tr("整图拼接", "Collage"),
             view_mode,
             true,
             p,
@@ -276,7 +281,7 @@ fn render_compare_hud(
         .child(view_mode_btn(
             "cmp-vm-synced",
             CompareViewMode::SyncedTile,
-            "同步视角",
+            tr("同步视角", "Synced"),
             view_mode,
             true,
             p,
@@ -286,7 +291,7 @@ fn render_compare_hud(
         .child(view_mode_btn(
             "cmp-vm-wipe",
             CompareViewMode::SplitWipe,
-            "卷帘",
+            tr("卷帘", "Wipe"),
             view_mode,
             count >= 2,
             p,
@@ -296,7 +301,7 @@ fn render_compare_hud(
         .child(view_mode_btn(
             "cmp-vm-overlay",
             CompareViewMode::Overlay,
-            "叠图",
+            tr("叠图", "Overlay"),
             view_mode,
             count >= 2,
             p,
@@ -325,14 +330,14 @@ fn render_compare_hud(
                     )
                 })
                 .when(view_mode == CompareViewMode::Overlay, |e| {
-                    const OVERLAY_PRESETS: &[(&str, &str, f32)] = &[
-                        ("cmp-ov-0", "仅A", 0.0),
+                    let overlay_presets: [(&str, &str, f32); 5] = [
+                        ("cmp-ov-0", tr("仅A", "A"), 0.0),
                         ("cmp-ov-25", "25%", 0.25),
                         ("cmp-ov-50", "50%", 0.5),
                         ("cmp-ov-75", "75%", 0.75),
-                        ("cmp-ov-100", "仅B", 1.0),
+                        ("cmp-ov-100", tr("仅B", "B"), 1.0),
                     ];
-                    e.children(OVERLAY_PRESETS.iter().copied().map(|(id, label, a)| {
+                    e.children(overlay_presets.into_iter().map(|(id, label, a)| {
                         let active = (overlay_alpha - a).abs() < 0.05;
                         glass_pill_btn_accent(
                             id,
@@ -378,7 +383,7 @@ fn render_compare_hud(
         ))
         .child(glass_pill_btn(
             "cmp-zreset",
-            "重置(0)",
+            tr("重置(0)", "Reset(0)"),
             false,
             count > 0,
             p,
@@ -388,7 +393,7 @@ fn render_compare_hud(
         .child(sep(p))
         .child(glass_pill_btn_accent(
             "cmp-exit",
-            "退出对比(C)",
+            tr("退出对比(C)", "Exit(C)"),
             false,
             true,
             p,
@@ -510,14 +515,17 @@ fn render_compare_canvas(
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
-                            .child("对比模式选区为空"),
+                            .child(tr("对比模式选区为空", "Compare Selection Is Empty")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
                             .text_center()
-                            .child("选择 2–16 个图片或视频即可自动智能拼接对比，支持同步视角、统一缩放与逐帧播控。"),
+                            .child(tr(
+                                "选择 2–16 个图片或视频即可自动智能拼接对比，支持同步视角、统一缩放与逐帧播控。",
+                                "Select 2–16 images or videos for auto-layout comparison with synced zoom, split wipe & frame-step playback.",
+                            )),
                     )
                     .child(
                         div()
@@ -538,13 +546,13 @@ fn render_compare_canvas(
                                     .text_color(p.accent_text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|t, _, w, cx| t.open_multiple_files_dialog(w, cx)))
-                                    .child("打开多个文件"),
+                                    .child(tr("打开多个文件", "Open Multiple Files")),
                             )
                             .when(has_entries, |el| {
                                 el.child(
                                     glass_pill_btn_accent(
                                         "cmp-empty-all",
-                                        "加入当前目录媒体",
+                                        tr("加入当前目录媒体", "Add Folder Media"),
                                         false,
                                         true,
                                         p,
@@ -560,7 +568,7 @@ fn render_compare_canvas(
                                 el.child(
                                     glass_pill_btn(
                                         "cmp-empty-cur",
-                                        "添加当前项",
+                                        tr("添加当前项", "Add Current"),
                                         false,
                                         true,
                                         p,
@@ -711,20 +719,20 @@ fn render_compare_canvas(
         let show_loading = item.image.is_none() && item.error.is_none();
         let err_msg = item.error.clone();
         let loading_label = if item.is_video {
-            "正在启动视频…"
+            tr("正在启动视频…", "Starting video…")
         } else {
-            "正在解码…"
+            tr("正在解码…", "Decoding…")
         };
         let is_missing_ffmpeg = item
             .error
             .as_deref()
             .is_some_and(|m| m.to_ascii_lowercase().contains("ffmpeg"));
         let err_title = if is_missing_ffmpeg {
-            "缺少 FFmpeg"
+            tr("缺少 FFmpeg", "FFmpeg Missing")
         } else if item.is_video {
-            "视频加载失败"
+            tr("视频加载失败", "Failed to Load Video")
         } else {
-            "图片加载失败"
+            tr("图片加载失败", "Failed to Load Image")
         };
 
         overlay_nodes.push(
@@ -867,11 +875,14 @@ fn render_compare_canvas(
                                                             )
                                                         })
                                                         .child(if ff_installing {
-                                                            "安装中…"
+                                                            tr("安装中…", "Installing…")
                                                         } else if compact {
-                                                            "安装 FFmpeg"
+                                                            tr("安装 FFmpeg", "Install FFmpeg")
                                                         } else {
-                                                            "一键安装 FFmpeg"
+                                                            tr(
+                                                                "一键安装 FFmpeg",
+                                                                "One-Click Install FFmpeg",
+                                                            )
                                                         }),
                                                 )
                                                 .child(
@@ -899,7 +910,7 @@ fn render_compare_canvas(
                                                                 cx,
                                                             );
                                                         }))
-                                                        .child("前往设置"),
+                                                        .child(tr("前往设置", "Open Settings")),
                                                 ),
                                         )
                                     }),
@@ -1726,15 +1737,13 @@ fn render_compare_canvas(
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(glass_highlight_strip(p, liquid_glass))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child("再添加 1 项开始并排对比"),
-                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(tr(
+                            "再添加 1 项开始并排对比",
+                            "Add 1 more item to start side-by-side comparison",
+                        )))
                         .child(glass_pill_btn(
                             "cmp-one-open",
-                            "打开多个",
+                            tr("打开多个", "Open Files"),
                             false,
                             true,
                             p,
@@ -1744,7 +1753,7 @@ fn render_compare_canvas(
                         .when(has_entries, |e| {
                             e.child(glass_pill_btn_accent(
                                 "cmp-one-all",
-                                "加全部",
+                                tr("加全部", "Add All"),
                                 false,
                                 true,
                                 p,
@@ -1801,7 +1810,11 @@ fn render_compare_playback_bar(
         ))
         .child(glass_pill_btn_accent(
             "cmp-pb-play",
-            if is_playing { "暂停" } else { "播放" },
+            if is_playing {
+                tr("暂停", "Pause")
+            } else {
+                tr("播放", "Play")
+            },
             is_playing,
             true,
             p,
@@ -1855,7 +1868,7 @@ fn render_compare_playback_bar(
             )
             .child(glass_pill_btn_accent(
                 "cmp-pb-loop",
-                "循环",
+                tr("循环", "Loop"),
                 looping,
                 true,
                 p,
@@ -1865,13 +1878,10 @@ fn render_compare_playback_bar(
             ))
         })
         .when(!has_video, |el| {
-            el.child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child("动图同步播控 · Space 播放/暂停 · [ / ] 逐帧"),
-            )
+            el.child(div().flex_1().text_xs().text_color(p.text_muted).child(tr(
+                "动图同步播控 · Space 播放/暂停 · [ / ] 逐帧",
+                "Synced Animation · Space Play/Pause · [ / ] Step Frame",
+            )))
         });
 
     div()

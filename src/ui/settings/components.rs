@@ -342,9 +342,16 @@ pub(in crate::ui) fn format_transfer_detail(prog: &crate::updater::TransferProgr
                     prog.download_ratio() * 100.0
                 )
             } else if prog.downloaded > 0 {
-                format!("已下载 {}（大小未知）", format_file_size(prog.downloaded))
+                if is_en() {
+                    format!(
+                        "Downloaded {} (size unknown)",
+                        format_file_size(prog.downloaded)
+                    )
+                } else {
+                    format!("已下载 {}（大小未知）", format_file_size(prog.downloaded))
+                }
             } else {
-                "连接中…".to_string()
+                tr("连接中…", "Connecting…").to_string()
             }
         }
         _ => format!("{:.0}%", prog.overall_ratio() * 100.0),
@@ -399,10 +406,10 @@ pub(in crate::ui) fn render_transfer_banner(
     let detail_text = format_transfer_detail(&prog);
     let cur_step = prog.phase.step_index();
     let steps: [(u8, &str); 4] = [
-        (0, "1. 下载"),
-        (1, "2. 校验"),
-        (2, "3. 解压"),
-        (3, "4. 安装"),
+        (0, tr("1. 下载", "1. Download")),
+        (1, tr("2. 校验", "2. Verify")),
+        (2, tr("3. 解压", "3. Extract")),
+        (3, tr("4. 安装", "4. Install")),
     ];
 
     Some(
@@ -433,7 +440,7 @@ pub(in crate::ui) fn render_transfer_banner(
                     )
                     .child(settings_btn(
                         "set-cancel-xfer",
-                        "取消",
+                        tr("取消", "Cancel"),
                         None,
                         SettingsBtnStyle::Danger,
                         true,

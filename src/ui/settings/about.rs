@@ -90,7 +90,10 @@ pub(super) fn render_settings_tab_about_update(
                                             div()
                                                 .text_xs()
                                                 .text_color(p.text_muted)
-                                                .child("轻量高性能 GPU 图片、相机 RAW 与视频浏览器"),
+                                                .child(tr(
+                                                    "轻量高性能 GPU 图片、相机 RAW 与视频浏览器",
+                                                    "Lightweight GPU Image, Camera RAW & Video Viewer",
+                                                )),
                                         ),
                                 ),
                         )
@@ -111,7 +114,7 @@ pub(super) fn render_settings_tab_about_update(
                                 ))
                                 .child(settings_btn(
                                     "set-open-releases",
-                                    "发行版 ↗",
+                                    tr("发行版 ↗", "Releases ↗"),
                                     None,
                                     SettingsBtnStyle::Subtle,
                                     true,
@@ -138,28 +141,31 @@ pub(super) fn render_settings_tab_about_update(
                             div()
                                 .text_xs()
                                 .text_color(p.text_dim)
-                                .child("渲染引擎：Rust + GPUI (Direct3D 11)"),
+                                .child(tr(
+                                    "渲染引擎：Rust + GPUI (Direct3D 11)",
+                                    "Engine: Rust + GPUI (Direct3D 11)",
+                                )),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_dim)
-                                .child("形态：单文件便携版"),
+                                .child(tr("形态：单文件便携版", "Format: Single Portable EXE")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_dim)
-                                .child("网络策略：零后台常驻"),
+                                .child(tr("网络策略：零后台常驻", "Network: Zero Background Daemons")),
                         ),
                 ),
         )
         // Version Update Section
         .child(settings_section(
-            "版本更新（GitHub Releases）",
+            tr("版本更新（GitHub Releases）", "Updates (GitHub Releases)"),
             Some(
                 settings_status_badge(
-                    "仅手动按需检查",
+                    tr("仅手动按需检查", "Manual On-Demand Only"),
                     p.accent,
                     p.text_muted,
                     p.surface,
@@ -179,19 +185,33 @@ pub(super) fn render_settings_tab_about_update(
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child("启动时绝不联网或驻留后台服务；点击检查后通过 Windows 原生 WinHTTP（自动跟随系统代理）查询新版本，下载后自动校验 SHA-256。"),
+                                .child(tr(
+                                    "启动时绝不联网或驻留后台服务；点击检查后通过 Windows 原生 WinHTTP（自动跟随系统代理）查询新版本，下载后自动校验 SHA-256。",
+                                    "Never connects on startup or runs background services. Clicking Check queries GitHub Releases via native WinHTTP (using system proxy) and verifies SHA-256.",
+                                )),
                         )
                         .when_some(this.app_release.as_ref(), |el, rel| {
                             let status_line = if rel.is_newer {
+                                let size_str = if rel.asset_size > 0 {
+                                    format_file_size(rel.asset_size)
+                                } else {
+                                    tr("查看发布页", "View release page").to_string()
+                                };
+                                if is_en() {
+                                    format!(
+                                        "New version {} available (published {} · {size_str})",
+                                        rel.tag_name, rel.published_at
+                                    )
+                                } else {
+                                    format!(
+                                        "发现新版本 {}（发布于 {} · {size_str}）",
+                                        rel.tag_name, rel.published_at
+                                    )
+                                }
+                            } else if is_en() {
                                 format!(
-                                    "发现新版本 {}（发布于 {} · {}）",
-                                    rel.tag_name,
-                                    rel.published_at,
-                                    if rel.asset_size > 0 {
-                                        format_file_size(rel.asset_size)
-                                    } else {
-                                        "查看发布页".to_string()
-                                    }
+                                    "✓ Up to date (latest release {} · {})",
+                                    rel.tag_name, rel.published_at
                                 )
                             } else {
                                 format!(
@@ -365,9 +385,9 @@ pub(super) fn render_settings_tab_about_update(
                                 .child(settings_btn(
                                     "set-app-check",
                                     if this.app_update_checking {
-                                        "检查中…"
+                                        tr("检查中…", "Checking…")
                                     } else {
-                                        "检查新版本"
+                                        tr("检查新版本", "Check for Updates")
                                     },
                                     Some(icons::REFRESH),
                                     if this.app_release.is_none() {
@@ -386,7 +406,11 @@ pub(super) fn render_settings_tab_about_update(
                                     |el, rel| {
                                         el.child(settings_btn(
                                             "set-app-dl",
-                                            format!("下载并准备更新 {}", rel.tag_name),
+                                            if is_en() {
+                                                format!("Download Update {}", rel.tag_name)
+                                            } else {
+                                                format!("下载并准备更新 {}", rel.tag_name)
+                                            },
                                             None,
                                             SettingsBtnStyle::Primary,
                                             !busy,
@@ -399,8 +423,12 @@ pub(super) fn render_settings_tab_about_update(
                                 )
                                 .when_some(this.staged_app_update.as_ref(), |el, staged| {
                                     let label = match staged {
-                                        StagedAppUpdate::ReadyToRestart { .. } => "立即替换并重启",
-                                        StagedAppUpdate::ManualFolder { .. } => "打开更新文件夹",
+                                        StagedAppUpdate::ReadyToRestart { .. } => {
+                                            tr("立即替换并重启", "Replace & Restart Now")
+                                        }
+                                        StagedAppUpdate::ManualFolder { .. } => {
+                                            tr("打开更新文件夹", "Open Update Folder")
+                                        }
                                     };
                                     el.child(settings_btn(
                                         "set-app-apply",
@@ -417,7 +445,7 @@ pub(super) fn render_settings_tab_about_update(
                             let url = rel.html_url.clone();
                             el.child(settings_btn(
                                 "set-app-rel-web",
-                                "本次发布页 ↗",
+                                tr("本次发布页 ↗", "Release Notes ↗"),
                                 None,
                                 SettingsBtnStyle::Subtle,
                                 true,
