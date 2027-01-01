@@ -155,7 +155,8 @@ pub(super) fn compute_toolbar_overflow(
     } else {
         0.0
     };
-    let left_w = 348.0 + cmp_extra;
+    let reader_extra = 84.0;
+    let left_w = 348.0 + cmp_extra + reader_extra;
     let right_w = 152.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
@@ -318,6 +319,20 @@ pub(super) fn render_toolbar(
             this,
             cx,
             |t, w, cx| t.toggle_compare_mode(w, cx),
+        ))
+        .child(glass_pill_btn_accent(
+            "tb-reader-mode",
+            format!("{} ▾", this.config.reading_mode.short_label()),
+            this.show_reader_menu
+                || this.config.reading_mode != crate::reader_mode::ReadingMode::Single,
+            !this.compare_active,
+            p,
+            p.accent,
+            liquid_glass,
+            cx.listener(|t, _, _, cx| {
+                t.show_reader_menu = !t.show_reader_menu;
+                cx.notify();
+            }),
         ));
 
     // Priority+ center group: items that don't fit cleanly collapse into the `»` overflow dropdown.

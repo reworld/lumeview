@@ -569,6 +569,15 @@ pub(super) fn render_help_overlay(
         ),
         (
             format!(
+                "{} / {} / {}",
+                k(AppAction::CycleReadingMode),
+                k(AppAction::ToggleReadingDirection),
+                k(AppAction::ToggleReaderCoverSingle)
+            ),
+            "循环阅读模式（双页/卷轴/条漫/网格）/ LTR⇄RTL / 封面单页".into(),
+        ),
+        (
+            format!(
                 "{} / {}",
                 k(AppAction::ToggleFavoriteCurrent),
                 k(AppAction::ExportFavorites)

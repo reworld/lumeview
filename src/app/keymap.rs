@@ -234,6 +234,9 @@ pub enum AppAction {
     ZoomFitWidth,
     ToggleLockZoom,
     ToggleSlideshow,
+    CycleReadingMode,
+    ToggleReadingDirection,
+    ToggleReaderCoverSingle,
 
     // Transform & tools
     RotateCw,
@@ -288,6 +291,9 @@ impl AppAction {
         Self::ZoomFitWidth,
         Self::ToggleLockZoom,
         Self::ToggleSlideshow,
+        Self::CycleReadingMode,
+        Self::ToggleReadingDirection,
+        Self::ToggleReaderCoverSingle,
         // Transform & tools
         Self::RotateCw,
         Self::RotateCcw,
@@ -337,6 +343,9 @@ impl AppAction {
             Self::ZoomFitWidth => "zoom_fit_width",
             Self::ToggleLockZoom => "toggle_lock_zoom",
             Self::ToggleSlideshow => "toggle_slideshow",
+            Self::CycleReadingMode => "cycle_reading_mode",
+            Self::ToggleReadingDirection => "toggle_reading_direction",
+            Self::ToggleReaderCoverSingle => "toggle_reader_cover_single",
             Self::RotateCw => "rotate_cw",
             Self::RotateCcw => "rotate_ccw",
             Self::FlipH => "flip_h",
@@ -388,6 +397,9 @@ impl AppAction {
             Self::ZoomFitWidth => "缩放：适应宽度",
             Self::ToggleLockZoom => "锁定跨图缩放",
             Self::ToggleSlideshow => "幻灯片自动播放",
+            Self::CycleReadingMode => "切换阅读模式（单页/双页/卷轴/条漫/网格）",
+            Self::ToggleReadingDirection => "切换阅读方向（LTR ⇄ 日漫 RTL）",
+            Self::ToggleReaderCoverSingle => "切换双页封面单页对齐",
             Self::RotateCw => "顺时针旋转 90°",
             Self::RotateCcw => "逆时针旋转 90°",
             Self::FlipH => "水平翻转",
@@ -435,7 +447,10 @@ impl AppAction {
             | Self::ZoomFitWindow
             | Self::ZoomFitWidth
             | Self::ToggleLockZoom
-            | Self::ToggleSlideshow => ShortcutCategory::ViewAndPanels,
+            | Self::ToggleSlideshow
+            | Self::CycleReadingMode
+            | Self::ToggleReadingDirection
+            | Self::ToggleReaderCoverSingle => ShortcutCategory::ViewAndPanels,
 
             Self::RotateCw
             | Self::RotateCcw
@@ -485,6 +500,9 @@ impl AppAction {
             | Self::ToggleGallery
             | Self::ToggleFolderTree
             | Self::ToggleFavoriteCurrent
+            | Self::CycleReadingMode
+            | Self::ToggleReadingDirection
+            | Self::ToggleReaderCoverSingle
             | Self::VideoScreenshot
             | Self::VideoAbLoop => ShortcutScope::Global,
 
@@ -535,6 +553,9 @@ impl AppAction {
             Self::ZoomFitWidth => KeyChord::plain("w"),
             Self::ToggleLockZoom => KeyChord::plain("z"),
             Self::ToggleSlideshow => KeyChord::plain("s"),
+            Self::CycleReadingMode => KeyChord::shift("m"),
+            Self::ToggleReadingDirection => KeyChord::shift("d"),
+            Self::ToggleReaderCoverSingle => KeyChord::shift("c"),
 
             Self::RotateCw => KeyChord::plain("r"),
             Self::RotateCcw => KeyChord::plain("l"),

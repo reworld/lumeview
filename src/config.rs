@@ -1,5 +1,6 @@
 use crate::folder::{MediaFilter, SortBy};
 use crate::folder_tree::FolderSortBy;
+use crate::reader_mode::{ReadingDirection, ReadingMode};
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
 use serde::{Deserialize, Serialize};
@@ -163,6 +164,11 @@ pub struct AppConfig {
     pub quick_archive_move: bool,
     pub recent_dirs: Vec<String>,
     pub keybindings: BTreeMap<String, String>,
+    pub reading_mode: ReadingMode,
+    pub reading_direction: ReadingDirection,
+    pub reader_cover_single: bool,
+    pub reader_wide_solo: bool,
+    pub reader_flow_width_pct: u8,
 }
 
 impl Default for AppConfig {
@@ -214,6 +220,11 @@ impl Default for AppConfig {
             quick_archive_move: false,
             recent_dirs: Vec::new(),
             keybindings: BTreeMap::new(),
+            reading_mode: ReadingMode::Single,
+            reading_direction: ReadingDirection::Ltr,
+            reader_cover_single: true,
+            reader_wide_solo: true,
+            reader_flow_width_pct: 82,
         }
     }
 }
@@ -249,6 +260,7 @@ impl AppConfig {
         self.recent_dirs.retain(|s| !s.trim().is_empty());
         self.recent_dirs.truncate(5);
         crate::app::keymap::sanitize_overrides(&mut self.keybindings);
+        self.reader_flow_width_pct = self.reader_flow_width_pct.clamp(50, 100);
     }
 
     /// Records a recently opened directory at the front of the local history list (max 5).

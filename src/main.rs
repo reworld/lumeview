@@ -16,6 +16,7 @@ mod icons;
 mod metadata;
 mod mpv;
 mod raw;
+mod reader_mode;
 mod smart_cull;
 mod theme;
 mod thumb_cache;

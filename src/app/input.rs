@@ -110,6 +110,9 @@ impl LumeView {
                 } else if self.show_video_enhance_menu {
                     self.show_video_enhance_menu = false;
                     cx.notify();
+                } else if self.show_reader_menu {
+                    self.show_reader_menu = false;
+                    cx.notify();
                 } else if self.show_sort_menu {
                     self.show_sort_menu = false;
                     cx.notify();
@@ -134,6 +137,9 @@ impl LumeView {
                     self.toggle_color_picker(cx);
                 } else if self.compare_active {
                     self.exit_compare_mode(window, cx);
+                } else if self.config.reading_mode == crate::reader_mode::ReadingMode::GridOverview
+                {
+                    self.set_reading_mode(crate::reader_mode::ReadingMode::Single, window, cx);
                 } else if !self.gallery_selection.is_empty() {
                     self.clear_gallery_selection(cx);
                 } else if self.expected_fullscreen || window.is_fullscreen() {
@@ -311,8 +317,36 @@ impl LumeView {
                     self.video_seek_by(5.0, window, cx);
                 }
             }
-            "left" | "pageup" | "a" if plain => self.navigate(-1, window, cx),
-            "right" | "pagedown" | "d" if plain => self.navigate(1, window, cx),
+            "left" | "a" if plain => {
+                let delta = if self.config.reading_direction
+                    == crate::reader_mode::ReadingDirection::Rtl
+                    && matches!(
+                        self.config.reading_mode,
+                        crate::reader_mode::ReadingMode::Single
+                            | crate::reader_mode::ReadingMode::DoublePage
+                    ) {
+                    1
+                } else {
+                    -1
+                };
+                self.navigate(delta, window, cx);
+            }
+            "right" | "d" if plain => {
+                let delta = if self.config.reading_direction
+                    == crate::reader_mode::ReadingDirection::Rtl
+                    && matches!(
+                        self.config.reading_mode,
+                        crate::reader_mode::ReadingMode::Single
+                            | crate::reader_mode::ReadingMode::DoublePage
+                    ) {
+                    -1
+                } else {
+                    1
+                };
+                self.navigate(delta, window, cx);
+            }
+            "pageup" if plain => self.navigate(-1, window, cx),
+            "pagedown" if plain => self.navigate(1, window, cx),
             "home" if plain => self.select_index(0, window, cx),
             "end" if plain => {
                 if !self.entries.is_empty() {
@@ -381,6 +415,9 @@ impl LumeView {
             AppAction::ZoomFitWidth => self.set_zoom_mode(ZoomMode::FitWidth, cx),
             AppAction::ToggleLockZoom => self.toggle_lock_zoom(cx),
             AppAction::ToggleSlideshow => self.toggle_slideshow(window, cx),
+            AppAction::CycleReadingMode => self.cycle_reading_mode(window, cx),
+            AppAction::ToggleReadingDirection => self.toggle_reading_direction(cx),
+            AppAction::ToggleReaderCoverSingle => self.toggle_reader_cover_single(cx),
             AppAction::RotateCw => self.rotate_cw(window, cx),
             AppAction::RotateCcw => self.rotate_ccw(window, cx),
             AppAction::FlipH => self.flip_h(window, cx),

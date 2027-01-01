@@ -65,15 +65,196 @@ impl LumeView {
         if len == 0 {
             return;
         }
-        let cur = self.current_index.unwrap_or(0) as isize;
-        let next = if self.config.wrap_around {
-            (cur + delta).rem_euclid(len as isize) as usize
+        let cur = self.current_index.unwrap_or(0);
+        let next = if self.config.reading_mode == crate::reader_mode::ReadingMode::DoublePage
+            && self.active_video.is_none()
+        {
+            crate::reader_mode::compute_next_spread_index(
+                cur,
+                delta,
+                len,
+                self.config.reader_cover_single,
+                self.config.reader_wide_solo,
+                self.config.wrap_around,
+                |i| self.reader_entry_is_wide(i),
+            )
+        } else if self.config.wrap_around {
+            (cur as isize + delta).rem_euclid(len as isize) as usize
         } else {
-            (cur + delta).clamp(0, len as isize - 1) as usize
+            (cur as isize + delta).clamp(0, len as isize - 1) as usize
         };
         if self.current_index != Some(next) {
             self.select_index(next, window, cx);
+            if self.config.reading_mode != crate::reader_mode::ReadingMode::Single {
+                self.reader_prefetch_active(cx);
+            }
         }
+    }
+
+    pub fn reader_entry_is_wide(&self, idx: usize) -> bool {
+        let Some(entry) = self.entries.get(idx) else {
+            return false;
+        };
+        if let Some(dec) = self.cache.peek(&entry.path) {
+            return crate::reader_mode::is_wide_aspect(dec.meta.orig_width, dec.meta.orig_height);
+        }
+        false
+    }
+
+    pub fn reader_current_spread(&self) -> Vec<usize> {
+        let len = self.entries.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let cur = self.current_index.unwrap_or(0);
+        let raw = crate::reader_mode::compute_spread_indices(
+            cur,
+            len,
+            self.config.reader_cover_single,
+            self.config.reader_wide_solo,
+            |i| self.reader_entry_is_wide(i),
+        );
+        crate::reader_mode::order_spread_for_display(&raw, self.config.reading_direction)
+    }
+
+    pub fn reader_prefetch_active(&mut self, cx: &mut Context<Self>) {
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let cache_gen = self.cache.current_generation();
+        let cur = self.current_index.unwrap_or(0);
+        match self.config.reading_mode {
+            crate::reader_mode::ReadingMode::Single => {}
+            crate::reader_mode::ReadingMode::DoublePage => {
+                let spread = self.reader_current_spread();
+                for &idx in &spread {
+                    if let Some(entry) = self.entries.get(idx)
+                        && entry.kind() != crate::folder::MediaKind::Video
+                    {
+                        self.cache.request_full(&entry.path, 0, cache_gen);
+                    }
+                }
+                // Prefetch neighboring spreads for zero-flash page turns.
+                for offset in [1isize, 2, -1, -2] {
+                    let target = cur as isize + offset;
+                    if target >= 0 && (target as usize) < len {
+                        let entry = &self.entries[target as usize];
+                        if entry.kind() != crate::folder::MediaKind::Video {
+                            self.cache.request_full(&entry.path, 2, cache_gen);
+                        }
+                    }
+                }
+            }
+            crate::reader_mode::ReadingMode::VerticalFlow
+            | crate::reader_mode::ReadingMode::WebtoonSeamless => {
+                // Virtualized decode window: full-res within +-4 pages, thumbs slightly wider.
+                let start = cur.saturating_sub(3);
+                let end = (cur + 5).min(len);
+                for idx in start..end {
+                    let entry = &self.entries[idx];
+                    if entry.kind() != crate::folder::MediaKind::Video {
+                        let prio = if idx == cur { 0 } else { 1 };
+                        self.cache
+                            .request_full_with_dim(&entry.path, prio, cache_gen, 1800);
+                    }
+                }
+                let t_start = cur.saturating_sub(10);
+                let t_end = (cur + 14).min(len);
+                for idx in t_start..t_end {
+                    let entry = &self.entries[idx];
+                    if self.cache.get_thumb(&entry.path).is_none() {
+                        self.cache.request_thumb(&entry.path);
+                    }
+                }
+            }
+            crate::reader_mode::ReadingMode::GridOverview => {
+                let start = cur.saturating_sub(24);
+                let end = (cur + 48).min(len);
+                for idx in start..end {
+                    let entry = &self.entries[idx];
+                    if self.cache.get_thumb(&entry.path).is_none() {
+                        self.cache.request_thumb(&entry.path);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_reading_mode(
+        &mut self,
+        mode: crate::reader_mode::ReadingMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.reading_mode == mode {
+            self.show_reader_menu = false;
+            cx.notify();
+            return;
+        }
+        self.config.reading_mode = mode;
+        self.config.save();
+        self.show_reader_menu = false;
+        self.reader_prefetch_active(cx);
+        let dir_hint = if mode == crate::reader_mode::ReadingMode::DoublePage {
+            format!(" · {}", self.config.reading_direction.short_label())
+        } else {
+            String::new()
+        };
+        self.show_toast(format!("阅读模式: {}{dir_hint}", mode.label()), cx);
+        cx.notify();
+    }
+
+    pub fn cycle_reading_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.config.reading_mode.next();
+        self.set_reading_mode(next, window, cx);
+    }
+
+    pub fn toggle_reading_direction(&mut self, cx: &mut Context<Self>) {
+        self.config.reading_direction = self.config.reading_direction.toggle();
+        self.config.save();
+        self.show_toast(
+            format!("翻页方向: {}", self.config.reading_direction.short_label()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_reader_cover_single(&mut self, cx: &mut Context<Self>) {
+        self.config.reader_cover_single = !self.config.reader_cover_single;
+        self.config.save();
+        self.reader_prefetch_active(cx);
+        self.show_toast(
+            if self.config.reader_cover_single {
+                "双页封面单页对齐: 开启"
+            } else {
+                "双页封面单页对齐: 关闭"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_reader_wide_solo(&mut self, cx: &mut Context<Self>) {
+        self.config.reader_wide_solo = !self.config.reader_wide_solo;
+        self.config.save();
+        self.reader_prefetch_active(cx);
+        self.show_toast(
+            if self.config.reader_wide_solo {
+                "横向跨页宽图自动独占: 开启"
+            } else {
+                "横向跨页宽图自动独占: 关闭"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_reader_flow_width_pct(&mut self, pct: u8, cx: &mut Context<Self>) {
+        self.config.reader_flow_width_pct = pct.clamp(50, 100);
+        self.config.save();
+        cx.notify();
     }
 
     pub fn step_frame(&mut self, delta: isize, cx: &mut Context<Self>) {

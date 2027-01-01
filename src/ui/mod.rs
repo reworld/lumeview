@@ -27,6 +27,7 @@ mod folder_tree;
 mod gallery;
 mod inspector;
 mod overlays;
+mod reader_view;
 mod settings;
 mod settings_shortcuts;
 mod smart_cull_modal;
@@ -121,9 +122,14 @@ pub fn render_root(
             None
         };
     let show_single_anim_bar = !this.compare_active && is_anim_img && this.active_image.is_some();
+    let is_reader_multi_mode = has_media
+        && !this.compare_active
+        && !is_video
+        && this.config.reading_mode != crate::reader_mode::ReadingMode::Single;
     let show_minimal_image_bar = show_chrome
         && this.minimal_mode
         && !this.compare_active
+        && !is_reader_multi_mode
         && has_media
         && !this.color_picker_active
         && !this.show_settings
@@ -131,6 +137,7 @@ pub fn render_root(
         && !this.rename_active
         && !this.show_quick_archive
         && !this.show_smart_cull
+        && !this.show_reader_menu
         && this.context_menu_pos.is_none()
         && !show_single_video_bar
         && !show_single_anim_bar
@@ -247,6 +254,8 @@ pub fn render_root(
                         .relative()
                         .child(if this.compare_active {
                             crate::ui_compare::render_compare_view(this, p, cx).into_any_element()
+                        } else if is_reader_multi_mode {
+                            reader_view::render_reader_view(this, p, liquid_glass, cx)
                         } else if has_media {
                             render_viewport_canvas(
                                 this,
@@ -463,6 +472,14 @@ pub fn render_root(
         })
         .when(this.show_smart_cull, |el| {
             el.child(smart_cull_modal::render_smart_cull_overlay(
+                this,
+                p,
+                liquid_glass,
+                cx,
+            ))
+        })
+        .when(this.show_reader_menu, |el| {
+            el.child(reader_view::render_reader_mode_menu(
                 this,
                 p,
                 liquid_glass,
