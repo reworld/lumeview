@@ -575,6 +575,7 @@ mod win_mpv {
     const MPV_END_FILE_REASON_EOF: c_int = 0;
     const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
+    const MPV_LOG_LEVEL_ERROR: c_int = 20;
     const MPV_LOG_LEVEL_WARN: c_int = 30;
 
     #[repr(C)]
@@ -849,6 +850,7 @@ mod win_mpv {
         file_loaded: bool,
         meta_probed_after_load: bool,
         verbose_logs_enabled: bool,
+        last_error_log: Option<Box<str>>,
         applied_vf: String,
         image_lut_active: bool,
         last_runtime_probe: Instant,
@@ -958,6 +960,7 @@ mod win_mpv {
                 file_loaded: false,
                 meta_probed_after_load: false,
                 verbose_logs_enabled: false,
+                last_error_log: None,
                 applied_vf: init.applied_vf,
                 image_lut_active: init.image_lut_active,
                 last_runtime_probe: Instant::now(),
@@ -994,10 +997,17 @@ mod win_mpv {
                 last_pan: (0.0, 0.0),
             };
 
-            // Only subscribe to verbose log messages when `d3d11vpp` enhancements are requested
-            // so standard and interpolation-only playback stay completely quiet.
+            // Subscribe to `error` logs by default so playback failures surface the real
+            // underlying FFmpeg/HTTP/demuxer reason instead of only generic `loading failed`.
+            // Upgrade to `v` only when `d3d11vpp` enhancements are requested.
             if player.enhance.vsr_requested || player.enhance.true_hdr_requested {
                 player.set_verbose_logs(true);
+            } else if let Some(req) = player.lib.mpv_request_log_messages
+                && let Ok(lvl) = CString::new("error")
+            {
+                unsafe {
+                    let _ = req(player.handle, lvl.as_ptr());
+                }
             }
 
             let path_utf8 = path.to_string_lossy();
@@ -1010,7 +1020,7 @@ mod win_mpv {
                 return;
             }
             if let Some(req) = self.lib.mpv_request_log_messages {
-                let target = if enable { "v" } else { "no" };
+                let target = if enable { "v" } else { "error" };
                 if let Ok(lvl) = CString::new(target) {
                     unsafe {
                         let _ = req(self.handle, lvl.as_ptr());
@@ -1505,9 +1515,24 @@ mod win_mpv {
             if msg.text.is_null() || msg.prefix.is_null() {
                 return false;
             }
+            let prefix_bytes = unsafe { CStr::from_ptr(msg.prefix) }.to_bytes();
+            if msg.log_level > 0 && msg.log_level <= MPV_LOG_LEVEL_ERROR {
+                let text = unsafe { CStr::from_ptr(msg.text) }.to_string_lossy();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let prefix = String::from_utf8_lossy(prefix_bytes);
+                    let summary = format!("[{prefix}] {trimmed}");
+                    let clipped = if summary.chars().count() > 240 {
+                        let s: String = summary.chars().take(240).collect();
+                        format!("{s}…")
+                    } else {
+                        summary
+                    };
+                    self.last_error_log = Some(clipped.into_boxed_str());
+                }
+            }
             // Fast raw-byte prefix filter avoids UTF-8 decoding and heap allocation for the
             // vast majority of unrelated verbose libmpv log lines.
-            let prefix_bytes = unsafe { CStr::from_ptr(msg.prefix) }.to_bytes();
             let is_d3d11vpp = prefix_bytes == b"d3d11vpp";
             let is_vf = prefix_bytes == b"vf";
             if !is_d3d11vpp && !is_vf {
@@ -1609,6 +1634,7 @@ mod win_mpv {
                         upd.changed = true;
                         if ev.event_id == MPV_EVENT_FILE_LOADED {
                             self.file_loaded = true;
+                            self.last_error_log = None;
                             if let Some(pos) = self.pending_start_seek.take() {
                                 self.refresh_metadata();
                                 need_meta = false;
@@ -1619,10 +1645,14 @@ mod win_mpv {
                     MPV_EVENT_END_FILE if !ev.data.is_null() => {
                         let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                         if end.reason == MPV_END_FILE_REASON_ERROR {
-                            let msg = if crate::i18n::is_en() {
+                            let base = if crate::i18n::is_en() {
                                 format!("libmpv playback failed: {}", self.lib.err_str(end.error))
                             } else {
                                 format!("libmpv 播放失败: {}", self.lib.err_str(end.error))
+                            };
+                            let msg = match self.last_error_log.take() {
+                                Some(detail) => format!("{base}\n{detail}"),
+                                None => base,
                             };
                             self.playing = false;
                             self.ended = true;
