@@ -173,7 +173,7 @@ pub(super) fn compute_toolbar_overflow(
         0.0
     };
     let reader_extra = if is_en() { 96.0 } else { 84.0 };
-    let left_w = (if is_en() { 392.0 } else { 348.0 }) + cmp_extra + reader_extra;
+    let left_w = (if is_en() { 456.0 } else { 412.0 }) + cmp_extra + reader_extra;
     let right_w = 152.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
@@ -274,6 +274,19 @@ pub(super) fn render_toolbar(
             this,
             cx,
             |t, w, cx| t.open_folder_dialog(w, cx),
+        ))
+        .child(glass_pill_btn_icon(
+            "tb-url",
+            icons::GLOBE_LINK,
+            icons::IconMotion::PopUp,
+            tr("链接", "URL"),
+            this.url_dialog_active,
+            true,
+            p,
+            p.accent,
+            this,
+            cx,
+            |t, w, cx| t.open_url_dialog(w, cx),
         ))
         .child(sep(p))
         .child({

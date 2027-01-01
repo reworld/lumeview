@@ -791,6 +791,19 @@ pub(super) fn render_minimal_image_bar(
             |t, _, cx| t.zoom_by(1.25, None, cx),
         ))
         .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(p.border))
+        .child(mini_icon_btn(
+            "min-open-url",
+            icons::GLOBE_LINK,
+            icons::IconMotion::PopUp,
+            tr(
+                "打开网络视频链接 (Ctrl+U)",
+                "Open Network Video URL (Ctrl+U)",
+            ),
+            p,
+            this,
+            cx,
+            |t, w, cx| t.open_url_dialog(w, cx),
+        ))
         .child(
             div()
                 .id("min-open-enhanced")

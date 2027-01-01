@@ -1463,7 +1463,7 @@ pub(super) fn render_context_menu(
             CheckerMode::Light => tr("浅色", "Light"),
         }
     );
-    let main_est_h: f32 = if is_video { 386.0 } else { 378.0 };
+    let main_est_h: f32 = if is_video { 414.0 } else { 406.0 };
     let top = pos.1.clamp(8.0, (win_h - main_est_h - 8.0).max(8.0));
     let sub_w: f32 = 204.0;
     let sub_est_h: f32 = if is_video { 188.0 } else { 296.0 };
@@ -1506,6 +1506,17 @@ pub(super) fn render_context_menu(
             Box::new(cx.listener(|t, _, w, cx| {
                 t.close_context_menu(cx);
                 t.toggle_minimal_mode(w, cx);
+            })),
+        ))
+        .child(item(
+            "ctx-open-url",
+            tr("打开网络视频链接…", "Open Network Video URL…").into(),
+            "Ctrl+U",
+            false,
+            false,
+            Box::new(cx.listener(|t, _, w, cx| {
+                t.close_context_menu(cx);
+                t.open_url_dialog(w, cx);
             })),
         ))
         .when(has_entry, |el| {
