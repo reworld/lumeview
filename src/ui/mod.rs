@@ -29,6 +29,7 @@ mod inspector;
 mod overlays;
 mod settings;
 mod settings_shortcuts;
+mod smart_cull_modal;
 mod titlebar;
 mod toolbar;
 mod video_controls;
@@ -129,6 +130,7 @@ pub fn render_root(
         && !this.show_help
         && !this.rename_active
         && !this.show_quick_archive
+        && !this.show_smart_cull
         && this.context_menu_pos.is_none()
         && !show_single_video_bar
         && !show_single_anim_bar
@@ -458,6 +460,14 @@ pub fn render_root(
         })
         .when(this.show_quick_archive, |el| {
             el.child(render_quick_archive_overlay(this, p, cx))
+        })
+        .when(this.show_smart_cull, |el| {
+            el.child(smart_cull_modal::render_smart_cull_overlay(
+                this,
+                p,
+                liquid_glass,
+                cx,
+            ))
         })
         .when(this.rename_active, |el| {
             el.child(render_rename_overlay(this, p, cx))

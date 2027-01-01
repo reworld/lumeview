@@ -426,6 +426,86 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<Arc<RenderImage>> {
     )])))
 }
 
+/// Decodes a compact grayscale thumbnail `(width, height, luma8)` for fast sharpness scoring
+/// and perceptual hashing without allocating GPU textures.
+pub fn decode_thumbnail_luma(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (w, h, pixels, is_bgra) = match ext.as_str() {
+        "svg" | "svgz" => {
+            let img = decode_svg(path, ext == "svgz", max_dim)?.0;
+            let (w, h) = img.dimensions();
+            (w, h, img.into_raw(), false)
+        }
+        "jxl" => {
+            let (full, _, _) = decode_jxl(path)?;
+            let small = resize_fit(full, max_dim);
+            let (w, h) = small.dimensions();
+            (w, h, small.into_raw(), false)
+        }
+        _ if is_supported_raw(path) => {
+            let img = decode_raw_thumbnail(path, max_dim)?;
+            let (w, h) = img.dimensions();
+            (w, h, img.into_raw(), false)
+        }
+        _ if is_wic_modern_ext(&ext) => {
+            let bgra = decode_wic_thumbnail(path, max_dim)?;
+            let (w, h) = bgra.dimensions();
+            (w, h, bgra.into_raw(), true)
+        }
+        "jpg" | "jpeg" | "jpe" | "jfif" => {
+            let img = if let Some(exif_thumb) = extract_jpeg_exif_thumbnail(path, max_dim) {
+                exif_thumb
+            } else {
+                let orient = read_exif_orientation(path);
+                let reader = open_image_reader(path, &ext)?;
+                let dec = reader
+                    .decode()
+                    .with_context(|| format!("缩略图解码失败: {}", path.display()))?;
+                let small = resize_fit(dec.into_rgba8(), max_dim);
+                if orient != 1 {
+                    apply_orientation_dyn(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+                } else {
+                    small
+                }
+            };
+            let (w, h) = img.dimensions();
+            (w, h, img.into_raw(), false)
+        }
+        _ => {
+            let orient = read_exif_orientation(path);
+            let reader = open_image_reader(path, &ext)?;
+            let dec = reader
+                .decode()
+                .with_context(|| format!("缩略图解码失败: {}", path.display()))?;
+            let small = resize_fit(dec.into_rgba8(), max_dim);
+            let img = if orient != 1 {
+                apply_orientation_dyn(DynamicImage::ImageRgba8(small), orient).into_rgba8()
+            } else {
+                small
+            };
+            let (w, h) = img.dimensions();
+            (w, h, img.into_raw(), false)
+        }
+    };
+
+    let mut luma = Vec::with_capacity((w as usize).saturating_mul(h as usize));
+    for px in pixels.as_chunks::<4>().0 {
+        let (r, g, b) = if is_bgra {
+            (px[2] as u32, px[1] as u32, px[0] as u32)
+        } else {
+            (px[0] as u32, px[1] as u32, px[2] as u32)
+        };
+        // Fast BT.709 integer luma approximation: (54*R + 183*G + 19*B) >> 8
+        luma.push(((54 * r + 183 * g + 19 * b) >> 8) as u8);
+    }
+    Ok((w, h, luma))
+}
+
 /// Extracts an embedded EXIF IFD1 JPEG thumbnail by reading at most the first 128 KB of a JPEG.
 fn extract_jpeg_exif_thumbnail(path: &Path, max_dim: u32) -> Option<RgbaImage> {
     let mut file = fs::File::open(path).ok()?;

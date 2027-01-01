@@ -54,6 +54,7 @@ enum FilterBarAction {
     ExportFavs,
     WriteFavXmp,
     ToggleArchive,
+    SmartCull,
     ExtFilter(Option<String>),
 }
 
@@ -82,6 +83,10 @@ impl FilterBarAction {
             }
             Self::ToggleArchive => {
                 t.toggle_quick_archive(cx);
+                true
+            }
+            Self::SmartCull => {
+                t.toggle_or_run_smart_cull(cx);
                 true
             }
             Self::ExtFilter(ext) => {
@@ -222,6 +227,33 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
         false,
         FilterSection::Scope,
         FilterBarAction::ToggleArchive,
+    );
+    let scull_label = if this.smart_cull_busy {
+        let (d, tot) = this.smart_cull_progress;
+        let pct = (d * 100).checked_div(tot).unwrap_or(0);
+        format!("选图 {pct}%")
+    } else if let Some(rep) = &this.smart_cull_report {
+        if rep.groups.is_empty() {
+            "选图 (0)".to_string()
+        } else {
+            format!("选图 ({}组)", rep.groups.len())
+        }
+    } else {
+        "聪明选图".to_string()
+    };
+    let scull_active = this.show_smart_cull
+        || this.smart_cull_busy
+        || this
+            .smart_cull_report
+            .as_ref()
+            .is_some_and(|r| !r.groups.is_empty());
+    push_item(
+        "flt-smart-cull".into(),
+        scull_label,
+        scull_active,
+        false,
+        FilterSection::Scope,
+        FilterBarAction::SmartCull,
     );
     if fav_count > 0 {
         push_item(

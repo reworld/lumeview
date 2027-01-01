@@ -16,6 +16,7 @@ mod icons;
 mod metadata;
 mod mpv;
 mod raw;
+mod smart_cull;
 mod theme;
 mod thumb_cache;
 mod ui;

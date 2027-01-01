@@ -124,6 +124,9 @@ impl LumeView {
                     self.recording_shortcut = None;
                     self.shortcut_conflict_msg = None;
                     cx.notify();
+                } else if self.show_smart_cull {
+                    self.show_smart_cull = false;
+                    cx.notify();
                 } else if self.show_help {
                     self.show_help = false;
                     cx.notify();

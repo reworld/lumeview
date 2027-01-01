@@ -771,4 +771,207 @@ impl LumeView {
         })
         .detach();
     }
+
+    pub fn clear_smart_cull(&mut self) {
+        if let Some(flag) = self.smart_cull_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.smart_cull_gen = self.smart_cull_gen.wrapping_add(1);
+        self.smart_cull_busy = false;
+        self.smart_cull_progress = (0, 0);
+        self.smart_cull_report = None;
+        self.show_smart_cull = false;
+    }
+
+    pub fn toggle_or_run_smart_cull(&mut self, cx: &mut Context<Self>) {
+        if self.smart_cull_busy || self.smart_cull_report.is_some() {
+            self.show_smart_cull = !self.show_smart_cull;
+            cx.notify();
+            return;
+        }
+        self.start_smart_cull_scan(cx);
+    }
+
+    pub fn start_smart_cull_scan(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<ImageEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.kind() != crate::folder::MediaKind::Video)
+            .cloned()
+            .collect();
+        let total = targets.len();
+        if total < 2 {
+            self.show_toast("当前列表不足 2 张图片，无需进行连拍/相似分组", cx);
+            return;
+        }
+        if let Some(flag) = self.smart_cull_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.smart_cull_gen = self.smart_cull_gen.wrapping_add(1);
+        let scan_gen = self.smart_cull_gen;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.smart_cull_cancel = Some(Arc::clone(&cancel));
+        self.smart_cull_busy = true;
+        self.smart_cull_progress = (0, total);
+        self.show_smart_cull = true;
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done_worker = Arc::clone(&done);
+        let cancel_worker = Arc::clone(&cancel);
+        std::thread::Builder::new()
+            .name("lumeview-smart-cull".into())
+            .spawn(move || {
+                let report =
+                    crate::smart_cull::analyze_entries(&targets, done_worker, cancel_worker);
+                let _ = tx.send(report);
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let cur = done.load(std::sync::atomic::Ordering::Relaxed).min(total);
+                match rx.try_recv() {
+                    Ok(report) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.smart_cull_gen != scan_gen {
+                                return;
+                            }
+                            this.smart_cull_busy = false;
+                            this.smart_cull_cancel = None;
+                            this.smart_cull_progress = (total, total);
+                            let group_cnt = report.groups.len();
+                            let scanned = report.scanned_count;
+                            this.smart_cull_report = Some(report);
+                            if group_cnt == 0 {
+                                this.show_toast(
+                                    format!("已扫描 {scanned} 张图片，未发现连拍或相似重复图"),
+                                    cx,
+                                );
+                            } else {
+                                this.show_toast(
+                                    format!(
+                                        "已识别 {group_cnt} 组连拍 / 相似图，已标出每组最清晰照片"
+                                    ),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.smart_cull_gen == scan_gen {
+                                this.smart_cull_busy = false;
+                                this.smart_cull_cancel = None;
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                if this.smart_cull_gen != scan_gen || !this.smart_cull_busy {
+                                    return false;
+                                }
+                                this.smart_cull_progress = (cur, total);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_smart_cull_scan(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.smart_cull_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.smart_cull_gen = self.smart_cull_gen.wrapping_add(1);
+        self.smart_cull_busy = false;
+        self.show_smart_cull = false;
+        cx.notify();
+    }
+
+    pub fn smart_cull_favorite_group_best(&mut self, group_idx: usize, cx: &mut Context<Self>) {
+        let best_key = self
+            .smart_cull_report
+            .as_ref()
+            .and_then(|r| r.groups.get(group_idx))
+            .and_then(|g| g.items.iter().find(|it| it.is_best))
+            .map(|it| (it.fav_key.clone(), it.name.clone()));
+        let Some((key, name)) = best_key else {
+            return;
+        };
+        if self.favorites.insert(key) {
+            save_favorites(&self.favorites);
+            self.show_toast(format!("已收藏组内最佳: {name}"), cx);
+        } else {
+            self.show_toast(format!("已在收藏中: {name}"), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn smart_cull_favorite_all_best(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = &self.smart_cull_report else {
+            return;
+        };
+        let mut added = 0usize;
+        for g in &report.groups {
+            if let Some(best) = g.items.iter().find(|it| it.is_best)
+                && self.favorites.insert(best.fav_key.clone())
+            {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            save_favorites(&self.favorites);
+            self.show_toast(format!("已一键收藏 {added} 张组内最清晰照片"), cx);
+        } else {
+            self.show_toast("全部组内最佳照片均已在收藏中", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn smart_cull_compare_group(
+        &mut self,
+        group_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self
+            .smart_cull_report
+            .as_ref()
+            .and_then(|r| r.groups.get(group_idx))
+            .map(|g| g.items.iter().map(|it| it.path.clone()).collect::<Vec<_>>());
+        let Some(paths) = paths else {
+            return;
+        };
+        self.show_smart_cull = false;
+        self.enter_compare_with_paths(paths, window, cx);
+    }
+
+    pub fn smart_cull_jump_to_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+            self.show_smart_cull = false;
+            self.select_index(idx, window, cx);
+        }
+    }
 }

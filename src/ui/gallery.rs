@@ -139,6 +139,43 @@ pub(super) fn render_gallery_strip(
                                 .child("✓"),
                         )
                 })
+                // Bottom-left Smart Cull burst/similar group badge (#G / #G★).
+                .when_some(
+                    this.smart_cull_report
+                        .as_ref()
+                        .and_then(|r| r.badges.get(&entry.path).copied()),
+                    |el, (group_id, is_best, _sharpness)| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(3.0))
+                                .left(px(3.0))
+                                .px(px(4.0))
+                                .h(px(14.0))
+                                .rounded(px(4.0))
+                                .bg(if is_best {
+                                    rgb(0xf59e0b)
+                                } else {
+                                    rgba(0x0f172ad8)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_best {
+                                    rgb(0x111827)
+                                } else {
+                                    rgb(0xe2e8f0)
+                                })
+                                .child(if is_best {
+                                    format!("#{group_id}★")
+                                } else {
+                                    format!("#{group_id}")
+                                }),
+                        )
+                    },
+                )
                 // Bottom-right VID / RAW / J+R badge.
                 .when(is_video || is_raw || has_paired_raw, |el| {
                     let badge_bg = if is_video {
