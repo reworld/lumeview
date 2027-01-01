@@ -51,10 +51,12 @@ pub(super) fn render_reader_view(
                 .into_any_element()
         }
         ReadingMode::VerticalFlow => {
-            render_vertical_flow_view(this, false, canvas_w, p, liquid_glass, cx).into_any_element()
+            render_vertical_flow_view(this, false, canvas_w, canvas_h, p, liquid_glass, cx)
+                .into_any_element()
         }
         ReadingMode::WebtoonSeamless => {
-            render_vertical_flow_view(this, true, canvas_w, p, liquid_glass, cx).into_any_element()
+            render_vertical_flow_view(this, true, canvas_w, canvas_h, p, liquid_glass, cx)
+                .into_any_element()
         }
         ReadingMode::GridOverview => {
             render_grid_overview_view(this, p, liquid_glass, cx).into_any_element()
@@ -237,25 +239,50 @@ fn render_vertical_flow_view(
     this: &LumeView,
     seamless: bool,
     canvas_w: f32,
+    canvas_h: f32,
     p: Palette,
     _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let total = this.entries.len();
-    let cur = this.current_index.unwrap_or(0).min(total.saturating_sub(1));
-    // Keep at most 12 live images mounted in the GPUI layout/paint tree so scroll & zoom stay
-    // locked at high FPS and D3D11 atlas memory stays bounded.
-    let win_start = cur.saturating_sub(4);
-    let win_end = (cur + 8).min(total);
-    let width_pct = this.config.reader_flow_width_pct.clamp(50, 100) as f32 / 100.0;
-    let zoom = this.reader_zoom.clamp(0.35, 3.0);
+    let col_w = this.reader_flow_col_w(canvas_w);
+    let gap = if seamless { 0.0 } else { 16.0 };
+    let pad_y = if seamless { 0.0 } else { 16.0 };
 
-    // Compute exact column width in pixels so every image gets an exact aspect-matched height
-    // (eliminating Taffy intrinsic-height letterboxing and ensuring 0px seamless stitching).
-    let base_col_w = (canvas_w * width_pct).clamp(200.0, 1440.0);
-    let col_w = (base_col_w * zoom)
-        .round()
-        .clamp(160.0, (canvas_w * 3.0).max(2400.0));
+    // Virtualized infinite scroll: determine the visible page directly from live ScrollHandle
+    // offset so scrolling continuously advances the 9-page live window and automatically unloads
+    // already-read pages above into a single zero-cost top spacer.
+    let scroll_y = (-f32::from(this.reader_flow_scroll.offset().y)).max(0.0);
+    let probe_y = scroll_y + canvas_h * 0.35;
+
+    let mut heights = Vec::with_capacity(total);
+    let mut acc = pad_y;
+    let mut vis_idx = total.saturating_sub(1);
+    let mut found_vis = false;
+    for idx in 0..total {
+        let h = this.reader_flow_item_height(idx, col_w);
+        heights.push(h);
+        if !found_vis && probe_y < acc + h + gap * 0.5 {
+            vis_idx = idx;
+            found_vis = true;
+        }
+        acc += h + gap;
+    }
+
+    let focus = if total == 0 { 0 } else { vis_idx };
+    let win_start = focus.saturating_sub(3);
+    let win_end = (focus + 6).min(total);
+
+    let top_spacer_h: f32 = heights[..win_start]
+        .iter()
+        .map(|&h| h + gap)
+        .sum::<f32>()
+        .max(0.0);
+    let bot_spacer_h: f32 = heights[win_end..]
+        .iter()
+        .map(|&h| h + gap)
+        .sum::<f32>()
+        .max(0.0);
 
     let mut stack = div()
         .w(px(col_w))
@@ -263,74 +290,44 @@ fn render_vertical_flow_view(
         .flex()
         .flex_col()
         .items_center()
-        .when(!seamless, |el| el.gap(px(16.0)).py(px(16.0)))
-        .when(seamless, |el| el.gap(px(0.0)).py(px(0.0)));
+        .when(!seamless, |el| el.py(px(pad_y)));
 
-    if win_start > 0 {
-        let jump_prev = win_start.saturating_sub(6);
-        stack = stack.child(
-            div()
-                .id("reader-flow-load-prev")
-                .w(px(col_w))
-                .py(px(10.0))
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .when(!seamless, |el| el.rounded(px(8.0)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(p.accent)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.surface_hover))
-                .on_click(cx.listener(move |t, _, w, cx| {
-                    t.select_index(jump_prev, w, cx);
-                }))
-                .child(format!("↑ 前面还有 {win_start} 页 — 点击加载前序页面")),
-        );
+    if top_spacer_h > 0.5 {
+        stack = stack.child(div().w(px(col_w)).h(px(top_spacer_h)).flex_none());
     }
 
-    for idx in win_start..win_end {
+    for (pos, idx) in (win_start..win_end).enumerate() {
         let entry = &this.entries[idx];
         let cached = cached_image_with_dims(this, &entry.path);
-        let is_cur = idx == cur;
+        let is_cur = idx == focus;
         let name = entry.name.clone();
+        let item_h = heights[idx];
 
-        let (item_h, body) = if let Some((render_img, nat_w, nat_h)) = cached {
-            // Exact pixel-tight height from image aspect ratio => zero vertical letterboxing!
-            let draw_h = (col_w * (nat_h / nat_w.max(1.0))).round().max(1.0);
-            (
-                draw_h,
-                img(render_img)
-                    .w(px(col_w))
-                    .h(px(draw_h))
-                    .object_fit(ObjectFit::Fill)
-                    .into_any_element(),
-            )
+        let body = if let Some((render_img, _, _)) = cached {
+            img(render_img)
+                .w(px(col_w))
+                .h(px(item_h))
+                .object_fit(ObjectFit::Fill)
+                .into_any_element()
         } else {
-            let ph_h = (col_w * 0.65).clamp(200.0, 420.0).round();
-            (
-                ph_h,
-                div()
-                    .w(px(col_w))
-                    .h(px(ph_h))
-                    .bg(p.surface)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child(format!("第 {} 页 · 点击聚焦加载", idx + 1)),
-                    )
-                    .child(div().text_xs().text_color(p.text_dim).child(name))
-                    .into_any_element(),
-            )
+            div()
+                .w(px(col_w))
+                .h(px(item_h))
+                .bg(p.surface)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child(format!("第 {} 页 · 加载中…", idx + 1)),
+                )
+                .child(div().text_xs().text_color(p.text_dim).child(name))
+                .into_any_element()
         };
 
         let mut item = div()
@@ -339,10 +336,7 @@ fn render_vertical_flow_view(
             .h(px(item_h))
             .flex_none()
             .relative()
-            .cursor_pointer()
-            .on_click(cx.listener(move |t, _, w, cx| {
-                t.select_index(idx, w, cx);
-            }));
+            .when(!seamless && pos > 0, |el| el.mt(px(gap)));
 
         if !seamless {
             item = item
@@ -369,29 +363,17 @@ fn render_vertical_flow_view(
         }));
     }
 
-    if win_end < total {
-        let remaining = total - win_end;
-        let jump_next = (win_end + 4).min(total - 1);
+    if bot_spacer_h > 0.5 {
+        let trailing_gap = if !seamless && win_end > win_start {
+            gap
+        } else {
+            0.0
+        };
         stack = stack.child(
             div()
-                .id("reader-flow-load-next")
                 .w(px(col_w))
-                .py(px(12.0))
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .when(!seamless, |el| el.rounded(px(8.0)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(p.accent)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.surface_hover))
-                .on_click(cx.listener(move |t, _, w, cx| {
-                    t.select_index(jump_next, w, cx);
-                }))
-                .child(format!("↓ 后面还有 {remaining} 页 — 点击继续加载")),
+                .h(px((bot_spacer_h + trailing_gap).max(0.0)))
+                .flex_none(),
         );
     }
 
@@ -408,7 +390,7 @@ fn render_vertical_flow_view(
         .relative()
         .bg(p.canvas_bg)
         .overflow_hidden()
-        .on_scroll(cx.listener(|t, ev: &gpui::ScrollEvent, _, cx| {
+        .on_scroll(cx.listener(move |t, ev: &gpui::ScrollEvent, w, cx| {
             if ev.modifiers.control {
                 let dy = scroll_wheel_dy(ev);
                 if dy.abs() > 1e-4 {
@@ -416,6 +398,8 @@ fn render_vertical_flow_view(
                     let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
                     t.reader_zoom_by(factor, cx);
                 }
+            } else {
+                t.reader_sync_scroll_focus(canvas_w, canvas_h, w, cx);
             }
         }))
         .child(

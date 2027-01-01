@@ -283,6 +283,13 @@ impl LumeView {
             self.request_visible_thumbs(index);
         }
         if self.is_reader_multi_mode() {
+            if matches!(
+                self.config.reading_mode,
+                crate::reader_mode::ReadingMode::VerticalFlow
+                    | crate::reader_mode::ReadingMode::WebtoonSeamless
+            ) {
+                self.reader_scroll_to_index(index);
+            }
             self.reader_prefetch_active(Some(window), cx);
         }
         self.smooth_center_gallery_on(index, window, cx);
@@ -433,6 +440,33 @@ impl LumeView {
                                     pinned_owned.push(p.clone());
                                 }
                             }
+                        } else if this.is_reader_multi_mode() {
+                            match this.config.reading_mode {
+                                crate::reader_mode::ReadingMode::DoublePage => {
+                                    for idx in this.reader_current_spread() {
+                                        if let Some(ent) = this.entries.get(idx)
+                                            && !ent.is_video()
+                                            && !pinned_owned.contains(&ent.path)
+                                        {
+                                            pinned_owned.push(ent.path.clone());
+                                        }
+                                    }
+                                }
+                                crate::reader_mode::ReadingMode::VerticalFlow
+                                | crate::reader_mode::ReadingMode::WebtoonSeamless => {
+                                    let len = this.entries.len();
+                                    let cur =
+                                        this.current_index.unwrap_or(0).min(len.saturating_sub(1));
+                                    let start = cur.saturating_sub(2);
+                                    let end = (cur + 6).min(len);
+                                    for ent in &this.entries[start..end] {
+                                        if !ent.is_video() && !pinned_owned.contains(&ent.path) {
+                                            pinned_owned.push(ent.path.clone());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                         let pinned_refs: Vec<&Path> =
                             pinned_owned.iter().map(PathBuf::as_path).collect();
@@ -441,6 +475,9 @@ impl LumeView {
 
                         for img in evicted {
                             cx.drop_image(img, Some(window));
+                        }
+                        if updated && this.is_reader_multi_mode() {
+                            this.reader_record_window_aspects();
                         }
 
                         if let Some((err_path, msg)) = active_err {

@@ -154,25 +154,23 @@ impl LumeView {
             }
             crate::reader_mode::ReadingMode::VerticalFlow
             | crate::reader_mode::ReadingMode::WebtoonSeamless => {
-                // Tight virtualized decode window: screen-capped full-res for cur-2..cur+4 (6 pages),
-                // lightweight async thumbs for the surrounding rendered window.
-                let flow_dim = screen_dim.min(2200);
+                // Request crisp screen-capped full-res for EVERY page in the virtualized live
+                // window (cur-2..cur+6) so no visible or upcoming page stays blurry.
+                let flow_dim = screen_dim.clamp(1400, 3200);
                 let start = cur.saturating_sub(2);
-                let end = (cur + 4).min(len);
+                let end = (cur + 6).min(len);
                 for idx in start..end {
                     let entry = &self.entries[idx];
                     if entry.kind() != crate::folder::MediaKind::Video {
-                        let prio = if idx == cur { 0 } else { 1 };
+                        let prio = if idx == cur || idx == cur + 1 {
+                            0
+                        } else if idx > cur {
+                            1
+                        } else {
+                            2
+                        };
                         self.cache
                             .request_full_with_dim(&entry.path, prio, cache_gen, flow_dim);
-                    }
-                }
-                let t_start = cur.saturating_sub(5);
-                let t_end = (cur + 9).min(len);
-                for idx in t_start..t_end {
-                    let entry = &self.entries[idx];
-                    if self.cache.get_thumb(&entry.path).is_none() {
-                        self.cache.request_thumb_async_only(&entry.path);
                     }
                 }
             }
@@ -215,6 +213,14 @@ impl LumeView {
             if let Some((old, _, _)) = self.diag_override.take() {
                 cx.drop_image(old, Some(window));
             }
+            if matches!(
+                mode,
+                crate::reader_mode::ReadingMode::VerticalFlow
+                    | crate::reader_mode::ReadingMode::WebtoonSeamless
+            ) {
+                let cur = self.current_index.unwrap_or(0);
+                self.reader_scroll_to_index(cur);
+            }
             self.reader_prefetch_active(Some(window), cx);
         } else {
             // Immediately cancel any lingering multi-mode full/thumb background queue so
@@ -242,6 +248,112 @@ impl LumeView {
         !self.compare_active
             && self.active_video.is_none()
             && self.config.reading_mode != crate::reader_mode::ReadingMode::Single
+    }
+
+    pub fn reader_flow_col_w(&self, canvas_w: f32) -> f32 {
+        let width_pct = self.config.reader_flow_width_pct.clamp(50, 100) as f32 / 100.0;
+        let base_col_w = (canvas_w * width_pct).clamp(200.0, 1440.0);
+        (base_col_w * self.reader_zoom.clamp(0.35, 3.0))
+            .round()
+            .clamp(160.0, (canvas_w * 3.0).max(2400.0))
+    }
+
+    /// Returns the best known `height / width` aspect ratio for entry `idx`.
+    pub fn reader_entry_aspect(&self, idx: usize) -> f32 {
+        let Some(entry) = self.entries.get(idx) else {
+            return 1.35;
+        };
+        if let Some((_, w, h)) = self.cache.peek_render_dims(&entry.path) {
+            return (h as f32 / w.max(1) as f32).clamp(0.2, 16.0);
+        }
+        if let Some(&cached) = self.reader_aspect_cache.get(&entry.path) {
+            return cached;
+        }
+        if let Some(thumb) = self.cache.get_thumb(&entry.path) {
+            let sz = thumb.size(0);
+            let w = sz.width.0.max(1) as f32;
+            let h = sz.height.0.max(1) as f32;
+            return (h / w).clamp(0.2, 16.0);
+        }
+        1.35
+    }
+
+    pub fn reader_flow_item_height(&self, idx: usize, col_w: f32) -> f32 {
+        (col_w * self.reader_entry_aspect(idx)).round().max(40.0)
+    }
+
+    pub fn reader_record_window_aspects(&mut self) {
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.current_index.unwrap_or(0).min(len - 1);
+        let start = cur.saturating_sub(4);
+        let end = (cur + 8).min(len);
+        for idx in start..end {
+            let path = &self.entries[idx].path;
+            if let Some((_, w, h)) = self.cache.peek_render_dims(path) {
+                let aspect = (h as f32 / w.max(1) as f32).clamp(0.2, 16.0);
+                self.reader_aspect_cache.insert(path.clone(), aspect);
+            }
+        }
+    }
+
+    /// Scrolls the virtualized vertical/webtoon container directly to `target_idx`.
+    pub fn reader_scroll_to_index(&self, target_idx: usize) {
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let seamless = self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless;
+        let gap = if seamless { 0.0 } else { 16.0 };
+        let pad_top = if seamless { 0.0 } else { 16.0 };
+        let col_w = self.reader_flow_col_w(self.reader_last_canvas_w.max(320.0));
+        let clamped = target_idx.min(len - 1);
+        let mut y = pad_top;
+        for idx in 0..clamped {
+            y += self.reader_flow_item_height(idx, col_w) + gap;
+        }
+        self.reader_flow_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-y)));
+    }
+
+    /// Lightweight scroll-driven focus update: advances the virtualized decode/pin window
+    /// without bumping generation or stalling in-flight neighbor decodes.
+    pub fn reader_sync_scroll_focus(
+        &mut self,
+        canvas_w: f32,
+        canvas_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.entries.len();
+        if len == 0 {
+            return;
+        }
+        let seamless = self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless;
+        let gap = if seamless { 0.0 } else { 16.0 };
+        let pad_top = if seamless { 0.0 } else { 16.0 };
+        let col_w = self.reader_flow_col_w(canvas_w);
+        let scroll_y = (-f32::from(self.reader_flow_scroll.offset().y)).max(0.0);
+        let probe_y = scroll_y + canvas_h * 0.35;
+
+        let mut acc = pad_top;
+        let mut vis_idx = len - 1;
+        for idx in 0..len {
+            let h = self.reader_flow_item_height(idx, col_w);
+            if probe_y < acc + h + gap * 0.5 {
+                vis_idx = idx;
+                break;
+            }
+            acc += h + gap;
+        }
+
+        if self.current_index != Some(vis_idx) {
+            self.current_index = Some(vis_idx);
+            self.reader_record_window_aspects();
+            self.reader_prefetch_active(Some(window), cx);
+        }
     }
 
     pub fn reader_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {

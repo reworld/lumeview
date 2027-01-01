@@ -361,6 +361,11 @@ pub struct LumeView {
     pub show_reader_menu: bool,
     pub reader_zoom: f32,
     pub reader_flow_scroll: gpui::ScrollHandle,
+    /// Remembered height/width aspect ratio per path so virtualized vertical/webtoon scroll
+    /// keeps stable spacer heights even after off-screen pages are unloaded.
+    pub reader_aspect_cache: HashMap<PathBuf, f32>,
+    /// Last canvas width used for virtualized vertical flow layout.
+    pub reader_last_canvas_w: f32,
     pub show_video_enhance_menu: bool,
     pub context_menu_pos: Option<(f32, f32)>,
     pub context_menu_target: Option<PathBuf>,
@@ -593,6 +598,8 @@ impl LumeView {
             show_reader_menu: false,
             reader_zoom: 1.0,
             reader_flow_scroll: gpui::ScrollHandle::new(),
+            reader_aspect_cache: HashMap::new(),
+            reader_last_canvas_w: 1000.0,
             show_video_enhance_menu: false,
             context_menu_pos: None,
             context_menu_target: None,

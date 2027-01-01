@@ -13,6 +13,7 @@ impl LumeView {
             self.minimal_mode = false;
             if let Some(parent) = media_paths[0].parent().map(Path::to_path_buf) {
                 self.clear_smart_cull();
+                self.reader_aspect_cache.clear();
                 self.current_dir = Some(parent.clone());
                 if self.folder_tree.root.is_none() {
                     self.folder_tree.set_root(parent.clone());
@@ -66,6 +67,7 @@ impl LumeView {
         let same_dir = self.current_dir.as_ref() == Some(&parent);
         if !same_dir || self.all_entries.is_empty() {
             self.clear_smart_cull();
+            self.reader_aspect_cache.clear();
             self.current_dir = Some(parent.clone());
             if !self.minimal_mode {
                 if self.folder_tree.root.is_none() {
@@ -228,6 +230,7 @@ impl LumeView {
         cx: &mut Context<Self>,
     ) {
         self.clear_smart_cull();
+        self.reader_aspect_cache.clear();
         self.current_dir = Some(dir.clone());
         if self.config.record_recent_dir(&dir) {
             self.config.save();
