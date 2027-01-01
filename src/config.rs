@@ -1,5 +1,6 @@
 use crate::folder::{MediaFilter, SortBy};
 use crate::folder_tree::FolderSortBy;
+use crate::i18n::{UiLanguage, tr};
 use crate::reader_mode::{ReadingDirection, ReadingMode};
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
@@ -42,8 +43,8 @@ pub enum VideoEnginePreference {
 impl VideoEnginePreference {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动（优先 libmpv）",
-            Self::FfmpegOnly => "仅使用 FFmpeg",
+            Self::Auto => tr("自动（优先 libmpv）", "Auto (Prefer libmpv)"),
+            Self::FfmpegOnly => tr("仅使用 FFmpeg", "FFmpeg Only"),
         }
     }
 }
@@ -68,8 +69,8 @@ impl VideoHdrHintMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Target => "精准映射 (target)",
-            Self::Source => "原片直出 (source)",
+            Self::Target => tr("精准映射 (target)", "Target Mapped (target)"),
+            Self::Source => tr("原片直出 (source)", "Source Passthrough (source)"),
         }
     }
 }
@@ -97,9 +98,9 @@ pub enum VideoInterpMode {
 impl VideoInterpMode {
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Off => "关",
-            Self::DisplayResample => "平滑",
-            Self::PlaceboMotion => "运动",
+            Self::Off => tr("关", "Off"),
+            Self::DisplayResample => tr("平滑", "Smooth"),
+            Self::PlaceboMotion => tr("运动", "Motion"),
         }
     }
 }
@@ -116,6 +117,7 @@ pub fn managed_components_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: UiLanguage,
     pub theme: ThemeMode,
     pub checker: CheckerMode,
     pub zoom_mode: ZoomMode,
@@ -174,6 +176,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: UiLanguage::Auto,
             theme: ThemeMode::Dark,
             checker: CheckerMode::Dark,
             zoom_mode: ZoomMode::AutoFit,

@@ -12,6 +12,7 @@ mod drag_out;
 mod file_assoc;
 mod folder;
 mod folder_tree;
+mod i18n;
 mod icons;
 mod metadata;
 mod mpv;

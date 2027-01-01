@@ -9,13 +9,22 @@ pub(super) fn render_titlebar(
 ) -> impl IntoElement {
     let (title, mode_badge): (String, Option<(&'static str, Rgba)>) = if this.compare_active {
         (
-            format!(
-                "对比 {} 项  ·  {}  ·  {}",
-                this.compare_selection.len(),
-                this.compare_layout_mode.label(),
-                this.compare_view_mode.label()
-            ),
-            Some(("对比", p.badge_compare)),
+            if is_en() {
+                format!(
+                    "Compare {} items  ·  {}  ·  {}",
+                    this.compare_selection.len(),
+                    this.compare_layout_mode.label(),
+                    this.compare_view_mode.label()
+                )
+            } else {
+                format!(
+                    "对比 {} 项  ·  {}  ·  {}",
+                    this.compare_selection.len(),
+                    this.compare_layout_mode.label(),
+                    this.compare_view_mode.label()
+                )
+            },
+            Some((tr("对比", "CMP"), p.badge_compare)),
         )
     } else if let Some(entry) = this.current_entry() {
         let idx = this.current_index.unwrap_or(0) + 1;
@@ -35,7 +44,14 @@ pub(super) fn render_titlebar(
             badge,
         )
     } else {
-        ("LumeView — 轻量 GPU 图片与视频浏览器".to_string(), None)
+        (
+            tr(
+                "LumeView — 轻量 GPU 图片与视频浏览器",
+                "LumeView — Lightweight GPU Image & Video Viewer",
+            )
+            .to_string(),
+            None,
+        )
     };
 
     let is_max = window.is_maximized() || this.expected_fullscreen;
@@ -152,7 +168,10 @@ pub(super) fn render_titlebar(
                                 .text_color(if minimal { p.text } else { p.text_muted })
                                 .cursor_pointer()
                                 .tooltip(icons::build_tooltip(
-                                    "极简模式：隐藏工具栏与侧边栏 (E)",
+                                    tr(
+                                        "极简模式：隐藏工具栏与侧边栏 (E)",
+                                        "Minimal Mode: hide toolbars & panels (E)",
+                                    ),
                                     p.panel_bg,
                                     p.border_strong,
                                     p.text,
@@ -164,7 +183,7 @@ pub(super) fn render_titlebar(
                                             cx.listener(|t, _, w, cx| t.toggle_minimal_mode(w, cx)),
                                         )
                                 })
-                                .child("极简"),
+                                .child(tr("极简", "Minimal")),
                         )
                         .child(
                             div()
@@ -196,7 +215,10 @@ pub(super) fn render_titlebar(
                                 .text_color(if !minimal { p.text } else { p.text_muted })
                                 .cursor_pointer()
                                 .tooltip(icons::build_tooltip(
-                                    "专业模式：展开工具栏、目录树、缩略图与对比 (E)",
+                                    tr(
+                                        "专业模式：展开工具栏、目录树、缩略图与对比 (E)",
+                                        "Pro Mode: show toolbar, folder tree, strip & compare (E)",
+                                    ),
                                     p.panel_bg,
                                     p.border_strong,
                                     p.text,
@@ -208,7 +230,7 @@ pub(super) fn render_titlebar(
                                             cx.listener(|t, _, w, cx| t.toggle_minimal_mode(w, cx)),
                                         )
                                 })
-                                .child("专业"),
+                                .child(tr("专业", "Pro")),
                         ),
                 )
                 .when(minimal, |el| {
@@ -226,7 +248,7 @@ pub(super) fn render_titlebar(
                             .justify_center()
                             .cursor_pointer()
                             .tooltip(icons::build_tooltip(
-                                "设置",
+                                tr("设置", "Settings"),
                                 p.panel_bg,
                                 p.border_strong,
                                 p.text,

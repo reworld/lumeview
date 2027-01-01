@@ -23,12 +23,12 @@ pub enum ZoomMode {
 impl ZoomMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::AutoFit => "自动适应",
-            Self::FitWindow => "适应窗口",
-            Self::FitWidth => "适应宽度",
-            Self::FitHeight => "适应高度",
-            Self::ActualSize => "原始大小",
-            Self::Manual => "自由缩放",
+            Self::AutoFit => crate::i18n::tr("自动适应", "Auto Fit"),
+            Self::FitWindow => crate::i18n::tr("适应窗口", "Fit Window"),
+            Self::FitWidth => crate::i18n::tr("适应宽度", "Fit Width"),
+            Self::FitHeight => crate::i18n::tr("适应高度", "Fit Height"),
+            Self::ActualSize => crate::i18n::tr("原始大小", "Actual Size"),
+            Self::Manual => crate::i18n::tr("自由缩放", "Manual"),
         }
     }
 }

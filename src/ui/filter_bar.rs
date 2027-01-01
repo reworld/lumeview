@@ -201,7 +201,7 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
     if has_raw || show_raw {
         push_item(
             "flt-show-raw".into(),
-            "含RAW".to_string(),
+            tr("含RAW", "+RAW").to_string(),
             show_raw,
             false,
             FilterSection::Scope,
@@ -211,9 +211,9 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
     push_item(
         "flt-fav".into(),
         if fav_count > 0 {
-            format!("★ 仅收藏 {fav_count}")
+            format!("{} {fav_count}", tr("★ 仅收藏", "★ Favs"))
         } else {
-            "★ 仅收藏".to_string()
+            tr("★ 仅收藏", "★ Favs").to_string()
         },
         fav_only,
         false,
@@ -222,7 +222,7 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
     );
     push_item(
         "flt-archive".into(),
-        "归档".to_string(),
+        tr("归档", "Archive").to_string(),
         this.show_quick_archive,
         false,
         FilterSection::Scope,
@@ -231,15 +231,17 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
     let scull_label = if this.smart_cull_busy {
         let (d, tot) = this.smart_cull_progress;
         let pct = (d * 100).checked_div(tot).unwrap_or(0);
-        format!("选图 {pct}%")
+        format!("{} {pct}%", tr("选图", "Cull"))
     } else if let Some(rep) = &this.smart_cull_report {
         if rep.groups.is_empty() {
-            "选图 (0)".to_string()
+            tr("选图 (0)", "Cull (0)").to_string()
+        } else if is_en() {
+            format!("Cull ({})", rep.groups.len())
         } else {
             format!("选图 ({}组)", rep.groups.len())
         }
     } else {
-        "聪明选图".to_string()
+        tr("聪明选图", "Smart Cull").to_string()
     };
     let scull_active = this.show_smart_cull
         || this.smart_cull_busy
@@ -258,7 +260,7 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
     if fav_count > 0 {
         push_item(
             "flt-fav-export".into(),
-            "导出收藏".to_string(),
+            tr("导出收藏", "Export Favs").to_string(),
             false,
             false,
             FilterSection::Scope,
@@ -266,7 +268,7 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
         );
         push_item(
             "flt-fav-xmp".into(),
-            "写XMP".to_string(),
+            tr("写XMP", "Write XMP").to_string(),
             false,
             false,
             FilterSection::Scope,
@@ -276,7 +278,7 @@ pub(super) fn compute_filter_bar_overflow(this: &LumeView, window_w: f32) -> Fil
     if ext_items.len() > 1 {
         push_item(
             "ext-all".into(),
-            "全部格式".to_string(),
+            tr("全部格式", "All Formats").to_string(),
             cur_ext.is_none(),
             true,
             FilterSection::Ext,
@@ -446,7 +448,7 @@ pub(super) fn render_filter_sort_bar(
                     t.toggle_filter_overflow(cx);
                 }))
                 .child(if open {
-                    "▲ 收起".to_string()
+                    tr("▲ 收起", "▲ Less").to_string()
                 } else {
                     format!("▾ +{cnt}")
                 }),
@@ -484,7 +486,11 @@ pub(super) fn render_filter_sort_bar(
                         .text_color(p.accent)
                         .cursor_pointer()
                         .on_click(cx.listener(|t, _, _, cx| t.clear_gallery_selection(cx)))
-                        .child(format!("已选 {sel_count} ×")),
+                        .child(if is_en() {
+                            format!("{sel_count} sel ×")
+                        } else {
+                            format!("已选 {sel_count} ×")
+                        }),
                 )
             })
             .child(filter_chip(
@@ -523,7 +529,11 @@ pub(super) fn render_filter_sort_bar(
                         .text_color(p.accent)
                         .cursor_pointer()
                         .on_click(cx.listener(|t, _, _, cx| t.clear_gallery_selection(cx)))
-                        .child(format!("已选 {sel_count} 项 ×")),
+                        .child(if is_en() {
+                            format!("{sel_count} selected ×")
+                        } else {
+                            format!("已选 {sel_count} 项 ×")
+                        }),
                 )
             })
             .child(
@@ -532,12 +542,12 @@ pub(super) fn render_filter_sort_bar(
                     .pr(px(2.0))
                     .text_xs()
                     .text_color(p.text_dim)
-                    .child("排序:"),
+                    .child(tr("排序:", "Sort:")),
             )
-            .child(sort_btn("srt-name", SortBy::Name, "名称"))
-            .child(sort_btn("srt-time", SortBy::Modified, "时间"))
-            .child(sort_btn("srt-size", SortBy::Size, "大小"))
-            .child(sort_btn("srt-type", SortBy::Extension, "类型"))
+            .child(sort_btn("srt-name", SortBy::Name, tr("名称", "Name")))
+            .child(sort_btn("srt-time", SortBy::Modified, tr("时间", "Time")))
+            .child(sort_btn("srt-size", SortBy::Size, tr("大小", "Size")))
+            .child(sort_btn("srt-type", SortBy::Extension, tr("类型", "Type")))
     };
 
     div()
@@ -568,10 +578,10 @@ pub(super) fn render_sort_popover_menu(
     let cur_sort = this.config.sort_by;
     let sort_desc = this.config.sort_desc;
     let options: [(&'static str, SortBy, &'static str); 4] = [
-        ("srt-pop-name", SortBy::Name, "名称"),
-        ("srt-pop-time", SortBy::Modified, "时间"),
-        ("srt-pop-size", SortBy::Size, "大小"),
-        ("srt-pop-type", SortBy::Extension, "类型"),
+        ("srt-pop-name", SortBy::Name, tr("名称", "Name")),
+        ("srt-pop-time", SortBy::Modified, tr("时间", "Time")),
+        ("srt-pop-size", SortBy::Size, tr("大小", "Size")),
+        ("srt-pop-type", SortBy::Extension, tr("类型", "Type")),
     ];
 
     div()
@@ -608,14 +618,14 @@ pub(super) fn render_sort_popover_menu(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_dim)
-                        .child("排序方式"),
+                        .child(tr("排序方式", "Sort By")),
                 )
                 .children(options.into_iter().map(|(id, target, name)| {
                     let active = cur_sort == target;
                     let dir_label = if sort_desc {
-                        "降序 ↓"
+                        tr("降序 ↓", "Desc ↓")
                     } else {
-                        "升序 ↑"
+                        tr("升序 ↑", "Asc ↑")
                     };
                     div()
                         .id(id)
@@ -779,7 +789,7 @@ pub(super) fn render_filter_overflow_menu(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_dim)
-                                    .child("筛选与操作"),
+                                    .child(tr("筛选与操作", "Filters & Actions")),
                             )
                             .child(
                                 div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
@@ -802,7 +812,7 @@ pub(super) fn render_filter_overflow_menu(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_dim)
-                                    .child("按格式筛选"),
+                                    .child(tr("按格式筛选", "Filter by Format")),
                             )
                             .child(
                                 div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
@@ -825,7 +835,7 @@ pub(super) fn render_filter_overflow_menu(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_dim)
-                                    .child("排序方式"),
+                                    .child(tr("排序方式", "Sort By")),
                             )
                             .child(
                                 div()
@@ -833,10 +843,18 @@ pub(super) fn render_filter_overflow_menu(
                                     .flex_row()
                                     .flex_wrap()
                                     .gap(px(4.0))
-                                    .child(sort_chip("flt-ov-sn", SortBy::Name, "名称"))
-                                    .child(sort_chip("flt-ov-st", SortBy::Modified, "时间"))
-                                    .child(sort_chip("flt-ov-ss", SortBy::Size, "大小"))
-                                    .child(sort_chip("flt-ov-se", SortBy::Extension, "类型")),
+                                    .child(sort_chip("flt-ov-sn", SortBy::Name, tr("名称", "Name")))
+                                    .child(sort_chip(
+                                        "flt-ov-st",
+                                        SortBy::Modified,
+                                        tr("时间", "Time"),
+                                    ))
+                                    .child(sort_chip("flt-ov-ss", SortBy::Size, tr("大小", "Size")))
+                                    .child(sort_chip(
+                                        "flt-ov-se",
+                                        SortBy::Extension,
+                                        tr("类型", "Type"),
+                                    )),
                             ),
                     )
                 }),

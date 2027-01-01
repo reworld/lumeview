@@ -22,7 +22,7 @@ impl ToolbarAction {
             Self::CopyImage => t.copy_image_to_clipboard(cx),
             Self::Delete => {
                 if t.current_entry().is_none() {
-                    t.show_toast("当前没有可删除的文件", cx);
+                    t.show_toast(tr("当前没有可删除的文件", "No file selected to delete"), cx);
                 } else {
                     t.delete_current_to_trash(w, cx);
                 }
@@ -74,21 +74,26 @@ pub(super) fn compute_toolbar_overflow(
     let cmp_count = this.compare_selection.len();
     let single_pro = this.is_single_pro_mode();
 
+    let zlock_lbl = tr("锁缩放", "Lock");
     let mut items = vec![ToolbarOverflowItem {
         id: "tb-zlock",
-        label: "锁缩放".into(),
+        label: zlock_lbl.into(),
         active: single_pro && this.config.lock_zoom,
         enabled: single_pro,
         accent: None,
         sep_before: false,
-        est_w: estimate_btn_width("锁缩放"),
+        est_w: estimate_btn_width(zlock_lbl),
         action: ToolbarAction::LockZoom,
     }];
 
     // Video already has its own bottom playback bar; only show play/pause here for animated images (GIF/WebP/APNG).
     if single_pro && is_anim {
         let playing = this.anim_playing;
-        let label = if playing { "暂停" } else { "播放" };
+        let label = if playing {
+            tr("暂停", "Pause")
+        } else {
+            tr("播放", "Play")
+        };
         items.push(ToolbarOverflowItem {
             id: "tb-play",
             label: label.into(),
@@ -101,55 +106,60 @@ pub(super) fn compute_toolbar_overflow(
         });
     }
 
+    let rotl_lbl = tr("左转", "Rot L");
+    let rotr_lbl = tr("右转", "Rot R");
+    let slide_lbl = tr("幻灯", "Slide");
+    let copy_lbl = tr("复制", "Copy");
+    let del_lbl = tr("删除", "Delete");
     items.extend([
         ToolbarOverflowItem {
             id: "tb-rotl",
-            label: "左转".into(),
+            label: rotl_lbl.into(),
             active: false,
             enabled: has_img && single_pro,
             accent: None,
             sep_before: true,
-            est_w: estimate_btn_width("左转"),
+            est_w: estimate_btn_width(rotl_lbl),
             action: ToolbarAction::RotateCcw,
         },
         ToolbarOverflowItem {
             id: "tb-rotr",
-            label: "右转".into(),
+            label: rotr_lbl.into(),
             active: false,
             enabled: has_img && single_pro,
             accent: None,
             sep_before: false,
-            est_w: estimate_btn_width("右转"),
+            est_w: estimate_btn_width(rotr_lbl),
             action: ToolbarAction::RotateCw,
         },
         ToolbarOverflowItem {
             id: "tb-slide",
-            label: "幻灯".into(),
+            label: slide_lbl.into(),
             active: single_pro && this.slideshow_active,
             enabled: this.entries.len() > 1 && single_pro,
             accent: None,
             sep_before: true,
-            est_w: estimate_btn_width("幻灯"),
+            est_w: estimate_btn_width(slide_lbl),
             action: ToolbarAction::ToggleSlideshow,
         },
         ToolbarOverflowItem {
             id: "tb-copy",
-            label: "复制".into(),
+            label: copy_lbl.into(),
             active: false,
             enabled: has_media && single_pro,
             accent: None,
             sep_before: true,
-            est_w: estimate_btn_width("复制"),
+            est_w: estimate_btn_width(copy_lbl),
             action: ToolbarAction::CopyImage,
         },
         ToolbarOverflowItem {
             id: "tb-del",
-            label: "删除".into(),
+            label: del_lbl.into(),
             active: false,
             enabled: this.current_entry().is_some(),
             accent: None,
             sep_before: false,
-            est_w: estimate_btn_width("删除"),
+            est_w: estimate_btn_width(del_lbl),
             action: ToolbarAction::Delete,
         },
     ]);
@@ -162,8 +172,8 @@ pub(super) fn compute_toolbar_overflow(
     } else {
         0.0
     };
-    let reader_extra = 84.0;
-    let left_w = 348.0 + cmp_extra + reader_extra;
+    let reader_extra = if is_en() { 96.0 } else { 84.0 };
+    let left_w = (if is_en() { 392.0 } else { 348.0 }) + cmp_extra + reader_extra;
     let right_w = 152.0;
     let chrome_overhead = 20.0 + 18.0 + 16.0; // padding + 2 outer seps + outer gaps
     let avail = (window_w - left_w - right_w - chrome_overhead).max(0.0);
@@ -228,9 +238,9 @@ pub(super) fn render_toolbar(
     let has_media = this.displayed_image().is_some();
     let cmp_count = this.compare_selection.len();
     let cmp_label = if cmp_count > 0 {
-        format!("对比 ({cmp_count})")
+        format!("{} ({cmp_count})", tr("对比", "Compare"))
     } else {
-        "对比".to_string()
+        tr("对比", "Compare").to_string()
     };
 
     let left_group = div()
@@ -243,7 +253,7 @@ pub(super) fn render_toolbar(
             "tb-open",
             icons::IMAGE_FILE,
             icons::IconMotion::PopUp,
-            "打开",
+            tr("打开", "Open"),
             false,
             true,
             p,
@@ -256,7 +266,7 @@ pub(super) fn render_toolbar(
             "tb-dir",
             icons::FOLDER_OPEN,
             icons::IconMotion::NudgeRight,
-            "目录",
+            tr("目录", "Folder"),
             false,
             true,
             p,
@@ -269,9 +279,12 @@ pub(super) fn render_toolbar(
         .child({
             let zoom_enabled = has_media && !this.compare_active;
             let zoom_disabled_msg: &'static str = if this.compare_active {
-                "对比模式下请在画布上使用滚轮或 +/- 同步缩放"
+                tr(
+                    "对比模式下请在画布上使用滚轮或 +/- 同步缩放",
+                    "In Compare Mode, use mouse wheel or +/- on the canvas to zoom",
+                )
             } else {
-                "请先打开图片后再进行缩放"
+                tr("请先打开图片后再进行缩放", "Open an image first to zoom")
             };
             segmented_well(p)
                 .child(
@@ -280,7 +293,7 @@ pub(super) fn render_toolbar(
                         icons::ZOOM_OUT,
                         icons::IconMotion::PopDown,
                         14.0,
-                        "缩小 (−)",
+                        tr("缩小 (−)", "Zoom Out (−)"),
                         false,
                         zoom_enabled,
                         p,
@@ -298,7 +311,7 @@ pub(super) fn render_toolbar(
                 .child(
                     seg_pill_btn(
                         "tb-fit",
-                        "适应",
+                        tr("适应", "Fit"),
                         !this.compare_active
                             && if this.is_reader_multi_mode() {
                                 (this.reader_zoom - 1.0).abs() < 0.02
@@ -341,7 +354,7 @@ pub(super) fn render_toolbar(
                         icons::ZOOM_IN,
                         icons::IconMotion::PopUp,
                         14.0,
-                        "放大 (+)",
+                        tr("放大 (+)", "Zoom In (+)"),
                         false,
                         zoom_enabled,
                         p,
@@ -388,7 +401,13 @@ pub(super) fn render_toolbar(
             )
             .when(this.compare_active, |el| {
                 el.on_click(cx.listener(|t, _, _, cx| {
-                    t.show_toast("对比模式下无法切换阅读模式，请先退出对比模式", cx);
+                    t.show_toast(
+                        tr(
+                            "对比模式下无法切换阅读模式，请先退出对比模式",
+                            "Exit Compare Mode before switching reading mode",
+                        ),
+                        cx,
+                    );
                 }))
             }),
         );
@@ -488,7 +507,7 @@ pub(super) fn render_toolbar(
                 .text_color(fg)
                 .cursor_pointer()
                 .tooltip(icons::build_tooltip(
-                    "更多操作",
+                    tr("更多操作", "More actions"),
                     p.panel_bg,
                     p.border_strong,
                     p.text,
@@ -536,9 +555,9 @@ pub(super) fn render_toolbar(
         ThemeMode::Dark | ThemeMode::Oled => (icons::MOON, icons::IconMotion::Rock),
     };
     let theme_tip = match this.config.theme {
-        ThemeMode::Dark => "切换主题（当前：深色）",
-        ThemeMode::Oled => "切换主题（当前：纯黑）",
-        ThemeMode::Light => "切换主题（当前：浅色）",
+        ThemeMode::Dark => tr("切换主题（当前：深色）", "Cycle Theme (Current: Dark)"),
+        ThemeMode::Oled => tr("切换主题（当前：纯黑）", "Cycle Theme (Current: OLED)"),
+        ThemeMode::Light => tr("切换主题（当前：浅色）", "Cycle Theme (Current: Light)"),
     };
 
     let right_group = div()
@@ -555,7 +574,7 @@ pub(super) fn render_toolbar(
                 icons::GALLERY,
                 icons::IconMotion::NudgeUp,
                 15.0,
-                "缩略图条 (T)",
+                tr("缩略图条 (T)", "Thumbnail Strip (T)"),
                 gal_enabled && this.config.show_gallery,
                 gal_enabled,
                 p,
@@ -575,7 +594,10 @@ pub(super) fn render_toolbar(
                 icons::INFO,
                 icons::IconMotion::NudgeUp,
                 15.0,
-                "信息面板 (I · 单页模式)",
+                tr(
+                    "信息面板 (I · 单页模式)",
+                    "Inspector Panel (I · Single Mode)",
+                ),
                 info_enabled && this.config.show_inspector,
                 info_enabled,
                 p,
@@ -593,7 +615,7 @@ pub(super) fn render_toolbar(
             icons::SETTINGS,
             icons::IconMotion::SpinGear,
             15.0,
-            "设置",
+            tr("设置", "Settings"),
             this.show_settings,
             true,
             p,
@@ -621,7 +643,7 @@ pub(super) fn render_toolbar(
             icons::HELP,
             icons::IconMotion::Rock,
             15.0,
-            "快捷键一览 (F1 / ?)",
+            tr("快捷键一览 (F1 / ?)", "Keyboard Shortcuts (F1 / ?)"),
             this.show_help,
             true,
             p,

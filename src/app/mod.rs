@@ -481,6 +481,7 @@ pub struct LumeView {
 impl LumeView {
     pub fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
+        crate::i18n::set_active_language(config.language);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 

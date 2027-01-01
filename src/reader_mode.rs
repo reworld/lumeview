@@ -45,21 +45,21 @@ impl ReadingMode {
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Single => "单页",
-            Self::DoublePage => "双页",
-            Self::VerticalFlow => "卷轴",
-            Self::WebtoonSeamless => "条漫",
-            Self::GridOverview => "网格",
+            Self::Single => crate::i18n::tr("单页", "Single"),
+            Self::DoublePage => crate::i18n::tr("双页", "Spread"),
+            Self::VerticalFlow => crate::i18n::tr("卷轴", "Scroll"),
+            Self::WebtoonSeamless => crate::i18n::tr("条漫", "Webtoon"),
+            Self::GridOverview => crate::i18n::tr("网格", "Grid"),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Single => "单页浏览",
-            Self::DoublePage => "漫画双页",
-            Self::VerticalFlow => "连续卷轴",
-            Self::WebtoonSeamless => "条漫无缝",
-            Self::GridOverview => "网格总览",
+            Self::Single => crate::i18n::tr("单页浏览", "Single Page"),
+            Self::DoublePage => crate::i18n::tr("漫画双页", "Double Page"),
+            Self::VerticalFlow => crate::i18n::tr("连续卷轴", "Vertical Scroll"),
+            Self::WebtoonSeamless => crate::i18n::tr("条漫无缝", "Webtoon Seamless"),
+            Self::GridOverview => crate::i18n::tr("网格总览", "Grid Overview"),
         }
     }
 }
@@ -84,7 +84,7 @@ impl ReadingDirection {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Ltr => "LTR",
-            Self::Rtl => "日漫 RTL",
+            Self::Rtl => crate::i18n::tr("日漫 RTL", "Manga RTL"),
         }
     }
 }

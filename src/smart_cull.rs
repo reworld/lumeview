@@ -31,8 +31,8 @@ pub enum CullGroupKind {
 impl CullGroupKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Burst => "连拍",
-            Self::Similar => "相似",
+            Self::Burst => crate::i18n::tr("连拍", "Burst"),
+            Self::Similar => crate::i18n::tr("相似", "Similar"),
         }
     }
 }

@@ -67,11 +67,11 @@ pub enum ToolSource {
 impl ToolSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Custom => "自定义路径",
-            Self::EnvVar => "环境变量",
-            Self::Managed => "LumeView 托管目录",
-            Self::AppDir => "程序同级目录",
-            Self::SystemPath => "系统 PATH",
+            Self::Custom => crate::i18n::tr("自定义路径", "Custom Path"),
+            Self::EnvVar => crate::i18n::tr("环境变量", "Env Var"),
+            Self::Managed => crate::i18n::tr("LumeView 托管目录", "LumeView Managed"),
+            Self::AppDir => crate::i18n::tr("程序同级目录", "App Directory"),
+            Self::SystemPath => crate::i18n::tr("系统 PATH", "System PATH"),
         }
     }
 }

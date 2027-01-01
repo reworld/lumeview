@@ -3,11 +3,26 @@ use crate::reader_mode::{ReadingDirection, ReadingMode};
 
 fn mode_description(mode: ReadingMode) -> &'static str {
     match mode {
-        ReadingMode::Single => "GPU 单图精细缩放与审片",
-        ReadingMode::DoublePage => "左右双页同屏，支持封面单页、宽图独占与缩放",
-        ReadingMode::VerticalFlow => "分页纵向卷轴，页间留白+圆角卡片+页码标",
-        ReadingMode::WebtoonSeamless => "0 间距上下无缝拼接，去边框与页码，适合条漫",
-        ReadingMode::GridOverview => "整窗缩略图画廊，点击任意项直达单页",
+        ReadingMode::Single => tr(
+            "GPU 单图精细缩放与审片",
+            "Precision GPU single-image zoom & inspection",
+        ),
+        ReadingMode::DoublePage => tr(
+            "左右双页同屏，支持封面单页、宽图独占与缩放",
+            "Side-by-side 2-page spread with cover solo & wide auto-solo",
+        ),
+        ReadingMode::VerticalFlow => tr(
+            "分页纵向卷轴，页间留白+圆角卡片+页码标",
+            "Paged vertical scroll with spacing, cards & page badges",
+        ),
+        ReadingMode::WebtoonSeamless => tr(
+            "0 间距上下无缝拼接，去边框与页码，适合条漫",
+            "Zero-gap seamless vertical strip ideal for webtoons",
+        ),
+        ReadingMode::GridOverview => tr(
+            "整窗缩略图画廊，点击任意项直达单页",
+            "Full-window thumbnail grid; click any item to open",
+        ),
     }
 }
 
@@ -157,7 +172,11 @@ fn render_double_page_view(
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
-                            .child(format!("第 {} 页 · 加载中…", idx + 1)),
+                            .child(if is_en() {
+                                format!("Page {} · Loading…", idx + 1)
+                            } else {
+                                format!("第 {} 页 · 加载中…", idx + 1)
+                            }),
                     )
                     .child(
                         div()
@@ -324,7 +343,11 @@ fn render_vertical_flow_view(
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_muted)
-                        .child(format!("第 {} 页 · 加载中…", idx + 1)),
+                        .child(if is_en() {
+                            format!("Page {} · Loading…", idx + 1)
+                        } else {
+                            format!("第 {} 页 · 加载中…", idx + 1)
+                        }),
                 )
                 .child(div().text_xs().text_color(p.text_dim).child(name))
                 .into_any_element()
@@ -457,7 +480,11 @@ fn render_grid_overview_view(
                 .on_click(cx.listener(move |t, _, w, cx| {
                     t.select_index(jump_prev, w, cx);
                 }))
-                .child(format!("↑ 前面还有 {win_start} 项 — 点击查看前一批")),
+                .child(if is_en() {
+                    format!("↑ {win_start} earlier items — click to load previous batch")
+                } else {
+                    format!("↑ 前面还有 {win_start} 项 — 点击查看前一批")
+                }),
         );
     }
 
@@ -601,7 +628,11 @@ fn render_grid_overview_view(
                 .on_click(cx.listener(move |t, _, w, cx| {
                     t.select_index(jump_next, w, cx);
                 }))
-                .child(format!("↓ 后面还有 {remaining} 项 — 点击查看下一批")),
+                .child(if is_en() {
+                    format!("↓ {remaining} more items — click to load next batch")
+                } else {
+                    format!("↓ 后面还有 {remaining} 项 — 点击查看下一批")
+                }),
         );
     }
 
@@ -678,7 +709,12 @@ pub(super) fn render_reader_mode_menu(
                                 .child(mode.label()),
                         )
                         .when(active, |el| {
-                            el.child(div().text_xs().text_color(p.accent).child("当前"))
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .child(tr("当前", "Active")),
+                            )
                         }),
                 )
                 .child(
@@ -751,13 +787,13 @@ pub(super) fn render_reader_mode_menu(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child("阅读与画廊模式"),
+                                .child(tr("阅读与画廊模式", "Reading & Gallery Modes")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_dim)
-                                .child("Shift+M 循环切换"),
+                                .child(tr("Shift+M 循环切换", "Shift+M to cycle")),
                         ),
                 )
                 .child(mode_list)
@@ -768,7 +804,12 @@ pub(super) fn render_reader_mode_menu(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().text_color(p.text_muted).child("翻页方向"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(tr("翻页方向", "Direction")),
+                        )
                         .child(
                             div()
                                 .id("reader-menu-dir")
@@ -826,9 +867,9 @@ pub(super) fn render_reader_mode_menu(
                                     t.toggle_reader_cover_single(cx);
                                 }))
                                 .child(if cover_single {
-                                    "封面单页 ✓"
+                                    tr("封面单页 ✓", "Cover Solo ✓")
                                 } else {
-                                    "封面单页"
+                                    tr("封面单页", "Cover Solo")
                                 }),
                         )
                         .child(
@@ -855,9 +896,9 @@ pub(super) fn render_reader_mode_menu(
                                     t.toggle_reader_wide_solo(cx);
                                 }))
                                 .child(if wide_solo {
-                                    "宽图独占 ✓"
+                                    tr("宽图独占 ✓", "Wide Solo ✓")
                                 } else {
-                                    "宽图独占"
+                                    tr("宽图独占", "Wide Solo")
                                 }),
                         ),
                 )
@@ -866,12 +907,10 @@ pub(super) fn render_reader_mode_menu(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child("卷轴 / 条漫显示宽度（Ctrl+滚轮 / +- 可缩放）"),
-                        )
+                        .child(div().text_xs().text_color(p.text_muted).child(tr(
+                            "卷轴 / 条漫显示宽度（Ctrl+滚轮 / +- 可缩放）",
+                            "Scroll / Webtoon Width (Ctrl+Wheel or +/- to zoom)",
+                        )))
                         .child(width_row),
                 ),
         )

@@ -1030,6 +1030,23 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn set_language(&mut self, lang: crate::i18n::UiLanguage, cx: &mut Context<Self>) {
+        if self.config.language == lang {
+            return;
+        }
+        self.config.language = lang;
+        crate::i18n::set_active_language(lang);
+        self.config.save();
+        self.show_toast(
+            crate::i18n::tr(
+                "界面语言已切换为简体中文",
+                "UI language switched to English",
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn set_start_minimal(&mut self, minimal: bool, cx: &mut Context<Self>) {
         if self.config.start_minimal == minimal {
             return;
@@ -1038,9 +1055,15 @@ impl LumeView {
         self.config.save();
         self.show_toast(
             if minimal {
-                "打开图片将默认以极简模式启动"
+                crate::i18n::tr(
+                    "打开图片将默认以极简模式启动",
+                    "Opening images will start in Minimal Mode",
+                )
             } else {
-                "打开图片将默认以专业模式启动"
+                crate::i18n::tr(
+                    "打开图片将默认以专业模式启动",
+                    "Opening images will start in Pro Mode",
+                )
             },
             cx,
         );

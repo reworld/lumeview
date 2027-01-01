@@ -3,6 +3,7 @@ use crate::compare::format_compare_time;
 use crate::config::{VideoEnginePreference, VideoHdrHintMode, VideoInterpMode, VideoSuperResMode};
 use crate::folder::{MediaFilter, SortBy, format_file_size};
 use crate::folder_tree::FolderSortBy;
+use crate::i18n::{is_en, tr};
 use crate::icons;
 use crate::mpv::format_enhance_badge;
 use crate::theme::{CheckerMode, Palette, ThemeMode};
@@ -358,7 +359,10 @@ pub fn render_root(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.accent)
                                     .child(glass_highlight_strip(p, liquid_glass))
-                                    .child("幻灯片播放中 · 按 S 停止"),
+                                    .child(tr(
+                                        "幻灯片播放中 · 按 S 停止",
+                                        "Slideshow playing · Press S to stop",
+                                    )),
                             )
                         }),
                 )
@@ -558,18 +562,28 @@ fn render_status_bar(
             }
         };
         let media_note = match (has_video, has_anim) {
-            (true, true) => "含视频与动图",
-            (true, false) => "含视频",
-            (false, true) => "含动图",
-            (false, false) => "静态图片",
+            (true, true) => tr("含视频与动图", "Videos & Animations"),
+            (true, false) => tr("含视频", "Includes Video"),
+            (false, true) => tr("含动图", "Includes Animation"),
+            (false, false) => tr("静态图片", "Still Images"),
         };
-        format!(
-            "对比模式 · {} 项 · {} · {} · {}% · {media_note}",
-            this.compare_selection.len(),
-            this.compare_layout_mode.label(),
-            this.compare_view_mode.label(),
-            zoom_pct
-        )
+        if is_en() {
+            format!(
+                "Compare · {} items · {} · {} · {}% · {media_note}",
+                this.compare_selection.len(),
+                this.compare_layout_mode.label(),
+                this.compare_view_mode.label(),
+                zoom_pct
+            )
+        } else {
+            format!(
+                "对比模式 · {} 项 · {} · {} · {}% · {media_note}",
+                this.compare_selection.len(),
+                this.compare_layout_mode.label(),
+                this.compare_view_mode.label(),
+                zoom_pct
+            )
+        }
     } else if this.is_reader_multi_mode() && !this.entries.is_empty() {
         let idx = this.current_index.unwrap_or(0) + 1;
         let total = this.entries.len();
@@ -578,30 +592,63 @@ fn render_status_bar(
             crate::reader_mode::ReadingMode::DoublePage => {
                 let spread = this.reader_current_spread();
                 let page_part = match spread.as_slice() {
-                    [a, b] => format!("第 {}–{} 页 / {total}", (*a).min(*b) + 1, (*a).max(*b) + 1),
-                    [a] => format!("第 {} 页 / {total}", a + 1),
+                    [a, b] => {
+                        let lo = (*a).min(*b) + 1;
+                        let hi = (*a).max(*b) + 1;
+                        if is_en() {
+                            format!("Pages {lo}–{hi} / {total}")
+                        } else {
+                            format!("第 {lo}–{hi} 页 / {total}")
+                        }
+                    }
+                    [a] => {
+                        if is_en() {
+                            format!("Page {} / {total}", a + 1)
+                        } else {
+                            format!("第 {} 页 / {total}", a + 1)
+                        }
+                    }
                     _ => format!("{idx}/{total}"),
                 };
                 format!(
-                    "漫画双页  ·  {page_part}  ·  {}  ·  {}  ·  {zoom_pct}%",
+                    "{}  ·  {page_part}  ·  {}  ·  {}  ·  {zoom_pct}%",
+                    this.config.reading_mode.label(),
                     this.config.reading_direction.short_label(),
                     if this.config.reader_cover_single {
-                        "封面单页"
+                        tr("封面单页", "Cover Solo")
                     } else {
-                        "封面双页"
+                        tr("封面双页", "Cover Paired")
                     }
                 )
             }
-            crate::reader_mode::ReadingMode::VerticalFlow => format!(
-                "连续卷轴  ·  {idx}/{total}  ·  宽 {}%  ·  缩放 {zoom_pct}%",
-                this.config.reader_flow_width_pct
-            ),
-            crate::reader_mode::ReadingMode::WebtoonSeamless => format!(
-                "条漫无缝  ·  {idx}/{total}  ·  宽 {}%  ·  缩放 {zoom_pct}%",
-                this.config.reader_flow_width_pct
-            ),
+            crate::reader_mode::ReadingMode::VerticalFlow
+            | crate::reader_mode::ReadingMode::WebtoonSeamless => {
+                if is_en() {
+                    format!(
+                        "{}  ·  {idx}/{total}  ·  Width {}%  ·  Zoom {zoom_pct}%",
+                        this.config.reading_mode.label(),
+                        this.config.reader_flow_width_pct
+                    )
+                } else {
+                    format!(
+                        "{}  ·  {idx}/{total}  ·  宽 {}%  ·  缩放 {zoom_pct}%",
+                        this.config.reading_mode.label(),
+                        this.config.reader_flow_width_pct
+                    )
+                }
+            }
             crate::reader_mode::ReadingMode::GridOverview => {
-                format!("网格总览  ·  共 {total} 项  ·  当前 #{idx}  ·  缩放 {zoom_pct}%")
+                if is_en() {
+                    format!(
+                        "{}  ·  {total} items  ·  #{idx}  ·  Zoom {zoom_pct}%",
+                        this.config.reading_mode.label()
+                    )
+                } else {
+                    format!(
+                        "{}  ·  共 {total} 项  ·  当前 #{idx}  ·  缩放 {zoom_pct}%",
+                        this.config.reading_mode.label()
+                    )
+                }
             }
             crate::reader_mode::ReadingMode::Single => format!("{idx}/{total}"),
         }
@@ -625,7 +672,15 @@ fn render_status_bar(
             )
         } else if let Some(img) = &this.active_image {
             let frame_part = if img.meta.is_animated {
-                format!(" · 帧 {}/{}", this.current_frame + 1, img.meta.frame_count)
+                if is_en() {
+                    format!(
+                        " · Frame {}/{}",
+                        this.current_frame + 1,
+                        img.meta.frame_count
+                    )
+                } else {
+                    format!(" · 帧 {}/{}", this.current_frame + 1, img.meta.frame_count)
+                }
             } else {
                 String::new()
             };
@@ -642,16 +697,28 @@ fn render_status_bar(
             format!("{idx}/{total}  ·  {}", format_file_size(entry.size_bytes))
         }
     } else if let Some(dir) = &this.current_dir {
-        format!(
-            "{}  ·  0 项（可在左侧目录树切换）",
-            crate::folder_tree::folder_display_name(dir)
-        )
+        if is_en() {
+            format!(
+                "{}  ·  0 items (browse via folder tree)",
+                crate::folder_tree::folder_display_name(dir)
+            )
+        } else {
+            format!(
+                "{}  ·  0 项（可在左侧目录树切换）",
+                crate::folder_tree::folder_display_name(dir)
+            )
+        }
     } else {
-        "就绪 — 拖入图片、视频或按 Ctrl+O 打开".to_string()
+        tr(
+            "就绪 — 拖入图片、视频或按 Ctrl+O 打开",
+            "Ready — Drop images/videos or press Ctrl+O to open",
+        )
+        .to_string()
     };
 
     let sort_label = format!(
-        "排序: {} {}",
+        "{}: {} {}",
+        tr("排序", "Sort"),
         this.config.sort_by.label(),
         if this.config.sort_desc { "↓" } else { "↑" }
     );
@@ -678,11 +745,20 @@ fn render_status_bar(
                 .items_center()
                 .gap(px(10.0))
                 .when(!narrow_status, |el| {
-                    el.child(div().text_color(p.text_dim).child(format!(
-                        "缓存 {} 张 ({:.0} MB)",
-                        this.cache.cached_count(),
-                        this.cache.cache_usage_mb()
-                    )))
+                    let cache_txt = if is_en() {
+                        format!(
+                            "Cache {} ({:.0} MB)",
+                            this.cache.cached_count(),
+                            this.cache.cache_usage_mb()
+                        )
+                    } else {
+                        format!(
+                            "缓存 {} 张 ({:.0} MB)",
+                            this.cache.cached_count(),
+                            this.cache.cache_usage_mb()
+                        )
+                    };
+                    el.child(div().text_color(p.text_dim).child(cache_txt))
                 })
                 .child(
                     div()

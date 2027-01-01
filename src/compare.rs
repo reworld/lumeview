@@ -39,10 +39,10 @@ impl CompareLayoutMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "智能拼接",
-            Self::Grid => "规整网格",
-            Self::Row => "横排",
-            Self::Column => "竖排",
+            Self::Auto => crate::i18n::tr("智能拼接", "Auto Collage"),
+            Self::Grid => crate::i18n::tr("规整网格", "Grid"),
+            Self::Row => crate::i18n::tr("横排", "Row"),
+            Self::Column => crate::i18n::tr("竖排", "Column"),
         }
     }
 }
@@ -81,10 +81,10 @@ impl CompareViewMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Collage => "整图拼接",
-            Self::SyncedTile => "同步视角",
-            Self::SplitWipe => "卷帘对比",
-            Self::Overlay => "叠图对比",
+            Self::Collage => crate::i18n::tr("整图拼接", "Collage"),
+            Self::SyncedTile => crate::i18n::tr("同步视角", "Synced"),
+            Self::SplitWipe => crate::i18n::tr("卷帘对比", "Split Wipe"),
+            Self::Overlay => crate::i18n::tr("叠图对比", "Overlay"),
         }
     }
 }

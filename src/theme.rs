@@ -30,9 +30,9 @@ impl ThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "深色",
-            Self::Oled => "纯黑",
-            Self::Light => "浅色",
+            Self::Dark => crate::i18n::tr("深色", "Dark"),
+            Self::Oled => crate::i18n::tr("纯黑", "OLED"),
+            Self::Light => crate::i18n::tr("浅色", "Light"),
         }
     }
 }
@@ -56,9 +56,9 @@ impl CheckerMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "暗棋盘",
-            Self::Light => "亮棋盘",
-            Self::None => "纯背景",
+            Self::Dark => crate::i18n::tr("暗棋盘", "Dark Grid"),
+            Self::Light => crate::i18n::tr("亮棋盘", "Light Grid"),
+            Self::None => crate::i18n::tr("纯背景", "Solid"),
         }
     }
 }

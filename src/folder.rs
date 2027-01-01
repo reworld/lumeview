@@ -45,10 +45,10 @@ pub enum MediaFilter {
 impl MediaFilter {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::ImagesOnly => "仅图片",
-            Self::RawOnly => "仅RAW",
-            Self::VideosOnly => "仅视频",
+            Self::All => crate::i18n::tr("全部", "All"),
+            Self::ImagesOnly => crate::i18n::tr("仅图片", "Images"),
+            Self::RawOnly => crate::i18n::tr("仅RAW", "RAW"),
+            Self::VideosOnly => crate::i18n::tr("仅视频", "Videos"),
         }
     }
 }
@@ -74,10 +74,10 @@ impl SortBy {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Name => "名称",
-            Self::Modified => "修改时间",
-            Self::Size => "大小",
-            Self::Extension => "类型",
+            Self::Name => crate::i18n::tr("名称", "Name"),
+            Self::Modified => crate::i18n::tr("修改时间", "Modified"),
+            Self::Size => crate::i18n::tr("大小", "Size"),
+            Self::Extension => crate::i18n::tr("类型", "Type"),
         }
     }
 }
