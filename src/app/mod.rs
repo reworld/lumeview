@@ -63,6 +63,7 @@ mod viewer_actions;
 pub enum SettingsTab {
     #[default]
     General,
+    Shortcuts,
     FileAssoc,
     VideoComponents,
     AboutUpdate,
@@ -342,6 +343,8 @@ pub struct LumeView {
     pub show_help: bool,
     pub show_settings: bool,
     pub settings_tab: SettingsTab,
+    pub recording_shortcut: Option<keymap::AppAction>,
+    pub shortcut_conflict_msg: Option<String>,
     pub show_quick_archive: bool,
     pub rename_active: bool,
     pub rename_stem: String,
@@ -563,6 +566,8 @@ impl LumeView {
             show_help: false,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            recording_shortcut: None,
+            shortcut_conflict_msg: None,
             show_quick_archive: false,
             rename_active: false,
             rename_stem: String::new(),

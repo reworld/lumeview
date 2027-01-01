@@ -28,6 +28,7 @@ mod gallery;
 mod inspector;
 mod overlays;
 mod settings;
+mod settings_shortcuts;
 mod titlebar;
 mod toolbar;
 mod video_controls;

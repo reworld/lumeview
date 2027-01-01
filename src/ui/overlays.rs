@@ -495,67 +495,175 @@ pub(super) fn render_help_overlay(
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let shortcuts: &[(&str, &str)] = &[
+    use crate::app::keymap::{AppAction, effective_chord};
+    let k = |action: AppAction| effective_chord(action, &this.config.keybindings).format_label();
+    let shortcuts: Vec<(String, String)> = vec![
         (
-            "← / → / A / D / Shift+滚轮",
-            "上一项 / 下一项（对比模式下平移）",
+            "← / → / A / D / Shift+滚轮".into(),
+            "上一项 / 下一项（对比模式下平移）".into(),
         ),
-        ("Home / End", "跳到首项 / 末项"),
-        ("滚轮 / + / - / 双击左键", "鼠标锚定缩放 / 适应↔1:1"),
-        ("0 / 1 / 9 / W / Z", "适应 / 100% / 适应窗 / 适宽 / 锁缩放"),
-        ("R / L / Ctrl+→/←", "顺时针 / 逆时针旋转 90°"),
-        ("Shift+H / Shift+V", "水平 / 垂直翻转"),
+        ("Home / End".into(), "跳到首项 / 末项".into()),
         (
-            "Space / [ / ]",
-            "播放暂停 / 上一帧 / 下一帧（动图/视频/对比）",
-        ),
-        ("Shift+← / Shift+→", "视频或对比统一快退 / 快进 5 秒"),
-        ("Ctrl+↑ / Ctrl+↓", "单视频倍速加 / 减（0.5x–2x）"),
-        (
-            "Ctrl+Alt+S / Ctrl+L",
-            "视频无损截帧 / A-B 循环（设 A → 设 B → 清除）",
-        ),
-        ("P / M", "循环开关 / 静音状态提示"),
-        ("C", "进入 / 退出对比模式（开启后缩略图显示 +）"),
-        (
-            "Q / Ctrl+Shift+E",
-            "收藏当前项 / 一键导出当前目录收藏（联动同名 RAW）",
+            "滚轮 / + / - / 双击左键".into(),
+            "鼠标锚定缩放 / 适应↔1:1".into(),
         ),
         (
-            "V / Ctrl+M（1–9 / Tab）",
-            "快捷归档面板：按 1–9 瞬间复制或移动至预设目录",
-        ),
-        ("F2", "重命名当前文件（开启联动时同步重命名同名 RAW）"),
-        ("X / Shift+X", "加入或移出当前项 / 清空对比选区"),
-        ("缩略图 Ctrl+点击 / Shift+点击", "多选加入 / 范围选择对比"),
-        (
-            "N / Tab（对比模式）",
-            "布局循环 / 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图",
-        ),
-        (
-            "WASD / 方向键 / 0（对比模式）",
-            "上下左右平移 / 重置对比视角",
-        ),
-        ("B / G / K / S", "棋盘格 / 灰度 / 取色器 / 幻灯片"),
-        ("E", "极简模式 ↔ 专业模式"),
-        (
-            "T / F / I / H / F11",
-            "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏",
+            format!(
+                "{} / {} / {} / {} / {}",
+                k(AppAction::ZoomAutoFit),
+                k(AppAction::ZoomActualSize),
+                k(AppAction::ZoomFitWindow),
+                k(AppAction::ZoomFitWidth),
+                k(AppAction::ToggleLockZoom)
+            ),
+            "适应 / 100% / 适应窗 / 适宽 / 锁缩放".into(),
         ),
         (
-            "Ctrl+O / Ctrl+Shift+O / Ctrl+S",
-            "打开文件 / 打开文件夹 / 另存为",
+            format!(
+                "{} / {} / Ctrl+→/←",
+                k(AppAction::RotateCw),
+                k(AppAction::RotateCcw)
+            ),
+            "顺时针 / 逆时针旋转 90°".into(),
         ),
-        ("Ctrl+Alt+O", "唤起系统「打开方式」选择其他软件打开"),
         (
-            "Ctrl+C / Ctrl+Shift+C / Ctrl+E",
-            "复制图片 / 复制路径 / 资源管理器定位",
+            format!("{} / {}", k(AppAction::FlipH), k(AppAction::FlipV)),
+            "水平 / 垂直翻转".into(),
         ),
         (
-            "画布右键菜单",
-            "精简高频操作 + 右侧二级菜单「视图与工具」（诊断开关在信息面板直方图旁）",
+            format!(
+                "{} / {} / {}",
+                k(AppAction::TogglePlayPause),
+                k(AppAction::StepFramePrev),
+                k(AppAction::StepFrameNext)
+            ),
+            "播放暂停 / 上一帧 / 下一帧（动图/视频/对比）".into(),
         ),
-        ("Delete / F5 / F1 / ?", "移至回收站 / 刷新 / 帮助"),
+        (
+            "Shift+← / Shift+→".into(),
+            "视频或对比统一快退 / 快进 5 秒".into(),
+        ),
+        (
+            "Ctrl+↑ / Ctrl+↓".into(),
+            "单视频倍速加 / 减（0.5x–2x）".into(),
+        ),
+        (
+            format!(
+                "{} / {}",
+                k(AppAction::VideoScreenshot),
+                k(AppAction::VideoAbLoop)
+            ),
+            "视频无损截帧 / A-B 循环（设 A → 设 B → 清除）".into(),
+        ),
+        (
+            format!(
+                "{} / {}",
+                k(AppAction::VideoToggleLoop),
+                k(AppAction::VideoToggleMute)
+            ),
+            "循环开关 / 静音切换".into(),
+        ),
+        (
+            k(AppAction::ToggleCompareMode),
+            "进入 / 退出对比模式（开启后缩略图显示 +）".into(),
+        ),
+        (
+            format!(
+                "{} / {}",
+                k(AppAction::ToggleFavoriteCurrent),
+                k(AppAction::ExportFavorites)
+            ),
+            "收藏当前项 / 一键导出当前目录收藏（联动同名 RAW）".into(),
+        ),
+        (
+            format!("{}（1–9 / Tab）", k(AppAction::ToggleQuickArchive)),
+            "快捷归档面板：按 1–9 瞬间复制或移动至预设目录".into(),
+        ),
+        (
+            k(AppAction::RenameCurrent),
+            "重命名当前文件（开启联动时同步重命名同名 RAW）".into(),
+        ),
+        (
+            format!(
+                "{} / {}",
+                k(AppAction::CompareToggleCurrent),
+                k(AppAction::CompareClearSelection)
+            ),
+            "加入或移出当前项 / 清空对比选区".into(),
+        ),
+        (
+            format!(
+                "{} / 缩略图 Ctrl/Shift+点击",
+                k(AppAction::SelectAllGallery)
+            ),
+            "全选 / 多选与范围选择".into(),
+        ),
+        (
+            "N / Tab（对比模式）".into(),
+            "布局循环 / 整图拼接 ↔ 同步视角 ↔ 卷帘 ↔ 叠图".into(),
+        ),
+        (
+            "WASD / 方向键 / 0（对比模式）".into(),
+            "上下左右平移 / 重置对比视角".into(),
+        ),
+        (
+            format!(
+                "{} / {} / {} / {}",
+                k(AppAction::CycleChecker),
+                k(AppAction::ToggleGrayscale),
+                k(AppAction::ToggleColorPicker),
+                k(AppAction::ToggleSlideshow)
+            ),
+            "棋盘格 / 灰度 / 取色器 / 幻灯片".into(),
+        ),
+        (
+            k(AppAction::ToggleMinimalMode),
+            "极简模式 ↔ 专业模式".into(),
+        ),
+        (
+            format!(
+                "{} / {} / {} / {} / F11",
+                k(AppAction::ToggleGallery),
+                k(AppAction::ToggleFolderTree),
+                k(AppAction::ToggleInspector),
+                k(AppAction::ToggleCleanMode)
+            ),
+            "缩略图条 / 侧边目录树 / 信息面板 / 纯净模式 / 全屏".into(),
+        ),
+        (
+            format!(
+                "{} / {} / {}",
+                k(AppAction::OpenFile),
+                k(AppAction::OpenFolder),
+                k(AppAction::SaveAs)
+            ),
+            "打开文件 / 打开文件夹 / 另存为".into(),
+        ),
+        (
+            k(AppAction::OpenWith),
+            "唤起系统「打开方式」选择其他软件打开".into(),
+        ),
+        (
+            format!(
+                "{} / {} / {}",
+                k(AppAction::CopyImage),
+                k(AppAction::CopyPath),
+                k(AppAction::RevealInExplorer)
+            ),
+            "复制图片 / 复制路径 / 资源管理器定位".into(),
+        ),
+        (
+            "画布右键菜单".into(),
+            "精简高频操作 + 右侧二级菜单「视图与工具」（诊断开关在信息面板直方图旁）".into(),
+        ),
+        (
+            format!(
+                "{} / {} / F1 / ?",
+                k(AppAction::DeleteToTrash),
+                k(AppAction::RefreshDir)
+            ),
+            "移至回收站 / 刷新 / 帮助（可在「设置 → 快捷键」自定义）".into(),
+        ),
     ];
 
     div()
@@ -662,9 +770,9 @@ pub(super) fn render_help_overlay(
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.accent)
-                                        .child(*k),
+                                        .child(k.clone()),
                                 )
-                                .child(div().text_xs().text_color(p.text_muted).child(*v))
+                                .child(div().text_xs().text_color(p.text_muted).child(v.clone()))
                         })),
                 ),
         )

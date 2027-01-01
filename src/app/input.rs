@@ -65,7 +65,44 @@ impl LumeView {
             return;
         }
 
-        // Global shortcuts shared across normal and compare modes.
+        // Shortcut recorder inside Settings → Shortcuts captures the next keystroke.
+        if self.show_settings
+            && let Some(target_action) = self.recording_shortcut
+        {
+            if key == "escape" && plain {
+                self.recording_shortcut = None;
+                self.shortcut_conflict_msg = None;
+                cx.notify();
+                return;
+            }
+            let Some(chord) = keymap::KeyChord::from_keystroke(key, ctrl, shift, alt) else {
+                // Ignore bare modifier keys while waiting for the primary key.
+                return;
+            };
+            match keymap::set_override(&mut self.config.keybindings, target_action, chord.clone()) {
+                Ok(()) => {
+                    self.config.save();
+                    self.recording_shortcut = None;
+                    self.shortcut_conflict_msg = None;
+                    self.show_toast(
+                        format!(
+                            "已将「{}」设为 {}",
+                            target_action.label(),
+                            chord.format_label()
+                        ),
+                        cx,
+                    );
+                }
+                Err(msg) => {
+                    self.shortcut_conflict_msg = Some(msg.clone());
+                    self.show_toast(msg, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Reserved system shortcuts shared across all modes.
         match key {
             "escape" if plain => {
                 if self.context_menu_pos.take().is_some() {
@@ -84,6 +121,8 @@ impl LumeView {
                     cx.notify();
                 } else if self.show_settings {
                     self.show_settings = false;
+                    self.recording_shortcut = None;
+                    self.shortcut_conflict_msg = None;
                     cx.notify();
                 } else if self.show_help {
                     self.show_help = false;
@@ -125,6 +164,8 @@ impl LumeView {
                 self.show_help = !self.show_help;
                 if self.show_help {
                     self.show_settings = false;
+                    self.recording_shortcut = None;
+                    self.shortcut_conflict_msg = None;
                     self.show_toolbar_overflow = false;
                     self.show_filter_overflow = false;
                     self.show_sort_menu = false;
@@ -137,6 +178,8 @@ impl LumeView {
                 self.show_help = !self.show_help;
                 if self.show_help {
                     self.show_settings = false;
+                    self.recording_shortcut = None;
+                    self.shortcut_conflict_msg = None;
                     self.show_toolbar_overflow = false;
                     self.show_filter_overflow = false;
                     self.show_sort_menu = false;
@@ -148,137 +191,72 @@ impl LumeView {
             _ if self.show_settings || self.show_help => {
                 return;
             }
-            "o" if ctrl && alt && !shift => {
-                self.open_with_current(cx);
-                return;
-            }
-            "o" if ctrl && shift && !alt => {
-                self.open_folder_dialog(window, cx);
-                return;
-            }
-            "o" if ctrl && !shift && !alt => {
-                self.open_file_dialog(window, cx);
-                return;
-            }
-            "a" if ctrl && !shift && !alt && !self.compare_active => {
-                self.gallery_select_all(cx);
-                return;
-            }
-            "s" if ctrl && alt && !shift => {
-                if self.active_video.is_some() {
-                    self.video_screenshot_lossless(cx);
-                }
-                return;
-            }
-            "s" if ctrl && !shift && !alt => {
-                self.save_as_dialog(window, cx);
-                return;
-            }
-            "l" if ctrl && !shift && !alt => {
-                if self.active_video.is_some() {
-                    self.video_ab_loop_step(cx);
-                }
-                return;
-            }
-            "c" if ctrl && shift && !alt => {
-                self.copy_path_to_clipboard(cx);
-                return;
-            }
-            "c" if ctrl && !shift && !alt => {
-                self.copy_image_to_clipboard(cx);
-                return;
-            }
-            "e" if ctrl && shift && !alt => {
-                self.export_favorites_to_folder(window, cx);
-                return;
-            }
-            "e" if ctrl && !shift && !alt => {
-                self.reveal_current(cx);
-                return;
-            }
-            "m" if ctrl && !shift && !alt => {
-                self.toggle_quick_archive(cx);
-                return;
-            }
-            "v" if plain => {
-                self.toggle_quick_archive(cx);
-                return;
-            }
-            "f2" if plain => {
-                self.open_rename_dialog(cx);
-                return;
-            }
-            "e" if plain => {
-                self.toggle_minimal_mode(window, cx);
-                return;
-            }
-            "h" if plain => {
-                self.show_clean_mode = !self.show_clean_mode;
-                cx.notify();
-                return;
-            }
-            "b" if plain => {
-                self.cycle_checker(cx);
-                return;
-            }
-            "g" if plain => {
-                self.toggle_grayscale(cx);
-                return;
-            }
-            "i" if plain => {
-                if self.minimal_mode {
-                    self.config.show_inspector = true;
-                    self.config.save();
-                    self.promote_to_enhanced(window, cx);
-                } else {
-                    self.toggle_inspector(cx);
-                }
-                return;
-            }
-            "t" if plain => {
-                if self.minimal_mode {
-                    self.config.show_gallery = true;
-                    self.config.save();
-                    self.promote_to_enhanced(window, cx);
-                } else {
-                    self.toggle_gallery(cx);
-                }
-                return;
-            }
-            "f" if plain => {
-                if self.minimal_mode {
-                    self.config.show_folder_tree = true;
-                    self.config.save();
-                    self.promote_to_enhanced(window, cx);
-                } else {
-                    self.toggle_folder_tree(cx);
-                }
-                return;
-            }
-            "q" if plain => {
-                self.toggle_favorite_current(window, cx);
-                return;
-            }
-            "f5" if plain => {
-                self.refresh_current_dir(window, cx);
-                return;
-            }
             _ => {}
+        }
+
+        // Declarative global shortcuts (single source of truth in `keymap`).
+        if let Some(action) = keymap::resolve_action(
+            keymap::ShortcutScope::Global,
+            key,
+            ctrl,
+            shift,
+            alt,
+            &self.config.keybindings,
+        ) && !(action == keymap::AppAction::SelectAllGallery && self.compare_active)
+        {
+            self.dispatch_keymap_action(action, window, cx);
+            return;
         }
 
         // Compare-mode scoped shortcuts.
         if self.compare_active {
+            if let Some(action) = keymap::resolve_action(
+                keymap::ShortcutScope::SingleView,
+                key,
+                ctrl,
+                shift,
+                alt,
+                &self.config.keybindings,
+            ) {
+                match action {
+                    keymap::AppAction::ToggleCompareMode => {
+                        self.exit_compare_mode(window, cx);
+                        return;
+                    }
+                    keymap::AppAction::CompareToggleCurrent => {
+                        self.compare_toggle_current(window, cx);
+                        return;
+                    }
+                    keymap::AppAction::CompareClearSelection => {
+                        self.compare_clear_selection(window, cx);
+                        return;
+                    }
+                    keymap::AppAction::VideoToggleLoop => {
+                        self.compare_toggle_loop(cx);
+                        return;
+                    }
+                    keymap::AppAction::VideoToggleMute => {
+                        self.video_toggle_muted_hint(cx);
+                        return;
+                    }
+                    keymap::AppAction::TogglePlayPause => {
+                        self.compare_toggle_play(window, cx);
+                        return;
+                    }
+                    keymap::AppAction::StepFramePrev => {
+                        self.compare_step_frame(-1, window, cx);
+                        return;
+                    }
+                    keymap::AppAction::StepFrameNext => {
+                        self.compare_step_frame(1, window, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match key {
-                "c" if plain => self.exit_compare_mode(window, cx),
-                "x" if shift && !ctrl && !alt => self.compare_clear_selection(window, cx),
-                "x" if plain => self.compare_toggle_current(window, cx),
                 "n" if plain => self.compare_cycle_layout(cx),
                 "tab" if plain => self.compare_toggle_view_mode(cx),
-                "p" if plain => self.compare_toggle_loop(cx),
-                "m" if plain => self.video_toggle_muted_hint(cx),
-                "space" if plain => self.compare_toggle_play(window, cx),
-                "[" if plain => self.compare_step_frame(-1, window, cx),
-                "]" if plain => self.compare_step_frame(1, window, cx),
                 "left" if shift && !ctrl && !alt => self.compare_seek_by(-5.0, window, cx),
                 "right" if shift && !ctrl && !alt => self.compare_seek_by(5.0, window, cx),
                 "left" | "a" if plain => self.compare_pan_step(1.0, 0.0, cx),
@@ -295,13 +273,21 @@ impl LumeView {
             return;
         }
 
-        // Single-view shortcuts (strict modifier matching prevents Shift+key misfires).
+        // Declarative single-view shortcuts.
+        if let Some(action) = keymap::resolve_action(
+            keymap::ShortcutScope::SingleView,
+            key,
+            ctrl,
+            shift,
+            alt,
+            &self.config.keybindings,
+        ) {
+            self.dispatch_keymap_action(action, window, cx);
+            return;
+        }
+
+        // Fixed navigation, zoom, and video transport controls.
         match key {
-            "c" if plain => self.toggle_compare_mode(window, cx),
-            "x" if shift && !ctrl && !alt => self.compare_clear_selection(window, cx),
-            "x" if plain => self.compare_toggle_current(window, cx),
-            "left" if ctrl && !shift && !alt => self.rotate_ccw(window, cx),
-            "right" if ctrl && !shift && !alt => self.rotate_cw(window, cx),
             "up" if ctrl && !shift && !alt => {
                 if self.active_video.is_some() {
                     self.video_step_speed(1, cx);
@@ -330,52 +316,123 @@ impl LumeView {
                     self.select_index(self.entries.len() - 1, window, cx);
                 }
             }
-            "s" if plain => self.toggle_slideshow(window, cx),
-            "delete" if plain => self.delete_current_to_trash(window, cx),
             "=" | "+" | "add" if !ctrl && !alt => self.zoom_by(1.25, None, cx),
             "-" | "_" | "subtract" if !ctrl && !alt => self.zoom_by(1.0 / 1.25, None, cx),
-            "0" if plain => self.set_zoom_mode(ZoomMode::AutoFit, cx),
-            "1" if plain => self.set_zoom_mode(ZoomMode::ActualSize, cx),
-            "9" if plain => self.set_zoom_mode(ZoomMode::FitWindow, cx),
-            "w" if plain => self.set_zoom_mode(ZoomMode::FitWidth, cx),
-            "r" if plain => self.rotate_cw(window, cx),
-            "l" if plain => self.rotate_ccw(window, cx),
-            "h" if shift && !ctrl && !alt => self.flip_h(window, cx),
-            "v" if shift && !ctrl && !alt => self.flip_v(window, cx),
-            "k" if plain => self.toggle_color_picker(cx),
-            "z" if plain => self.toggle_lock_zoom(cx),
-            "p" if plain => {
-                if self.active_video.is_some() {
-                    self.video_toggle_loop(window, cx);
+            _ => {}
+        }
+    }
+
+    fn dispatch_keymap_action(
+        &mut self,
+        action: keymap::AppAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use keymap::AppAction;
+        match action {
+            AppAction::OpenFile => self.open_file_dialog(window, cx),
+            AppAction::OpenFolder => self.open_folder_dialog(window, cx),
+            AppAction::OpenWith => self.open_with_current(cx),
+            AppAction::SaveAs => self.save_as_dialog(window, cx),
+            AppAction::CopyImage => self.copy_image_to_clipboard(cx),
+            AppAction::CopyPath => self.copy_path_to_clipboard(cx),
+            AppAction::RevealInExplorer => self.reveal_current(cx),
+            AppAction::RenameCurrent => self.open_rename_dialog(cx),
+            AppAction::DeleteToTrash => self.delete_current_to_trash(window, cx),
+            AppAction::RefreshDir => self.refresh_current_dir(window, cx),
+            AppAction::ToggleMinimalMode => self.toggle_minimal_mode(window, cx),
+            AppAction::ToggleCleanMode => {
+                self.show_clean_mode = !self.show_clean_mode;
+                cx.notify();
+            }
+            AppAction::ToggleGallery => {
+                if self.minimal_mode {
+                    self.config.show_gallery = true;
+                    self.config.save();
+                    self.promote_to_enhanced(window, cx);
+                } else {
+                    self.toggle_gallery(cx);
                 }
             }
-            "m" if plain => {
-                if self.active_video.is_some() {
-                    self.video_toggle_muted_hint(cx);
+            AppAction::ToggleFolderTree => {
+                if self.minimal_mode {
+                    self.config.show_folder_tree = true;
+                    self.config.save();
+                    self.promote_to_enhanced(window, cx);
+                } else {
+                    self.toggle_folder_tree(cx);
                 }
             }
-            "space" if plain => {
+            AppAction::ToggleInspector => {
+                if self.minimal_mode {
+                    self.config.show_inspector = true;
+                    self.config.save();
+                    self.promote_to_enhanced(window, cx);
+                } else {
+                    self.toggle_inspector(cx);
+                }
+            }
+            AppAction::ZoomAutoFit => self.set_zoom_mode(ZoomMode::AutoFit, cx),
+            AppAction::ZoomActualSize => self.set_zoom_mode(ZoomMode::ActualSize, cx),
+            AppAction::ZoomFitWindow => self.set_zoom_mode(ZoomMode::FitWindow, cx),
+            AppAction::ZoomFitWidth => self.set_zoom_mode(ZoomMode::FitWidth, cx),
+            AppAction::ToggleLockZoom => self.toggle_lock_zoom(cx),
+            AppAction::ToggleSlideshow => self.toggle_slideshow(window, cx),
+            AppAction::RotateCw => self.rotate_cw(window, cx),
+            AppAction::RotateCcw => self.rotate_ccw(window, cx),
+            AppAction::FlipH => self.flip_h(window, cx),
+            AppAction::FlipV => self.flip_v(window, cx),
+            AppAction::CycleChecker => self.cycle_checker(cx),
+            AppAction::ToggleGrayscale => self.toggle_grayscale(cx),
+            AppAction::ToggleColorPicker => self.toggle_color_picker(cx),
+            AppAction::ToggleFavoriteCurrent => self.toggle_favorite_current(window, cx),
+            AppAction::ExportFavorites => self.export_favorites_to_folder(window, cx),
+            AppAction::ToggleQuickArchive => self.toggle_quick_archive(cx),
+            AppAction::SelectAllGallery => self.gallery_select_all(cx),
+            AppAction::ToggleCompareMode => self.toggle_compare_mode(window, cx),
+            AppAction::CompareToggleCurrent => self.compare_toggle_current(window, cx),
+            AppAction::CompareClearSelection => self.compare_clear_selection(window, cx),
+            AppAction::TogglePlayPause => {
                 if self.active_video.is_some() {
                     self.video_toggle_play(window, cx);
                 } else {
                     self.toggle_animation(window, cx);
                 }
             }
-            "[" if plain => {
+            AppAction::StepFramePrev => {
                 if self.active_video.is_some() {
                     self.video_step_frame(-1, window, cx);
                 } else {
                     self.step_frame(-1, cx);
                 }
             }
-            "]" if plain => {
+            AppAction::StepFrameNext => {
                 if self.active_video.is_some() {
                     self.video_step_frame(1, window, cx);
                 } else {
                     self.step_frame(1, cx);
                 }
             }
-            _ => {}
+            AppAction::VideoToggleLoop => {
+                if self.active_video.is_some() {
+                    self.video_toggle_loop(window, cx);
+                }
+            }
+            AppAction::VideoToggleMute => {
+                if self.active_video.is_some() {
+                    self.video_toggle_muted_hint(cx);
+                }
+            }
+            AppAction::VideoScreenshot => {
+                if self.active_video.is_some() {
+                    self.video_screenshot_lossless(cx);
+                }
+            }
+            AppAction::VideoAbLoop => {
+                if self.active_video.is_some() {
+                    self.video_ab_loop_step(cx);
+                }
+            }
         }
     }
 

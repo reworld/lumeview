@@ -3,7 +3,7 @@ use crate::folder_tree::FolderSortBy;
 use crate::theme::{CheckerMode, ThemeMode};
 use crate::viewport::ZoomMode;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -162,6 +162,7 @@ pub struct AppConfig {
     pub quick_archive_dirs: Vec<String>,
     pub quick_archive_move: bool,
     pub recent_dirs: Vec<String>,
+    pub keybindings: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -212,6 +213,7 @@ impl Default for AppConfig {
             quick_archive_dirs: Vec::new(),
             quick_archive_move: false,
             recent_dirs: Vec::new(),
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -246,6 +248,7 @@ impl AppConfig {
         self.quick_archive_dirs.truncate(9);
         self.recent_dirs.retain(|s| !s.trim().is_empty());
         self.recent_dirs.truncate(5);
+        crate::app::keymap::sanitize_overrides(&mut self.keybindings);
     }
 
     /// Records a recently opened directory at the front of the local history list (max 5).

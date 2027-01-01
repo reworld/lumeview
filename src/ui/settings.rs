@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsBtnStyle {
+pub(super) enum SettingsBtnStyle {
     Primary,
     Secondary,
     Subtle,
@@ -65,7 +65,12 @@ pub(super) fn render_settings_overlay(
         icons::IconMotion,
         Option<Rgba>,
     );
-    let nav_items: [SettingsNavItem; 4] = [
+    let custom_shortcuts_dot = if !this.config.keybindings.is_empty() {
+        Some(p.accent)
+    } else {
+        None
+    };
+    let nav_items: [SettingsNavItem; 5] = [
         (
             "stab-gen",
             SettingsTab::General,
@@ -73,6 +78,14 @@ pub(super) fn render_settings_overlay(
             icons::SLIDERS,
             icons::IconMotion::SlidersGlide,
             None,
+        ),
+        (
+            "stab-keys",
+            SettingsTab::Shortcuts,
+            "快捷键",
+            icons::KEYBOARD,
+            icons::IconMotion::NudgeUp,
+            custom_shortcuts_dot,
         ),
         (
             "stab-assoc",
@@ -105,6 +118,11 @@ pub(super) fn render_settings_overlay(
             "浏览与性能",
             "控制默认面板布局、微动效、翻页循环与解码缓存",
             icons::SLIDERS,
+        ),
+        SettingsTab::Shortcuts => (
+            "快捷键",
+            "自定义全局与浏览快捷键，自动检测冲突并即时同步帮助面板",
+            icons::KEYBOARD,
         ),
         SettingsTab::FileAssoc => (
             "文件关联",
@@ -150,6 +168,8 @@ pub(super) fn render_settings_overlay(
         }))
         .on_click(cx.listener(|t, _, _, cx| {
             t.show_settings = false;
+            t.recording_shortcut = None;
+            t.shortcut_conflict_msg = None;
             cx.notify();
         }))
         .child(icons::icon_animated(
@@ -162,6 +182,9 @@ pub(super) fn render_settings_overlay(
 
     let body_content = match tab {
         SettingsTab::General => render_settings_tab_general(this, p, cx).into_any_element(),
+        SettingsTab::Shortcuts => {
+            settings_shortcuts::render_settings_tab_shortcuts(this, p, cx).into_any_element()
+        }
         SettingsTab::FileAssoc => render_settings_tab_file_assoc(this, p, cx).into_any_element(),
         SettingsTab::VideoComponents => {
             render_settings_tab_video_components(this, p, cx).into_any_element()
@@ -611,12 +634,14 @@ pub(super) fn render_settings_overlay(
         .on_click(cx.listener(|t, _, _, cx| {
             cx.stop_propagation();
             t.show_settings = false;
+            t.recording_shortcut = None;
+            t.shortcut_conflict_msg = None;
             cx.notify();
         }))
         .child(modal_card)
 }
 
-fn settings_section(
+pub(super) fn settings_section(
     title: impl Into<gpui::SharedString>,
     trailing: Option<gpui::AnyElement>,
     body: Div,
@@ -864,7 +889,7 @@ pub(super) fn settings_segment_item(
         .child(label.into())
 }
 
-fn settings_btn(
+pub(super) fn settings_btn(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
     leading_icon: Option<&'static [u8]>,
