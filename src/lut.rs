@@ -22,25 +22,84 @@ static BYTE_TO_F32: LazyLock<[f32; 256]> = LazyLock::new(|| {
     t
 });
 
+/// Brand / style categories for built-in procedural 3D LUT presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LutCategory {
+    #[default]
+    Sony,
+    Fuji,
+    Nikon,
+    Canon,
+    Film,
+}
+
+impl LutCategory {
+    pub const ALL: [Self; 5] = [Self::Sony, Self::Fuji, Self::Nikon, Self::Canon, Self::Film];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sony => tr("索尼", "Sony"),
+            Self::Fuji => tr("富士", "Fuji"),
+            Self::Nikon => tr("尼康", "Nikon"),
+            Self::Canon => tr("佳能", "Canon"),
+            Self::Film => tr("电影", "Film"),
+        }
+    }
+
+    pub fn presets(self) -> &'static [LutPreset] {
+        match self {
+            Self::Sony => &LutPreset::SONY_ALL,
+            Self::Fuji => &LutPreset::FUJI_ALL,
+            Self::Nikon => &LutPreset::NIKON_ALL,
+            Self::Canon => &LutPreset::CANON_ALL,
+            Self::Film => &LutPreset::FILM_ALL,
+        }
+    }
+}
+
 /// Built-in lightweight procedural 3D LUT presets (generated on demand, zero binary bloat).
-/// Includes Sony Creative Look / S-Log3 inspirations and classic film/cinema looks.
+/// Organized by camera brand / color science (Sony, Fujifilm, Nikon, Canon) and classic film/cinema looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LutPreset {
+    // Sony Creative Look + S-Log3
     SonyFl,
+    SonyFl2,
+    SonyFl3,
     SonyIn,
     SonyVv,
     SonyPt,
     SonySh,
     SonySLog3To709,
-    FujiClassic,
+    // Fujifilm Film Simulations
+    FujiClassicChrome,
+    FujiClassicNeg,
+    FujiVelvia,
+    FujiProvia,
+    FujiEterna,
+    FujiAcros,
+    // Nikon Creative Picture Control + N-Log
+    NikonDream,
+    NikonMorning,
+    NikonSunday,
+    NikonCarbon,
+    NikonNLogTo709,
+    // Canon Picture Styles + C-Log3
+    CanonPortrait,
+    CanonLandscape,
+    CanonFineDetail,
+    CanonCLog3To709,
+    // Cinema & Classic Film
+    Kodak2383,
     FilmWarm,
     TealOrange,
     ClassicBw,
 }
 
 impl LutPreset {
-    pub const SONY_ALL: [Self; 6] = [
+    pub const SONY_ALL: [Self; 8] = [
         Self::SonyFl,
+        Self::SonyFl2,
+        Self::SonyFl3,
         Self::SonyIn,
         Self::SonyVv,
         Self::SonyPt,
@@ -48,22 +107,94 @@ impl LutPreset {
         Self::SonySLog3To709,
     ];
 
+    pub const FUJI_ALL: [Self; 6] = [
+        Self::FujiClassicChrome,
+        Self::FujiClassicNeg,
+        Self::FujiVelvia,
+        Self::FujiProvia,
+        Self::FujiEterna,
+        Self::FujiAcros,
+    ];
+
+    pub const NIKON_ALL: [Self; 5] = [
+        Self::NikonDream,
+        Self::NikonMorning,
+        Self::NikonSunday,
+        Self::NikonCarbon,
+        Self::NikonNLogTo709,
+    ];
+
+    pub const CANON_ALL: [Self; 4] = [
+        Self::CanonPortrait,
+        Self::CanonLandscape,
+        Self::CanonFineDetail,
+        Self::CanonCLog3To709,
+    ];
+
     pub const FILM_ALL: [Self; 4] = [
-        Self::FujiClassic,
+        Self::Kodak2383,
         Self::FilmWarm,
         Self::TealOrange,
         Self::ClassicBw,
     ];
 
+    pub fn category(self) -> LutCategory {
+        match self {
+            Self::SonyFl
+            | Self::SonyFl2
+            | Self::SonyFl3
+            | Self::SonyIn
+            | Self::SonyVv
+            | Self::SonyPt
+            | Self::SonySh
+            | Self::SonySLog3To709 => LutCategory::Sony,
+            Self::FujiClassicChrome
+            | Self::FujiClassicNeg
+            | Self::FujiVelvia
+            | Self::FujiProvia
+            | Self::FujiEterna
+            | Self::FujiAcros => LutCategory::Fuji,
+            Self::NikonDream
+            | Self::NikonMorning
+            | Self::NikonSunday
+            | Self::NikonCarbon
+            | Self::NikonNLogTo709 => LutCategory::Nikon,
+            Self::CanonPortrait
+            | Self::CanonLandscape
+            | Self::CanonFineDetail
+            | Self::CanonCLog3To709 => LutCategory::Canon,
+            Self::Kodak2383 | Self::FilmWarm | Self::TealOrange | Self::ClassicBw => {
+                LutCategory::Film
+            }
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::SonyFl => tr("索尼 FL 胶片", "Sony FL"),
-            Self::SonyIn => tr("索尼 IN 即时", "Sony IN"),
-            Self::SonyVv => tr("索尼 VV 鲜明", "Sony VV"),
-            Self::SonyPt => tr("索尼 PT 人像", "Sony PT"),
-            Self::SonySh => tr("索尼 SH 柔亮", "Sony SH"),
+            Self::SonyFl => tr("FL 胶片", "Sony FL"),
+            Self::SonyFl2 => tr("FL2 暖胶片", "Sony FL2"),
+            Self::SonyFl3 => tr("FL3 清冷", "Sony FL3"),
+            Self::SonyIn => tr("IN 即时", "Sony IN"),
+            Self::SonyVv => tr("VV 鲜明", "Sony VV"),
+            Self::SonyPt => tr("PT 人像", "Sony PT"),
+            Self::SonySh => tr("SH 柔亮", "Sony SH"),
             Self::SonySLog3To709 => tr("S-Log3→709", "S-Log3→709"),
-            Self::FujiClassic => tr("富士经典", "Fuji Chrome"),
+            Self::FujiClassicChrome => tr("经典正片", "Classic Chrome"),
+            Self::FujiClassicNeg => tr("经典负片", "Classic Neg."),
+            Self::FujiVelvia => tr("鲜艳 Velvia", "Velvia"),
+            Self::FujiProvia => tr("标准 Provia", "Provia"),
+            Self::FujiEterna => tr("电影 Eterna", "Eterna"),
+            Self::FujiAcros => tr("Acros 黑白", "Acros"),
+            Self::NikonDream => tr("梦幻 Dream", "Dream"),
+            Self::NikonMorning => tr("清晨 Morning", "Morning"),
+            Self::NikonSunday => tr("星期日 Sunday", "Sunday"),
+            Self::NikonCarbon => tr("炭黑 Carbon", "Carbon"),
+            Self::NikonNLogTo709 => tr("N-Log→709", "N-Log→709"),
+            Self::CanonPortrait => tr("佳能人像", "Portrait"),
+            Self::CanonLandscape => tr("佳能风光", "Landscape"),
+            Self::CanonFineDetail => tr("精致细节", "Fine Detail"),
+            Self::CanonCLog3To709 => tr("C-Log3→709", "C-Log3→709"),
+            Self::Kodak2383 => tr("柯达 2383", "Kodak 2383"),
             Self::FilmWarm => tr("暖调胶片", "Film Warm"),
             Self::TealOrange => tr("青橙电影", "Teal & Orange"),
             Self::ClassicBw => tr("经典黑白", "Classic B&W"),
@@ -73,32 +204,100 @@ impl LutPreset {
     pub fn tooltip(self) -> &'static str {
         match self {
             Self::SonyFl => tr(
-                "Sony Creative Look FL 风格：沉稳反差、柔和青绿与胶片暗部",
-                "Sony Creative Look FL style: moody contrast, muted greens, filmic blacks",
+                "Sony Creative Look FL：沉稳反差、柔和青绿与胶片暗部",
+                "Sony Creative Look FL: moody contrast, muted greens, filmic blacks",
+            ),
+            Self::SonyFl2 => tr(
+                "Sony Creative Look FL2：柔和复古暖调胶片，奶油高光与松弛怀旧感",
+                "Sony Creative Look FL2: nostalgic warm matte film, creamy highlights & mellow greens",
+            ),
+            Self::SonyFl3 => tr(
+                "Sony Creative Look FL3：清透冷峻胶片反差，明快天空蓝与利落暗部",
+                "Sony Creative Look FL3: crisp cool-toned film contrast, vivid skies & deep blacks",
             ),
             Self::SonyIn => tr(
-                "Sony Creative Look IN 风格：低饱和哑光黑位与复古拍立得质感",
-                "Sony Creative Look IN style: matte lifted blacks & soft instant-film tone",
+                "Sony Creative Look IN：低饱和哑光黑位与复古拍立得质感",
+                "Sony Creative Look IN: matte lifted blacks & soft instant-film tone",
             ),
             Self::SonyVv => tr(
-                "Sony Creative Look VV 风格：通透鲜明色彩与明快反差",
-                "Sony Creative Look VV style: punchy contrast & lively saturation",
+                "Sony Creative Look VV：通透鲜明色彩与明快反差",
+                "Sony Creative Look VV: punchy contrast & lively saturation",
             ),
             Self::SonyPt => tr(
-                "Sony Creative Look PT 风格：柔和高光滚降与自然暖润肤色",
-                "Sony Creative Look PT style: gentle highlight roll-off & warm skin tones",
+                "Sony Creative Look PT：柔和高光滚降与自然暖润肤色",
+                "Sony Creative Look PT: gentle highlight roll-off & warm skin tones",
             ),
             Self::SonySh => tr(
-                "Sony Creative Look SH 风格：明亮日系低反差、通透柔亮高光",
-                "Sony Creative Look SH style: airy high-key lift & pastel soft highlights",
+                "Sony Creative Look SH：明亮日系低反差、通透柔亮高光",
+                "Sony Creative Look SH: airy high-key lift & pastel soft highlights",
             ),
             Self::SonySLog3To709 => tr(
                 "Sony S-Log3 / S-Gamut3.Cine 还原 Rec.709（适合灰片视频与 S-Log3 素材）",
                 "Sony S-Log3 / S-Gamut3.Cine to Rec.709 technical conversion (for Log footage)",
             ),
-            Self::FujiClassic => tr(
-                "经典正片风格：克制饱和度、偏青天空与扎实暗部层次",
-                "Classic Chrome inspired: restrained saturation, cool cyan skies & crisp shadows",
+            Self::FujiClassicChrome => tr(
+                "富士 Classic Chrome 风格：克制饱和度、偏青天空与扎实暗部层次",
+                "Fujifilm Classic Chrome style: restrained saturation, cyan skies & crisp shadows",
+            ),
+            Self::FujiClassicNeg => tr(
+                "富士 Classic Neg. 风格：街头负片高反差、青绿暗部与浓郁砖红暖调",
+                "Fujifilm Classic Neg. style: street negative contrast, teal shadows & rich earthy reds",
+            ),
+            Self::FujiVelvia => tr(
+                "富士 Velvia 反转片风格：浓郁通透风光色彩、饱满蓝绿与明快反差",
+                "Fujifilm Velvia style: vivid landscape reversal film with rich greens, blues & punch",
+            ),
+            Self::FujiProvia => tr(
+                "富士 Provia 标准风格：均衡通透色彩与细腻中间调层次",
+                "Fujifilm Provia style: balanced faithful transparency color with clean micro-contrast",
+            ),
+            Self::FujiEterna => tr(
+                "富士 Eterna 电影风格：低饱和柔和反差与宽容高光暗部滚降",
+                "Fujifilm Eterna style: cinematic low saturation with soft highlight & shadow roll-off",
+            ),
+            Self::FujiAcros => tr(
+                "富士 Acros 黑白风格：细腻银盐影调、扎实黑位与顺滑高光过渡",
+                "Fujifilm Acros style: rich tonal monochrome with deep blacks & smooth midtones",
+            ),
+            Self::NikonDream => tr(
+                "尼康创意优化校准 Dream：柔和梦幻暖粉高光与轻柔反差",
+                "Nikon Creative Picture Control Dream: soft pastel warmth & gentle airy highlights",
+            ),
+            Self::NikonMorning => tr(
+                "尼康创意优化校准 Morning：清透晨光微冷高调与干净蓝绿",
+                "Nikon Creative Picture Control Morning: bright crisp cool morning light & fresh tones",
+            ),
+            Self::NikonSunday => tr(
+                "尼康创意优化校准 Sunday：慵懒琥珀暖阳与微提暗部氛围",
+                "Nikon Creative Picture Control Sunday: warm golden afternoon glow & lifted shadows",
+            ),
+            Self::NikonCarbon => tr(
+                "尼康创意优化校准 Carbon：深沉炭黑低调黑白与硬朗轮廓反差",
+                "Nikon Creative Picture Control Carbon: deep low-key graphite monochrome contrast",
+            ),
+            Self::NikonNLogTo709 => tr(
+                "Nikon N-Log (Rec.2020) 还原 Rec.709（适合尼康 Log 视频素材）",
+                "Nikon N-Log (Rec.2020) to Rec.709 conversion (for Nikon Log footage)",
+            ),
+            Self::CanonPortrait => tr(
+                "佳能人像风格：标志性红润白皙肤色与柔和顺滑高光",
+                "Canon Portrait style: signature rosy-warm flattering skin tones & smooth highlights",
+            ),
+            Self::CanonLandscape => tr(
+                "佳能风光风格：清透湛蓝天空、翠绿植被与利落反差",
+                "Canon Landscape style: vibrant blue skies, lush greens & crisp clarity",
+            ),
+            Self::CanonFineDetail => tr(
+                "佳能精致细节风格：中性精准还原与清晰层次分离（适合静物建筑）",
+                "Canon Fine Detail style: clean neutral color accuracy & crisp tonal separation",
+            ),
+            Self::CanonCLog3To709 => tr(
+                "Canon Log 3 (Cinema Gamut) 还原 Rec.709（适合佳能 C-Log3 素材）",
+                "Canon Log 3 (Cinema Gamut) to Rec.709 conversion (for C-Log3 footage)",
+            ),
+            Self::Kodak2383 => tr(
+                "经典柯达 2383 电影印片风格：厚重青黑暗部、浓郁红黄与电影质感高光",
+                "Kodak 2383 cinema print film style: dense teal-blacks, rich reds & filmic highlights",
             ),
             Self::FilmWarm => tr(
                 "暖调胶片：柔和 S 曲线与温暖金色高光",
@@ -118,12 +317,29 @@ impl LutPreset {
     pub fn filename_slug(self) -> &'static str {
         match self {
             Self::SonyFl => "sony_fl",
+            Self::SonyFl2 => "sony_fl2",
+            Self::SonyFl3 => "sony_fl3",
             Self::SonyIn => "sony_in",
             Self::SonyVv => "sony_vv",
             Self::SonyPt => "sony_pt",
             Self::SonySh => "sony_sh",
             Self::SonySLog3To709 => "sony_slog3_rec709",
-            Self::FujiClassic => "fuji_classic",
+            Self::FujiClassicChrome => "fuji_classic_chrome",
+            Self::FujiClassicNeg => "fuji_classic_neg",
+            Self::FujiVelvia => "fuji_velvia",
+            Self::FujiProvia => "fuji_provia",
+            Self::FujiEterna => "fuji_eterna",
+            Self::FujiAcros => "fuji_acros",
+            Self::NikonDream => "nikon_dream",
+            Self::NikonMorning => "nikon_morning",
+            Self::NikonSunday => "nikon_sunday",
+            Self::NikonCarbon => "nikon_carbon",
+            Self::NikonNLogTo709 => "nikon_nlog_rec709",
+            Self::CanonPortrait => "canon_portrait",
+            Self::CanonLandscape => "canon_landscape",
+            Self::CanonFineDetail => "canon_fine_detail",
+            Self::CanonCLog3To709 => "canon_clog3_rec709",
+            Self::Kodak2383 => "kodak_2383",
             Self::FilmWarm => "film_warm",
             Self::TealOrange => "teal_orange",
             Self::ClassicBw => "classic_bw",
@@ -147,6 +363,16 @@ impl LutPreset {
                 (y + (b - y) * factor).clamp(0.0, 1.0),
             ]
         };
+        let tonemap_709 = |x: f32| -> f32 {
+            let mapped = (x * (1.0 + x * 0.18)) / (1.0 + x * 0.95);
+            let c = mapped.clamp(0.0, 1.0);
+            if c < 0.018 {
+                4.5 * c
+            } else {
+                1.099 * c.powf(0.45) - 0.099
+            }
+            .clamp(0.0, 1.0)
+        };
 
         for b_idx in 0..N {
             let b = b_idx as f32 / denom;
@@ -155,8 +381,8 @@ impl LutPreset {
                 for r_idx in 0..N {
                     let r = r_idx as f32 / denom;
                     let out = match self {
+                        // ===== Sony =====
                         Self::SonyFl => {
-                            // Sony FL: deeper contrast, slightly muted greens/cyans, warm-neutral highlights, deep cool shadows
                             let [sr, sg, sb] = sat_adjust(r, g, b, 0.88);
                             let cr = smooth_s(sr, 0.42);
                             let cg = smooth_s(sg, 0.44);
@@ -170,8 +396,38 @@ impl LutPreset {
                                 (cb * 0.96 + sh * 0.032 - hi * 0.015).clamp(0.0, 1.0),
                             ]
                         }
+                        Self::SonyFl2 => {
+                            // Sony FL2: nostalgic warm matte film, creamy golden highlights, mellow foliage
+                            let [sr, sg, sb] = sat_adjust(r, g, b, 0.82);
+                            let lift = |x: f32| (0.042 + smooth_s(x, 0.22) * 0.92).clamp(0.0, 1.0);
+                            let cr = lift(sr);
+                            let cg = lift(sg);
+                            let cb = lift(sb);
+                            let y = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+                            let hi = y.powf(1.3);
+                            let sh = (1.0 - y).powf(1.8);
+                            [
+                                (cr * 1.015 + hi * 0.032 + sh * 0.008).clamp(0.0, 1.0),
+                                (cg * 0.995 + hi * 0.016 - sh * 0.004).clamp(0.0, 1.0),
+                                (cb * 0.935 - hi * 0.024 + sh * 0.018).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::SonyFl3 => {
+                            // Sony FL3: crisp cool film contrast, punchy cyan-blue skies, deep clean shadows
+                            let cr = smooth_s(r, 0.48);
+                            let cg = smooth_s(g, 0.46);
+                            let cb = smooth_s(b, 0.44);
+                            let [sr, sg, sb] = sat_adjust(cr, cg, cb, 1.06);
+                            let y = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                            let sh = (1.0 - y).powf(2.0);
+                            let blue_dom = (sb - sr).max(0.0);
+                            [
+                                (sr * 0.965 - sh * 0.022).clamp(0.0, 1.0),
+                                (sg * 0.99 + blue_dom * 0.05).clamp(0.0, 1.0),
+                                (sb * 1.035 + sh * 0.026).clamp(0.0, 1.0),
+                            ]
+                        }
                         Self::SonyIn => {
-                            // Sony IN (Instant): lifted matte blacks, soft vintage desaturation, subtle cyan-amber split
                             let [sr, sg, sb] = sat_adjust(r, g, b, 0.76);
                             let lift = |x: f32| (0.055 + x * 0.89).clamp(0.0, 1.0);
                             let lr = lift(sr);
@@ -185,7 +441,6 @@ impl LutPreset {
                             ]
                         }
                         Self::SonyVv => {
-                            // Sony VV (Vivid): crisp contrast + vibrant saturation with highlight roll-off
                             let cr = smooth_s(r, 0.34);
                             let cg = smooth_s(g, 0.34);
                             let cb = smooth_s(b, 0.34);
@@ -197,7 +452,6 @@ impl LutPreset {
                             ]
                         }
                         Self::SonyPt => {
-                            // Sony PT (Portrait): gentle contrast, soft highlights, subtle flattering skin warmth
                             let cr = (r.powf(0.95) * 0.96 + 0.02).clamp(0.0, 1.0);
                             let cg = (g.powf(0.97) * 0.96 + 0.015).clamp(0.0, 1.0);
                             let cb = (b.powf(1.01) * 0.94 + 0.015).clamp(0.0, 1.0);
@@ -209,7 +463,6 @@ impl LutPreset {
                             ]
                         }
                         Self::SonySh => {
-                            // Sony SH (Soft Highkey): airy bright midtones, soft low contrast, pastel highlights
                             let hi_lift = |x: f32| (x.powf(0.80) * 0.92 + 0.06).clamp(0.0, 1.0);
                             let hr = hi_lift(r);
                             let hg = hi_lift(g);
@@ -222,7 +475,6 @@ impl LutPreset {
                             ]
                         }
                         Self::SonySLog3To709 => {
-                            // Official Sony S-Log3 inverse transfer -> linear -> S-Gamut3.Cine-to-Rec.709 matrix -> Rec.709 OETF
                             let slog3_to_lin = |v: f32| -> f32 {
                                 let code = v * 1023.0;
                                 if code >= 171.210_3 {
@@ -235,26 +487,14 @@ impl LutPreset {
                             let lr = slog3_to_lin(r);
                             let lg = slog3_to_lin(g);
                             let lb = slog3_to_lin(b);
-                            // S-Gamut3.Cine -> Rec.709 linear matrix
                             let r709 = (1.846_779 * lr - 0.525_986 * lg - 0.210_545 * lb).max(0.0);
                             let g709 = (-0.444_153 * lr + 1.259_443 * lg + 0.149_400 * lb).max(0.0);
                             let b709 = (0.040_855 * lr + 0.015_641 * lg + 0.868_207 * lb).max(0.0);
-                            // Filmic shoulder tone-map + Rec.709 OETF
-                            let tonemap_709 = |x: f32| -> f32 {
-                                // Smooth shoulder so >1.0 highlights roll off instead of hard clipping
-                                let mapped = (x * (1.0 + x * 0.18)) / (1.0 + x * 0.95);
-                                let c = mapped.clamp(0.0, 1.0);
-                                if c < 0.018 {
-                                    4.5 * c
-                                } else {
-                                    1.099 * c.powf(0.45) - 0.099
-                                }
-                                .clamp(0.0, 1.0)
-                            };
                             [tonemap_709(r709), tonemap_709(g709), tonemap_709(b709)]
                         }
-                        Self::FujiClassic => {
-                            // Classic Chrome inspired: restrained saturation, cool cyan sky shift, rich deep shadows
+
+                        // ===== Fujifilm =====
+                        Self::FujiClassicChrome => {
                             let [sr, sg, sb] = sat_adjust(r, g, b, 0.84);
                             let cr = smooth_s(sr, 0.36);
                             let cg = smooth_s(sg, 0.34);
@@ -266,15 +506,204 @@ impl LutPreset {
                                 (cb * 0.97 + 0.015 * (1.0 - cb)).clamp(0.0, 1.0),
                             ]
                         }
+                        Self::FujiClassicNeg => {
+                            // Classic Neg. (Superia): strong shadow contrast, teal-green shadows, warm terracotta reds
+                            let cr = smooth_s(r, 0.52);
+                            let cg = smooth_s(g, 0.48);
+                            let cb = smooth_s(b, 0.46);
+                            let [sr, sg, sb] = sat_adjust(cr, cg, cb, 0.92);
+                            let y = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                            let sh = (1.0 - y).powf(1.9);
+                            let red_dom = (sr - sg).max(0.0);
+                            [
+                                (sr * 1.03 + red_dom * 0.06 - sh * 0.032).clamp(0.0, 1.0),
+                                (sg * 0.975 + sh * 0.022).clamp(0.0, 1.0),
+                                (sb * 0.94 + sh * 0.038 - red_dom * 0.04).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::FujiVelvia => {
+                            // Velvia: vivid landscape reversal film, saturated greens/blues/reds, deep blacks
+                            let cr = smooth_s(r, 0.44);
+                            let cg = smooth_s(g, 0.44);
+                            let cb = smooth_s(b, 0.44);
+                            let [vr, vg, vb] = sat_adjust(cr, cg, cb, 1.32);
+                            let green_dom = (vg - vr).max(0.0);
+                            [
+                                (vr * 1.02).clamp(0.0, 1.0),
+                                (vg * 1.025 + green_dom * 0.03).clamp(0.0, 1.0),
+                                (vb * 1.03).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::FujiProvia => {
+                            // Provia: clean balanced standard transparency with subtle crispness
+                            let cr = smooth_s(r, 0.20);
+                            let cg = smooth_s(g, 0.20);
+                            let cb = smooth_s(b, 0.20);
+                            let [vr, vg, vb] = sat_adjust(cr, cg, cb, 1.06);
+                            [
+                                (vr * 1.005).clamp(0.0, 1.0),
+                                (vg * 1.005).clamp(0.0, 1.0),
+                                (vb * 1.01).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::FujiEterna => {
+                            // Eterna: cinema stock, soft rolled highlights, lifted shadows, restrained color
+                            let [sr, sg, sb] = sat_adjust(r, g, b, 0.72);
+                            let soft = |x: f32| (0.048 + x.powf(0.95) * 0.885).clamp(0.0, 1.0);
+                            let er = soft(sr);
+                            let eg = soft(sg);
+                            let eb = soft(sb);
+                            let y = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
+                            [
+                                (er * 0.99 + y * 0.008).clamp(0.0, 1.0),
+                                (eg * 1.002).clamp(0.0, 1.0),
+                                (eb * 1.008 + (1.0 - y) * 0.012).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::FujiAcros => {
+                            // Acros: rich silver-halide monochrome with deep blacks & luminous skin highlights
+                            let y = (0.34 * r + 0.54 * g + 0.12 * b).clamp(0.0, 1.0);
+                            let v = smooth_s(y.powf(1.04), 0.56);
+                            [v, v, v]
+                        }
+
+                        // ===== Nikon =====
+                        Self::NikonDream => {
+                            // Nikon Dream: soft pastel warmth, glowing lifted midtones & gentle rose-peach highlights
+                            let lift = |x: f32| (0.05 + x.powf(0.84) * 0.91).clamp(0.0, 1.0);
+                            let [sr, sg, sb] = sat_adjust(lift(r), lift(g), lift(b), 0.86);
+                            let y = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                            [
+                                (sr + y * 0.028).clamp(0.0, 1.0),
+                                (sg + y * 0.012).clamp(0.0, 1.0),
+                                (sb + (1.0 - y) * 0.018).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::NikonMorning => {
+                            // Nikon Morning: bright airy cool-fresh high-key light
+                            let lift = |x: f32| (0.04 + x.powf(0.82) * 0.94).clamp(0.0, 1.0);
+                            let [sr, sg, sb] = sat_adjust(lift(r), lift(g), lift(b), 0.94);
+                            [
+                                (sr * 0.985).clamp(0.0, 1.0),
+                                (sg * 1.008 + 0.006).clamp(0.0, 1.0),
+                                (sb * 1.028 + 0.012).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::NikonSunday => {
+                            // Nikon Sunday: warm golden afternoon glow, relaxed lifted blacks
+                            let lift = |x: f32| (0.045 + smooth_s(x, 0.18) * 0.91).clamp(0.0, 1.0);
+                            let [sr, sg, sb] = sat_adjust(lift(r), lift(g), lift(b), 0.92);
+                            let y = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                            [
+                                (sr * 1.04 + y * 0.02).clamp(0.0, 1.0),
+                                (sg * 1.015 + y * 0.01).clamp(0.0, 1.0),
+                                (sb * 0.91 + (1.0 - y) * 0.015).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::NikonCarbon => {
+                            // Nikon Carbon: deep low-key moody graphite monochrome
+                            let y = (0.28 * r + 0.60 * g + 0.12 * b).clamp(0.0, 1.0);
+                            let v = smooth_s(y.powf(1.18), 0.62);
+                            [(v * 0.97).clamp(0.0, 1.0), (v * 0.98).clamp(0.0, 1.0), v]
+                        }
+                        Self::NikonNLogTo709 => {
+                            // Nikon N-Log inverse transfer -> linear Rec.2020 -> Rec.709 matrix -> filmic Rec.709 OETF
+                            let nlog_to_lin = |v: f32| -> f32 {
+                                let code = v * 1023.0;
+                                if code < 452.0 {
+                                    let x = ((code / 650.0).max(0.0)).powf(3.0) - 0.0075;
+                                    x.max(0.0)
+                                } else {
+                                    ((code - 619.0) / 150.0).exp().max(0.0)
+                                }
+                            };
+                            let lr = nlog_to_lin(r);
+                            let lg = nlog_to_lin(g);
+                            let lb = nlog_to_lin(b);
+                            // Rec.2020 -> Rec.709 linear matrix
+                            let r709 = (1.660_491 * lr - 0.587_641 * lg - 0.072_850 * lb).max(0.0);
+                            let g709 = (-0.124_550 * lr + 1.132_9 * lg - 0.008_349 * lb).max(0.0);
+                            let b709 = (-0.018_151 * lr - 0.100_579 * lg + 1.118_73 * lb).max(0.0);
+                            [tonemap_709(r709), tonemap_709(g709), tonemap_709(b709)]
+                        }
+
+                        // ===== Canon =====
+                        Self::CanonPortrait => {
+                            // Canon Portrait: signature rosy-warm flattering skin tones & smooth highlights
+                            let cr = (r.powf(0.94) * 0.975 + 0.015).clamp(0.0, 1.0);
+                            let cg = (g.powf(0.97) * 0.965 + 0.012).clamp(0.0, 1.0);
+                            let cb = (b.powf(0.99) * 0.96 + 0.014).clamp(0.0, 1.0);
+                            let skin = (cr - cb).max(0.0) * (1.0 - (cr - 0.65).abs()).max(0.0);
+                            [
+                                (cr + skin * 0.045).clamp(0.0, 1.0),
+                                (cg + skin * 0.008).clamp(0.0, 1.0),
+                                (cb + skin * 0.018).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::CanonLandscape => {
+                            // Canon Landscape: crisp contrast, vivid blue skies & emerald greens
+                            let cr = smooth_s(r, 0.36);
+                            let cg = smooth_s(g, 0.36);
+                            let cb = smooth_s(b, 0.36);
+                            let [vr, vg, vb] = sat_adjust(cr, cg, cb, 1.22);
+                            let blue_dom = (vb - vr).max(0.0);
+                            let green_dom = (vg - vr).max(0.0);
+                            [
+                                (vr * 0.995).clamp(0.0, 1.0),
+                                (vg + green_dom * 0.045).clamp(0.0, 1.0),
+                                (vb + blue_dom * 0.055).clamp(0.0, 1.0),
+                            ]
+                        }
+                        Self::CanonFineDetail => {
+                            // Canon Fine Detail: clean neutral micro-contrast separation
+                            let cr = smooth_s(r, 0.28);
+                            let cg = smooth_s(g, 0.28);
+                            let cb = smooth_s(b, 0.28);
+                            sat_adjust(cr, cg, cb, 1.04)
+                        }
+                        Self::CanonCLog3To709 => {
+                            // Canon Log 3 inverse transfer -> linear Cinema Gamut -> Rec.709 -> filmic Rec.709 OETF
+                            let clog3_to_lin = |v: f32| -> f32 {
+                                if v >= 0.125_122 {
+                                    (10.0f32.powf((v - 0.073_059) / 0.367_268) - 1.0) / 14.983_25
+                                } else {
+                                    (v - 0.073_059) / 2.306_98
+                                }
+                                .max(0.0)
+                            };
+                            let lr = clog3_to_lin(r);
+                            let lg = clog3_to_lin(g);
+                            let lb = clog3_to_lin(b);
+                            // Canon Cinema Gamut -> Rec.709 linear matrix
+                            let r709 = (1.489_814 * lr - 0.260_897 * lg - 0.142_444 * lb).max(0.0);
+                            let g709 = (-0.458_168 * lr + 1.261_625 * lg + 0.159_621 * lb).max(0.0);
+                            let b709 = (-0.070_346 * lr + 0.022_157 * lg + 0.996_115 * lb).max(0.0);
+                            [tonemap_709(r709), tonemap_709(g709), tonemap_709(b709)]
+                        }
+
+                        // ===== Cinema & Classic Film =====
+                        Self::Kodak2383 => {
+                            // Kodak 2383 print film: rich contrast, deep teal shadows, dense reds, warm highlights
+                            let cr = smooth_s(r, 0.50);
+                            let cg = smooth_s(g, 0.48);
+                            let cb = smooth_s(b, 0.52);
+                            let [sr, sg, sb] = sat_adjust(cr, cg, cb, 1.08);
+                            let y = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                            let sh = (1.0 - y).powf(2.2);
+                            let hi = y.powf(1.4);
+                            [
+                                (sr * 1.02 + hi * 0.032 - sh * 0.028).clamp(0.0, 1.0),
+                                (sg * 0.985 + hi * 0.010 + sh * 0.010).clamp(0.0, 1.0),
+                                (sb * 0.955 - hi * 0.030 + sh * 0.038).clamp(0.0, 1.0),
+                            ]
+                        }
                         Self::FilmWarm => {
-                            // Subtle S-curve contrast + warm golden highlights + gentle shadow lift
                             let rr = (smooth_s(r, 0.28) * 1.04 + 0.015).min(1.0);
                             let gg = (smooth_s(g, 0.28) * 1.01 + 0.008).min(1.0);
                             let bb = (smooth_s(b, 0.28) * 0.91 + 0.025 * (1.0 - b)).clamp(0.0, 1.0);
                             [rr, gg, bb]
                         }
                         Self::TealOrange => {
-                            // Push shadows toward cinematic teal and highlights/skin toward warm orange
                             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                             let shadow = (1.0 - luma).powf(1.6);
                             let hi = luma.powf(1.2);
@@ -284,7 +713,6 @@ impl LutPreset {
                             [rr, gg, bb]
                         }
                         Self::ClassicBw => {
-                            // Film-like monochrome weighting with subtle contrast curve
                             let y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
                             let v = smooth_s(y, 0.45);
                             [v, v, v]
@@ -1017,26 +1445,32 @@ mod tests {
 
     #[test]
     fn all_presets_build_and_cube_roundtrip() {
-        let tmp = std::env::temp_dir().join("lumeview_test_sony_fl.cube");
-        for preset in LutPreset::SONY_ALL.into_iter().chain(LutPreset::FILM_ALL) {
-            let lut = preset.build();
-            assert_eq!(lut.size, 17);
-            assert_eq!(lut.table.len(), 17 * 17 * 17);
-            let out = lut.sample_tetrahedral(0.42, 0.55, 0.31);
-            for ch in out {
-                assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
-            }
-            if preset == LutPreset::SonyFl {
-                lut.write_cube_file(&tmp).expect("write cube");
-                let text = std::fs::read_to_string(&tmp).expect("read cube");
-                let parsed = Lut3D::from_cube_str(&text, "rt").expect("parse cube");
-                assert_eq!(parsed.size, 17);
-                let out2 = parsed.sample_tetrahedral(0.42, 0.55, 0.31);
-                for i in 0..3 {
-                    assert!((out[i] - out2[i]).abs() < 1e-4);
+        let tmp = std::env::temp_dir().join("lumeview_test_sony_fl2.cube");
+        let mut count = 0usize;
+        for cat in LutCategory::ALL {
+            for &preset in cat.presets() {
+                assert_eq!(preset.category(), cat);
+                count += 1;
+                let lut = preset.build();
+                assert_eq!(lut.size, 17);
+                assert_eq!(lut.table.len(), 17 * 17 * 17);
+                let out = lut.sample_tetrahedral(0.42, 0.55, 0.31);
+                for ch in out {
+                    assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+                }
+                if preset == LutPreset::SonyFl2 {
+                    lut.write_cube_file(&tmp).expect("write cube");
+                    let text = std::fs::read_to_string(&tmp).expect("read cube");
+                    let parsed = Lut3D::from_cube_str(&text, "rt").expect("parse cube");
+                    assert_eq!(parsed.size, 17);
+                    let out2 = parsed.sample_tetrahedral(0.42, 0.55, 0.31);
+                    for i in 0..3 {
+                        assert!((out[i] - out2[i]).abs() < 1e-4);
+                    }
                 }
             }
         }
+        assert_eq!(count, 27);
         let _ = std::fs::remove_file(&tmp);
     }
 }

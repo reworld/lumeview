@@ -588,6 +588,30 @@ pub(super) fn render_toolbar(
             })
         })
         .child({
+            let lut_enabled_mode = this.is_single_pro_mode();
+            let lut_active_btn = (lut_enabled_mode
+                && this.config.show_inspector
+                && this.inspector_tab == crate::app::InspectorTab::Lut)
+                || (this.active_lut.is_some() && this.lut_enabled);
+            glass_icon_btn(
+                "tb-lut",
+                icons::SLIDERS,
+                icons::IconMotion::NudgeUp,
+                15.0,
+                tr("3D LUT 调色面板", "3D LUT Panel"),
+                lut_active_btn,
+                lut_enabled_mode,
+                p,
+                p.accent,
+                this,
+                cx,
+                |t, _, cx| t.toggle_lut_panel(cx),
+            )
+            .when(!lut_enabled_mode, |el| {
+                el.on_click(cx.listener(|t, _, _, cx| t.toggle_lut_panel(cx)))
+            })
+        })
+        .child({
             let info_enabled = this.is_single_pro_mode();
             glass_icon_btn(
                 "tb-info",
@@ -598,7 +622,9 @@ pub(super) fn render_toolbar(
                     "信息面板 (I · 单页模式)",
                     "Inspector Panel (I · Single Mode)",
                 ),
-                info_enabled && this.config.show_inspector,
+                info_enabled
+                    && this.config.show_inspector
+                    && this.inspector_tab == crate::app::InspectorTab::Info,
                 info_enabled,
                 p,
                 p.accent,

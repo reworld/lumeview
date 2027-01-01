@@ -287,6 +287,13 @@ impl ActiveVideoPlayer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Info,
+    Lut,
+}
+
 #[derive(Clone, Debug)]
 pub struct SampledColor {
     pub x: u32,
@@ -326,9 +333,12 @@ pub struct LumeView {
     pub diag_override: Option<(Arc<RenderImage>, u32, u32)>,
     /// Active 3D LUT filter (`.cube`, Hald CLUT PNG, or built-in preset; non-destructive).
     pub active_lut: Option<Arc<crate::lut::Lut3D>>,
+    pub custom_luts: Vec<Arc<crate::lut::Lut3D>>,
     pub lut_enabled: bool,
     pub lut_strength: f32,
+    pub lut_preset_category: crate::lut::LutCategory,
     pub lut_split_compare: bool,
+    pub inspector_tab: InspectorTab,
     /// Lazily computed quality warning summary (only evaluated when Inspector or diagnostics open).
     active_quality_note: Option<(PathBuf, u32, u32, Option<String>)>,
     pub load_error: Option<String>,
@@ -569,9 +579,12 @@ impl LumeView {
             diag: crate::color::DiagOptions::default(),
             diag_override: None,
             active_lut: None,
+            custom_luts: Vec::new(),
             lut_enabled: true,
             lut_strength: 1.0,
+            lut_preset_category: crate::lut::LutCategory::Sony,
             lut_split_compare: false,
+            inspector_tab: InspectorTab::Info,
             active_quality_note: None,
             load_error: None,
             loading_active: false,

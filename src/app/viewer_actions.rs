@@ -686,55 +686,169 @@ impl LumeView {
         }
     }
 
+    pub fn open_lut_panel(&mut self, cx: &mut Context<Self>) {
+        if self.is_reader_multi_mode() || self.compare_active {
+            self.single_only_toast(tr("3D LUT 调色面板", "3D LUT Panel"), cx);
+            return;
+        }
+        if self.minimal_mode {
+            self.minimal_mode = false;
+        }
+        self.inspector_tab = InspectorTab::Lut;
+        self.config.show_inspector = true;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn toggle_lut_panel(&mut self, cx: &mut Context<Self>) {
+        if self.config.show_inspector && self.inspector_tab == InspectorTab::Lut {
+            self.config.show_inspector = false;
+            self.config.save();
+            cx.notify();
+        } else {
+            self.open_lut_panel(cx);
+        }
+    }
+
+    pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if self.inspector_tab != tab {
+            self.inspector_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn apply_custom_lut(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(lut) = self.custom_luts.get(index).cloned() else {
+            return;
+        };
+        let name = lut.display_name();
+        let size = lut.size;
+        self.active_lut = Some(lut);
+        self.lut_enabled = true;
+        self.rebuild_diag_override(window, cx);
+        self.sync_active_video_lut(cx);
+        self.show_toast(
+            if is_en() {
+                format!("Applied LUT: {name} ({size}³)")
+            } else {
+                format!("已套用 LUT：{name}（{size}³）")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn remove_custom_lut(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.custom_luts.len() {
+            return;
+        }
+        let removed = self.custom_luts.remove(index);
+        if self
+            .active_lut
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &removed))
+        {
+            self.active_lut = None;
+            self.lut_split_compare = false;
+            self.rebuild_diag_override(window, cx);
+            self.sync_active_video_lut(cx);
+        }
+        cx.notify();
+    }
+
     pub fn open_lut_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some(
                 tr(
-                    "选择 3D LUT 文件（.cube / Hald CLUT PNG）",
-                    "Select 3D LUT file (.cube / Hald CLUT PNG)",
+                    "上传 3D LUT 文件（支持多选 .cube / Hald CLUT PNG）",
+                    "Upload 3D LUT files (.cube / Hald CLUT PNG, multi-select)",
                 )
                 .into(),
             ),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
+                && !paths.is_empty()
             {
                 let loaded = cx
                     .background_executor()
                     .spawn(async move {
-                        crate::lut::Lut3D::load_from_path(&path).map_err(|e| format!("{e:#}"))
+                        let mut ok_luts = Vec::new();
+                        let mut errors = Vec::new();
+                        for path in paths {
+                            match crate::lut::Lut3D::load_from_path(&path) {
+                                Ok(lut) => ok_luts.push(Arc::new(lut)),
+                                Err(e) => errors.push(format!("{e:#}")),
+                            }
+                        }
+                        (ok_luts, errors)
                     })
                     .await;
-                let _ = this.update_in(cx, |this, window, cx| match loaded {
-                    Ok(lut) => {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let (ok_luts, errors) = loaded;
+                    if ok_luts.is_empty() {
+                        if let Some(first_err) = errors.first() {
+                            this.show_toast(
+                                if is_en() {
+                                    format!("Failed to load LUT: {first_err}")
+                                } else {
+                                    format!("上传 LUT 失败: {first_err}")
+                                },
+                                cx,
+                            );
+                        }
+                        return;
+                    }
+                    let mut last_added: Option<Arc<crate::lut::Lut3D>> = None;
+                    let added_count = ok_luts.len();
+                    for lut in ok_luts {
+                        if let Some(pos) = this.custom_luts.iter().position(|existing| {
+                            existing.source_path.is_some()
+                                && existing.source_path == lut.source_path
+                        }) {
+                            this.custom_luts[pos] = lut.clone();
+                        } else {
+                            this.custom_luts.push(lut.clone());
+                        }
+                        last_added = Some(lut);
+                    }
+                    this.inspector_tab = InspectorTab::Lut;
+                    if this.is_single_pro_mode() {
+                        this.config.show_inspector = true;
+                    }
+                    if added_count == 1
+                        && let Some(lut) = last_added
+                    {
                         let name = lut.display_name();
                         let size = lut.size;
-                        this.active_lut = Some(Arc::new(lut));
+                        this.active_lut = Some(lut);
                         this.lut_enabled = true;
                         this.rebuild_diag_override(window, cx);
                         this.sync_active_video_lut(cx);
-                        let msg = if is_en() {
-                            format!("Loaded 3D LUT: {name} ({size}³)")
-                        } else {
-                            format!("已加载 3D LUT：{name}（{size}³）")
-                        };
-                        this.show_toast(msg, cx);
-                        cx.notify();
-                    }
-                    Err(e) => {
                         this.show_toast(
                             if is_en() {
-                                format!("Failed to load LUT: {e}")
+                                format!("Uploaded & applied LUT: {name} ({size}³)")
                             } else {
-                                format!("加载 LUT 失败: {e}")
+                                format!("已上传并套用 LUT：{name}（{size}³）")
+                            },
+                            cx,
+                        );
+                    } else {
+                        this.show_toast(
+                            if is_en() {
+                                format!(
+                                    "Uploaded {added_count} LUTs — click any in My LUTs to apply"
+                                )
+                            } else {
+                                format!("已上传 {added_count} 个 LUT，点击列表项即可套用")
                             },
                             cx,
                         );
                     }
+                    cx.notify();
                 });
             }
         })
@@ -751,6 +865,7 @@ impl LumeView {
         let name = lut.display_name();
         self.active_lut = Some(lut);
         self.lut_enabled = true;
+        self.lut_preset_category = preset.category();
         self.rebuild_diag_override(window, cx);
         self.sync_active_video_lut(cx);
         let msg = if is_en() {
@@ -1474,9 +1589,23 @@ impl LumeView {
             self.single_only_toast(tr("信息与直方图面板", "Inspector & Histogram"), cx);
             return;
         }
+        if self.config.show_inspector && self.inspector_tab != InspectorTab::Info {
+            self.inspector_tab = InspectorTab::Info;
+            cx.notify();
+            return;
+        }
+        self.inspector_tab = InspectorTab::Info;
         self.config.show_inspector = !self.config.show_inspector;
         self.config.save();
         cx.notify();
+    }
+
+    pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.config.show_inspector {
+            self.config.show_inspector = false;
+            self.config.save();
+            cx.notify();
+        }
     }
 
     pub fn toggle_grayscale(&mut self, cx: &mut Context<Self>) {

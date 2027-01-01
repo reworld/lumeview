@@ -1255,34 +1255,6 @@ pub(super) fn render_context_menu(
                 })),
             ))
             .child(item(
-                "ctx-lut-load",
-                tr("加载 3D LUT 滤镜…", "Load 3D LUT Filter…").into(),
-                "",
-                false,
-                this.active_lut.is_some(),
-                Box::new(cx.listener(|t, _, w, cx| {
-                    t.close_context_menu(cx);
-                    t.open_lut_dialog(w, cx);
-                })),
-            ))
-            .when(this.active_lut.is_some(), |el| {
-                el.child(item(
-                    "ctx-lut-toggle",
-                    if this.lut_enabled {
-                        tr("暂停 LUT（看原图）", "Bypass LUT (Original)").into()
-                    } else {
-                        tr("恢复 LUT 预览", "Enable LUT Preview").into()
-                    },
-                    "",
-                    false,
-                    this.lut_enabled,
-                    Box::new(cx.listener(|t, _, w, cx| {
-                        t.close_context_menu(cx);
-                        t.toggle_lut_enabled(w, cx);
-                    })),
-                ))
-            })
-            .child(item(
                 "ctx-save",
                 if this.is_lut_effect_active() {
                     tr("另存滤镜副本…", "Save Filtered Copy…").into()
@@ -1337,6 +1309,34 @@ pub(super) fn render_context_menu(
                     })),
                 ))
             })
+        })
+        .child(item(
+            "ctx-lut-panel",
+            tr("3D LUT 调色面板", "3D LUT Panel").into(),
+            "",
+            false,
+            this.config.show_inspector && this.inspector_tab == crate::app::InspectorTab::Lut,
+            Box::new(cx.listener(|t, _, _, cx| {
+                t.close_context_menu(cx);
+                t.open_lut_panel(cx);
+            })),
+        ))
+        .when(this.active_lut.is_some(), |el| {
+            el.child(item(
+                "ctx-lut-toggle",
+                if this.lut_enabled {
+                    tr("暂停 LUT（看原图）", "Bypass LUT (Original)").into()
+                } else {
+                    tr("恢复 LUT 预览", "Enable LUT Preview").into()
+                },
+                "",
+                false,
+                this.lut_enabled,
+                Box::new(cx.listener(|t, _, w, cx| {
+                    t.close_context_menu(cx);
+                    t.toggle_lut_enabled(w, cx);
+                })),
+            ))
         })
         .child(item(
             "ctx-copy-path",
