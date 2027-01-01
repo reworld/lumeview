@@ -1,0 +1,13 @@
+PackageIdentifier: Reworld.LumeView
+PackageVersion: 0.6.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: lumeview.exe
+    PortableCommandAlias: lumeview
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/reworld/lumeview/releases/download/v0.6.0/lumeview-windows-x64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS
+ManifestType: installer
+ManifestVersion: 1.6.0

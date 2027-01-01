@@ -1,0 +1,20 @@
+PackageIdentifier: Reworld.LumeView
+PackageVersion: 0.6.0
+PackageLocale: en-US
+Publisher: reworld
+PublisherUrl: https://github.com/reworld
+PublisherSupportUrl: https://github.com/reworld/lumeview/issues
+PackageName: LumeView
+PackageUrl: https://github.com/reworld/lumeview
+License: MIT
+LicenseUrl: https://github.com/reworld/lumeview/blob/main/LICENSE
+ShortDescription: Ultra-fast, lightweight GPU-accelerated image, camera RAW, and HDR video viewer built with Rust and GPUI.
+Tags:
+  - image-viewer
+  - photo-viewer
+  - raw
+  - video-player
+  - hdr
+  - portable
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -1,0 +1,30 @@
+{
+    "version": "0.6.0",
+    "description": "Ultra-fast, lightweight GPU-accelerated Windows image, camera RAW, and HDR video viewer built with Rust and GPUI",
+    "homepage": "https://github.com/reworld/lumeview",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/reworld/lumeview/releases/download/v0.6.0/lumeview-windows-x64.zip",
+            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS"
+        }
+    },
+    "bin": "lumeview.exe",
+    "shortcuts": [
+        [
+            "lumeview.exe",
+            "LumeView"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/reworld/lumeview/releases/download/v$version/lumeview-windows-x64.zip",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}

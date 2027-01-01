@@ -42,7 +42,7 @@
 - [x] **E2a. 自定义快捷键（单一事实源）**：
   - 先以 `src/app/input.rs` 现行键位为准修正 `src/app/keymap.rs`（解决 `M/E`、`S/Q`、`V/C` 等错位），由 `keymap.rs` 统一驱动 `input.rs` 事件分发、`ui/overlays.rs` 帮助面板展示与设置页绑定编辑；
   - 完成自定义快捷键持久化及冲突检测，并补齐 `keymap.rs` 与核心输入分发单元测试。
-- [ ] **E1a. Scoop 便携源分发**：发布 Scoop 清单，同时准备好 WinGet 便携清单模板（待 `v0.6.5` 双语完成后正式提交官方主源）。
+- [x] **E1a. Scoop 便携源分发**：发布 Scoop 清单，同时准备好 WinGet 便携清单模板（待 `v0.6.5` 双语完成后正式提交官方主源）。
 - [x] **E4. 工程护栏与文档同步**：
   - 在 CI 新增 `lumeview.exe` 体积门禁（基线 ~17.3 MiB，超 19 MiB 告警/阻断），避免引入新依赖后无感膨胀；
   - 清零剩余 5 处非测试 `.unwrap()`（`src/mpv.rs` 3 处、`src/decoder.rs` 1 处、`src/wic.rs` 1 处）；
