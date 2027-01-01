@@ -1865,12 +1865,19 @@ fn render_lut_section(
         })
         // 4. Basic Color Grading + 5-Point Tone Curve + Luminance Sharpness (Adjust sub-tab)
         .when(sub_tab == crate::app::LutSubTab::Adjust, |el| {
-            el.child(render_grading_and_curve_section(grading, active_bg, p, cx))
+            el.child(render_grading_and_curve_section(
+                grading,
+                this.wb_picker_active,
+                active_bg,
+                p,
+                cx,
+            ))
         })
 }
 
 fn render_grading_and_curve_section(
     grading: crate::lut::ColorGrading,
+    wb_picker_active: bool,
     active_bg: Rgba,
     p: Palette,
     cx: &mut Context<LumeView>,
@@ -1913,9 +1920,11 @@ fn render_grading_and_curve_section(
         norm: f32,
         bipolar: bool,
         is_changed: bool,
+        track_tint: Option<(Rgba, Rgba)>,
         p: Palette,
         on_minus: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
         on_plus: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
+        on_set_norm: impl Fn(&mut LumeView, f32, &mut Window, &mut Context<LumeView>) + 'static,
         on_reset: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
         cx: &mut Context<LumeView>,
     ) -> Div {
@@ -1937,26 +1946,67 @@ fn render_grading_and_curve_section(
             b: p.text_dim.b,
             a: 0.45,
         };
+        let thumb_inner = Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.96,
+        };
+
+        let track_geom = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
+        let track_geom_down = track_geom.clone();
+        let track_geom_move = track_geom.clone();
+        let last_drag = std::rc::Rc::new(std::cell::Cell::new(f32::NAN));
+        let last_drag_move = last_drag.clone();
+        let on_set_rc = std::rc::Rc::new(on_set_norm);
+        let on_set_down = on_set_rc.clone();
+        let on_set_move = on_set_rc;
+        let on_reset_rc = std::rc::Rc::new(on_reset);
+        let on_reset_label = on_reset_rc.clone();
+        let on_reset_track = on_reset_rc.clone();
+        let on_reset_val = on_reset_rc;
+
+        let ratio_to_norm = move |r: f32| -> f32 {
+            let r = r.clamp(0.0, 1.0);
+            if bipolar { r * 2.0 - 1.0 } else { r }
+        };
+
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .h(px(23.0))
+            .gap(px(4.0))
+            .h(px(24.0))
             .child(
                 div()
-                    .w(px(50.0))
+                    .id((id_prefix, 0usize))
+                    .w(px(48.0))
                     .flex_none()
                     .text_size(px(10.5))
+                    .font_weight(if is_changed {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(if is_changed { p.text } else { p.text_muted })
+                    .cursor_pointer()
                     .truncate()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |t, ev: &gpui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                on_reset_label(t, w, cx);
+                            }
+                        }),
+                    )
                     .child(label),
             )
             .child(
                 div()
                     .id((id_prefix, 1usize))
-                    .w(px(20.0))
-                    .h(px(20.0))
+                    .w(px(18.0))
+                    .h(px(18.0))
                     .flex_none()
                     .rounded(px(4.0))
                     .bg(p.surface)
@@ -1965,7 +2015,7 @@ fn render_grading_and_curve_section(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.0))
+                    .text_size(px(10.5))
                     .text_color(p.text_muted)
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
@@ -1976,45 +2026,143 @@ fn render_grading_and_curve_section(
                     .child("−"),
             )
             .child(
-                div().flex_1().h(px(14.0)).flex().items_center().child(
-                    canvas(
-                        move |bounds, _, _| bounds,
-                        move |bounds, _, window, _| {
-                            let w = f32::from(bounds.size.width).max(1.0);
-                            let h = f32::from(bounds.size.height).max(1.0);
-                            let track_h = 4.0f32;
-                            let ty = f32::from(bounds.origin.y) + (h - track_h) * 0.5;
-                            let ox = f32::from(bounds.origin.x);
-                            window.paint_quad(quad(
-                                Bounds {
-                                    origin: point(px(ox), px(ty)),
-                                    size: size(px(w), px(track_h)),
-                                },
-                                Corners::all(px(2.0)),
-                                bar_bg,
-                                Edges::default(),
-                                rgba(0x00000000),
-                                BorderStyle::Solid,
-                            ));
-                            if bipolar {
-                                let mid = ox + w * 0.5;
-                                window.paint_quad(quad(
-                                    Bounds {
-                                        origin: point(px(mid - 0.5), px(ty - 2.0)),
-                                        size: size(px(1.0), px(track_h + 4.0)),
-                                    },
-                                    Corners::default(),
-                                    bar_center,
-                                    Edges::default(),
-                                    rgba(0x00000000),
-                                    BorderStyle::Solid,
+                div()
+                    .id((id_prefix, 4usize))
+                    .flex_1()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |t, ev: &gpui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                on_reset_track(t, w, cx);
+                                return;
+                            }
+                            let (ox, tw) = track_geom_down.get();
+                            if tw > 1.0 {
+                                let r = ((f32::from(ev.position.x) - ox) / tw).clamp(0.0, 1.0);
+                                last_drag.set(r);
+                                on_set_down(t, ratio_to_norm(r), w, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |t, ev: &gpui::MouseMoveEvent, w, cx| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let (ox, tw) = track_geom_move.get();
+                        if tw > 1.0 {
+                            let r = ((f32::from(ev.position.x) - ox) / tw).clamp(0.0, 1.0);
+                            let prev = last_drag_move.get();
+                            if prev.is_nan() || (r - prev).abs() >= 0.015 {
+                                last_drag_move.set(r);
+                                on_set_move(t, ratio_to_norm(r), w, cx);
+                            }
+                        }
+                    }))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                track_geom.set((
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.size.width),
                                 ));
-                                if clamped.abs() > 1e-4 {
-                                    let fill_w = (clamped.abs() * w * 0.5).max(2.0);
-                                    let fx = if clamped >= 0.0 { mid } else { mid - fill_w };
+                                bounds
+                            },
+                            move |bounds, _, window, _| {
+                                let w = f32::from(bounds.size.width).max(1.0);
+                                let h = f32::from(bounds.size.height).max(1.0);
+                                let track_h = 4.0f32;
+                                let ty = f32::from(bounds.origin.y) + (h - track_h) * 0.5;
+                                let ox = f32::from(bounds.origin.x);
+                                if let Some((left_tint, right_tint)) = track_tint {
+                                    let half = w * 0.5;
                                     window.paint_quad(quad(
                                         Bounds {
-                                            origin: point(px(fx), px(ty)),
+                                            origin: point(px(ox), px(ty)),
+                                            size: size(px(half), px(track_h)),
+                                        },
+                                        Corners {
+                                            top_left: px(2.0),
+                                            bottom_left: px(2.0),
+                                            top_right: px(0.0),
+                                            bottom_right: px(0.0),
+                                        },
+                                        left_tint,
+                                        Edges::default(),
+                                        rgba(0x00000000),
+                                        BorderStyle::Solid,
+                                    ));
+                                    window.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(px(ox + half), px(ty)),
+                                            size: size(px(half), px(track_h)),
+                                        },
+                                        Corners {
+                                            top_left: px(0.0),
+                                            bottom_left: px(0.0),
+                                            top_right: px(2.0),
+                                            bottom_right: px(2.0),
+                                        },
+                                        right_tint,
+                                        Edges::default(),
+                                        rgba(0x00000000),
+                                        BorderStyle::Solid,
+                                    ));
+                                } else {
+                                    window.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(px(ox), px(ty)),
+                                            size: size(px(w), px(track_h)),
+                                        },
+                                        Corners::all(px(2.0)),
+                                        bar_bg,
+                                        Edges::default(),
+                                        rgba(0x00000000),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                                let thumb_ratio = if bipolar {
+                                    (clamped + 1.0) * 0.5
+                                } else {
+                                    clamped
+                                };
+                                if bipolar {
+                                    let mid = ox + w * 0.5;
+                                    window.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(px(mid - 0.5), px(ty - 2.0)),
+                                            size: size(px(1.0), px(track_h + 4.0)),
+                                        },
+                                        Corners::default(),
+                                        bar_center,
+                                        Edges::default(),
+                                        rgba(0x00000000),
+                                        BorderStyle::Solid,
+                                    ));
+                                    if clamped.abs() > 1e-4 {
+                                        let fill_w = (clamped.abs() * w * 0.5).max(2.0);
+                                        let fx = if clamped >= 0.0 { mid } else { mid - fill_w };
+                                        window.paint_quad(quad(
+                                            Bounds {
+                                                origin: point(px(fx), px(ty)),
+                                                size: size(px(fill_w), px(track_h)),
+                                            },
+                                            Corners::all(px(2.0)),
+                                            bar_fill,
+                                            Edges::default(),
+                                            rgba(0x00000000),
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                } else if clamped > 1e-4 {
+                                    let fill_w = (clamped * w).max(2.0);
+                                    window.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(px(ox), px(ty)),
                                             size: size(px(fill_w), px(track_h)),
                                         },
                                         Corners::all(px(2.0)),
@@ -2024,30 +2172,42 @@ fn render_grading_and_curve_section(
                                         BorderStyle::Solid,
                                     ));
                                 }
-                            } else if clamped > 1e-4 {
-                                let fill_w = (clamped * w).max(2.0);
+                                // Draggable thumb handle
+                                let tx = (ox + thumb_ratio * w).clamp(ox + 4.0, ox + w - 4.0);
+                                let cy = ty + track_h * 0.5;
+                                let outer_r = if is_changed { 5.0f32 } else { 4.2f32 };
                                 window.paint_quad(quad(
                                     Bounds {
-                                        origin: point(px(ox), px(ty)),
-                                        size: size(px(fill_w), px(track_h)),
+                                        origin: point(px(tx - outer_r), px(cy - outer_r)),
+                                        size: size(px(outer_r * 2.0), px(outer_r * 2.0)),
                                     },
-                                    Corners::all(px(2.0)),
-                                    bar_fill,
+                                    Corners::all(px(outer_r)),
+                                    if is_changed { bar_fill } else { bar_center },
                                     Edges::default(),
                                     rgba(0x00000000),
                                     BorderStyle::Solid,
                                 ));
-                            }
-                        },
-                    )
-                    .size_full(),
-                ),
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(px(tx - 2.2), px(cy - 2.2)),
+                                        size: size(px(4.4), px(4.4)),
+                                    },
+                                    Corners::all(px(2.2)),
+                                    thumb_inner,
+                                    Edges::default(),
+                                    rgba(0x00000000),
+                                    BorderStyle::Solid,
+                                ));
+                            },
+                        )
+                        .size_full(),
+                    ),
             )
             .child(
                 div()
                     .id((id_prefix, 2usize))
-                    .w(px(20.0))
-                    .h(px(20.0))
+                    .w(px(18.0))
+                    .h(px(18.0))
                     .flex_none()
                     .rounded(px(4.0))
                     .bg(p.surface)
@@ -2056,7 +2216,7 @@ fn render_grading_and_curve_section(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.0))
+                    .text_size(px(10.5))
                     .text_color(p.text_muted)
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
@@ -2083,7 +2243,7 @@ fn render_grading_and_curve_section(
                     .hover(move |s| s.bg(p.surface_hover))
                     .on_click(cx.listener(move |t, _, w, cx| {
                         cx.stop_propagation();
-                        on_reset(t, w, cx);
+                        on_reset_val(t, w, cx);
                     }))
                     .child(value_text),
             )
@@ -2171,7 +2331,49 @@ fn render_grading_and_curve_section(
                             cx.stop_propagation();
                             t.apply_auto_white_balance(w, cx);
                         }))
-                        .child(tr("仅自动白平衡", "Auto WB")),
+                        .child(tr("自动白平衡", "Auto WB")),
+                )
+                .child(
+                    div()
+                        .id("insp-adj-wb-picker")
+                        .w(px(58.0))
+                        .flex_none()
+                        .h(px(28.0))
+                        .px(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if wb_picker_active {
+                            active_bg
+                        } else {
+                            p.surface
+                        })
+                        .border_1()
+                        .border_color(if wb_picker_active {
+                            p.accent
+                        } else {
+                            p.border
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if wb_picker_active { p.accent } else { p.text })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.surface_hover))
+                        .tooltip(icons::build_tooltip(
+                            tr(
+                                "白平衡吸管：点击画面中本应为中性白/灰的位置（如白墙、灰卡）精准校色",
+                                "WB Eyedropper: click a neutral white/gray spot in the image to neutralize cast",
+                            ),
+                            p.panel_bg,
+                            p.border,
+                            p.text,
+                        ))
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            cx.stop_propagation();
+                            t.toggle_wb_picker(cx);
+                        }))
+                        .child(tr("吸管", "Pick")),
                 ),
         )
         // Card A: 5-Point Monotone Tone Curve
@@ -2411,6 +2613,7 @@ fn render_grading_and_curve_section(
                                         v as f32 / 30.0,
                                         true,
                                         v != 0,
+                                        None,
                                         p,
                                         move |t, w, cx| {
                                             t.update_grading(
@@ -2431,6 +2634,10 @@ fn render_grading_and_curve_section(
                                                 w,
                                                 cx,
                                             );
+                                        },
+                                        move |t, norm, w, cx| {
+                                            let nv = (norm * 30.0).round().clamp(-30.0, 30.0) as i32;
+                                            t.update_grading(|g| g.curve[idx] = nv, w, cx);
                                         },
                                         move |t, w, cx| {
                                             t.update_grading(|g| g.curve[idx] = 0, w, cx);
@@ -2500,6 +2707,7 @@ fn render_grading_and_curve_section(
                             grading.exposure / 2.0,
                             true,
                             grading.exposure.abs() >= 1e-3,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2523,6 +2731,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let ev = ((norm * 2.0).clamp(-2.0, 2.0) * 10.0).round() / 10.0;
+                                t.update_grading(|g| g.exposure = ev, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.exposure = 0.0, w, cx),
                             cx,
                         ))
@@ -2533,6 +2745,7 @@ fn render_grading_and_curve_section(
                             grading.contrast as f32 / 50.0,
                             true,
                             grading.contrast != 0,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2548,6 +2761,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.contrast = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.contrast = 0, w, cx),
                             cx,
                         ))
@@ -2558,6 +2775,7 @@ fn render_grading_and_curve_section(
                             grading.highlights as f32 / 50.0,
                             true,
                             grading.highlights != 0,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2573,6 +2791,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.highlights = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.highlights = 0, w, cx),
                             cx,
                         ))
@@ -2583,6 +2805,7 @@ fn render_grading_and_curve_section(
                             grading.shadows as f32 / 50.0,
                             true,
                             grading.shadows != 0,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2598,7 +2821,41 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.shadows = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.shadows = 0, w, cx),
+                            cx,
+                        ))
+                        .child(adjust_row(
+                            "insp-adj-dhz",
+                            tr("去雾", "Dehaze"),
+                            fmt_signed_i32(grading.dehaze),
+                            grading.dehaze as f32 / 50.0,
+                            true,
+                            grading.dehaze != 0,
+                            None,
+                            p,
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.dehaze = (g.dehaze - 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, w, cx| {
+                                t.update_grading(
+                                    |g| g.dehaze = (g.dehaze + 5).clamp(-50, 50),
+                                    w,
+                                    cx,
+                                );
+                            },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.dehaze = nv, w, cx);
+                            },
+                            |t, w, cx| t.update_grading(|g| g.dehaze = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
@@ -2608,6 +2865,7 @@ fn render_grading_and_curve_section(
                             grading.temperature as f32 / 50.0,
                             true,
                             grading.temperature != 0,
+                            Some((rgba(0x4A90E258), rgba(0xF5A62358))),
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2623,6 +2881,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.temperature = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.temperature = 0, w, cx),
                             cx,
                         ))
@@ -2633,6 +2895,7 @@ fn render_grading_and_curve_section(
                             grading.tint as f32 / 50.0,
                             true,
                             grading.tint != 0,
+                            Some((rgba(0x3ECF8E58), rgba(0xE056A058))),
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2648,6 +2911,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.tint = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.tint = 0, w, cx),
                             cx,
                         ))
@@ -2658,6 +2925,7 @@ fn render_grading_and_curve_section(
                             grading.vibrance as f32 / 50.0,
                             true,
                             grading.vibrance != 0,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2673,6 +2941,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.vibrance = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.vibrance = 0, w, cx),
                             cx,
                         ))
@@ -2683,6 +2955,7 @@ fn render_grading_and_curve_section(
                             grading.saturation as f32 / 50.0,
                             true,
                             grading.saturation != 0,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2698,6 +2971,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
+                                t.update_grading(|g| g.saturation = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.saturation = 0, w, cx),
                             cx,
                         ))
@@ -2708,6 +2985,7 @@ fn render_grading_and_curve_section(
                             grading.sharpness as f32 / 100.0,
                             false,
                             grading.sharpness > 0,
+                            None,
                             p,
                             |t, w, cx| {
                                 t.update_grading(
@@ -2723,6 +3001,10 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
+                            |t, norm, w, cx| {
+                                let nv = (norm * 100.0).round().clamp(0.0, 100.0) as i32;
+                                t.update_grading(|g| g.sharpness = nv, w, cx);
+                            },
                             |t, w, cx| t.update_grading(|g| g.sharpness = 0, w, cx),
                             cx,
                         ))
@@ -2732,8 +3014,8 @@ fn render_grading_and_curve_section(
                                 .text_size(px(10.0))
                                 .text_color(p.text_dim)
                                 .child(tr(
-                                    "提示：点击右侧数值可单项归零；处理顺序为 基础调色 → 曲线 → 3D LUT → 亮度锐化。",
-                                    "Tip: click any value on the right to reset. Pipeline: Basic → Curve → 3D LUT → Luma Sharpness.",
+                                    "提示：可直接拖动滑条；双击滑条/名称或点数值单项归零；按 \\ 快速切换原图对比。",
+                                    "Tip: drag sliders directly; double-click bar/label or click value to reset; press \\ to toggle Before/After.",
                                 )),
                         ),
                 ),

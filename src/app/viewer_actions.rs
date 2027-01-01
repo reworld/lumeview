@@ -945,6 +945,96 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn toggle_wb_picker(&mut self, cx: &mut Context<Self>) {
+        if self.is_active_video() {
+            return;
+        }
+        if !self.is_single_pro_mode() {
+            self.single_only_toast(tr("白平衡吸管", "WB Eyedropper"), cx);
+            return;
+        }
+        self.wb_picker_active = !self.wb_picker_active;
+        if self.wb_picker_active {
+            self.color_picker_active = false;
+            self.sampled_color = None;
+        }
+        self.show_toast(
+            if self.wb_picker_active {
+                tr(
+                    "白平衡吸管已开启：点击画面中的中性白/灰点校色（Esc / 右键取消）",
+                    "WB Eyedropper: Click a neutral gray/white spot (Esc / Right-click to cancel)",
+                )
+            } else {
+                tr("白平衡吸管已关闭", "WB Eyedropper: Off")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn pick_white_balance_at(
+        &mut self,
+        vx: f32,
+        vy: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_active_video() {
+            self.wb_picker_active = false;
+            cx.notify();
+            return;
+        }
+        let (rx, ry, rw, rh, _) = self.last_rect;
+        if rw <= 0.0 || rh <= 0.0 || vx < rx || vy < ry || vx >= rx + rw || vy >= ry + rh {
+            self.wb_picker_active = false;
+            self.show_toast(tr("已取消白平衡取色", "WB pick canceled"), cx);
+            cx.notify();
+            return;
+        }
+        let u = ((vx - rx) / rw).clamp(0.0, 0.999999);
+        let v = ((vy - ry) / rh).clamp(0.0, 0.999999);
+        let Some((src_img, w, h)) = self
+            .transformed_override
+            .as_ref()
+            .map(|(ov, w, h)| (ov.clone(), *w, *h))
+            .or_else(|| {
+                self.active_image
+                    .as_ref()
+                    .map(|d| (d.render_image.clone(), d.width, d.height))
+            })
+        else {
+            self.wb_picker_active = false;
+            cx.notify();
+            return;
+        };
+        let Some(bytes) = src_img.as_bytes(0) else {
+            self.wb_picker_active = false;
+            cx.notify();
+            return;
+        };
+        let px_x = (u * w as f32) as u32;
+        let px_y = (v * h as f32) as u32;
+        self.wb_picker_active = false;
+        if let Some((temp, tint, rgb)) = crate::lut::estimate_wb_from_point(bytes, w, h, px_x, px_y)
+        {
+            self.color_grading.temperature = temp;
+            self.color_grading.tint = tint;
+            if self.has_any_grading_or_lut() {
+                self.lut_enabled = true;
+            }
+            self.lut_sub_tab = LutSubTab::Adjust;
+            self.rebuild_diag_override(window, cx);
+            let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+            let msg = if is_en() {
+                format!("WB calibrated from {hex} (Temp {temp:+} · Tint {tint:+})")
+            } else {
+                format!("已按取色点 {hex} 校正白平衡（色温 {temp:+} · 色调 {tint:+}）")
+            };
+            self.show_toast(msg, cx);
+        }
+        cx.notify();
+    }
+
     pub fn apply_auto_white_balance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_active_video() {
             return;
@@ -1920,7 +2010,9 @@ impl LumeView {
             return;
         }
         self.color_picker_active = !self.color_picker_active;
-        if !self.color_picker_active {
+        if self.color_picker_active {
+            self.wb_picker_active = false;
+        } else {
             self.sampled_color = None;
         }
         self.show_toast(

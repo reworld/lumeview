@@ -39,8 +39,9 @@ pub(super) fn render_viewport_canvas(
         && !is_mpv
         && this.entries.len() > 1
         && !this.dragging
-        && !this.color_picker_active;
-    let cursor = if this.color_picker_active {
+        && !this.color_picker_active
+        && !this.wb_picker_active;
+    let cursor = if this.color_picker_active || this.wb_picker_active {
         CursorStyle::Crosshair
     } else if this.dragging {
         CursorStyle::ClosedHand
@@ -71,6 +72,12 @@ pub(super) fn render_viewport_canvas(
             MouseButton::Right,
             cx.listener(|t, e: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
+                if t.wb_picker_active {
+                    t.wb_picker_active = false;
+                    t.show_toast(tr("白平衡吸管已关闭", "WB Eyedropper: Off"), cx);
+                    cx.notify();
+                    return;
+                }
                 t.open_context_menu((f32::from(e.position.x), f32::from(e.position.y)), cx);
             }),
         )
@@ -153,6 +160,66 @@ pub(super) fn render_viewport_canvas(
                 },
             )
             .size_full(),
+        )
+        .when(!is_video && !this.compare_active && this.wb_picker_active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(999.0))
+                            .bg(p.panel_bg)
+                            .border_1()
+                            .border_color(p.accent)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent)
+                            .child(tr(
+                                "白平衡吸管：点击画面中性灰/白点校色 · Esc / 右键取消",
+                                "WB Eyedropper: Click neutral gray/white point · Esc / Right-click to cancel",
+                            )),
+                    ),
+            )
+        })
+        .when(
+            !is_video
+                && !this.compare_active
+                && !this.wb_picker_active
+                && this.has_any_grading_or_lut()
+                && !this.lut_enabled,
+            |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(12.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(p.panel_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child(tr(
+                                    "原图对比（按 \\ 恢复调色预览）",
+                                    "Before (Original) · Press \\ to restore grading",
+                                )),
+                        ),
+                )
+            },
         )
         .when(
             !is_video

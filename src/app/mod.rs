@@ -373,6 +373,7 @@ pub struct LumeView {
 
     pub grayscale: bool,
     pub color_picker_active: bool,
+    pub wb_picker_active: bool,
     pub sampled_color: Option<SampledColor>,
     pub cursor_viewport_pos: Option<(f32, f32)>,
 
@@ -621,6 +622,7 @@ impl LumeView {
 
             grayscale: false,
             color_picker_active: false,
+            wb_picker_active: false,
             sampled_color: None,
             cursor_viewport_pos: None,
 

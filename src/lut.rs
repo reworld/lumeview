@@ -1366,6 +1366,9 @@ pub struct ColorGrading {
     pub vibrance: i32,
     /// Global saturation (`-50 ..= +50`).
     pub saturation: i32,
+    /// Atmospheric dehaze (`-50 ..= +50`): positive removes haze via dark-channel prior,
+    /// negative adds soft atmospheric mist.
+    pub dehaze: i32,
     /// Luminance-only unsharp mask sharpening (`0 ..= 100`).
     pub sharpness: i32,
     /// 5-point tone curve offsets (`-30 ..= +30`) at X = `[0.0, 0.25, 0.50, 0.75, 1.0]`:
@@ -1383,6 +1386,7 @@ impl ColorGrading {
             && self.tint == 0
             && self.vibrance == 0
             && self.saturation == 0
+            && self.dehaze == 0
             && self.sharpness == 0
     }
 
@@ -1403,6 +1407,7 @@ impl ColorGrading {
         self.tint = 0;
         self.vibrance = 0;
         self.saturation = 0;
+        self.dehaze = 0;
         self.sharpness = 0;
     }
 
@@ -1423,6 +1428,7 @@ impl ColorGrading {
             self.tint,
             self.vibrance,
             self.saturation,
+            self.dehaze,
             self.sharpness,
         ] {
             if v != 0 {
@@ -1543,10 +1549,18 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     }
     let lut_active = lut.filter(|_| lut_strength > 1e-4);
     let s = lut_strength.clamp(0.0, 1.0);
-    let has_basic = !grading.is_basic_identity();
+    let has_dehaze = grading.dehaze != 0;
+    let has_basic = grading.exposure.abs() >= 1e-3
+        || grading.contrast != 0
+        || grading.highlights != 0
+        || grading.shadows != 0
+        || grading.temperature != 0
+        || grading.tint != 0
+        || grading.vibrance != 0
+        || grading.saturation != 0;
     let has_curve = !grading.is_curve_identity();
     let has_sharp = grading.sharpness > 0;
-    if !has_basic && !has_curve && !has_sharp && lut_active.is_none() {
+    if !has_dehaze && !has_basic && !has_curve && !has_sharp && lut_active.is_none() {
         return Some(bgra[..expected].to_vec());
     }
 
@@ -1571,6 +1585,11 @@ pub fn apply_grading_and_lut_to_bgra_copy(
 
     let split_col = split_x.map(|frac| ((w as f32 * frac.clamp(0.0, 1.0)).round() as usize).min(w));
     let start_col = split_col.unwrap_or(0);
+
+    // 0. Resolution-independent Dark-Channel Prior Dehaze (positive = clear haze, negative = mist)
+    if has_dehaze && w >= 2 && h >= 2 {
+        apply_dehaze_to_bgra(&mut out, w, h, grading.dehaze, start_col);
+    }
 
     let process_pixel = |px: &mut [u8]| {
         let mut r = b2f[px[2] as usize];
@@ -1958,9 +1977,230 @@ pub fn estimate_auto_color(bgra: &[u8], width: u32, height: u32) -> ColorGrading
         tint,
         vibrance,
         saturation: 0,
+        dehaze: 0,
         sharpness: 0,
         curve,
     }
+}
+
+/// Resolution-independent Dark-Channel Prior dehaze (`dehaze` in `-50..=50`).
+/// Computes dark channel & atmospheric light on a compact downsampled grid (<= 192px long edge)
+/// with 2-pass separable box smoothing so preview and full-resolution exports match identically
+/// without halos or slow O(N*R^2) passes.
+fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_col: usize) {
+    let b2f = &*BYTE_TO_F32;
+    let long_edge = w.max(h);
+    let scale = if long_edge > 192 {
+        192.0 / long_edge as f32
+    } else {
+        1.0
+    };
+    let gw = ((w as f32 * scale).round() as usize).max(1);
+    let gh = ((h as f32 * scale).round() as usize).max(1);
+    let g_len = gw * gh;
+
+    let mut dark = vec![0.0f32; g_len];
+    let mut grid_rgb = vec![[0.0f32; 3]; g_len];
+
+    for gy in 0..gh {
+        let sy = ((gy * h) / gh).min(h - 1);
+        let row_off = sy * w;
+        for gx in 0..gw {
+            let sx = ((gx * w) / gw).min(w - 1);
+            let p = (row_off + sx) * 4;
+            let r = b2f[out[p + 2] as usize];
+            let g = b2f[out[p + 1] as usize];
+            let b = b2f[out[p] as usize];
+            let idx = gy * gw + gx;
+            dark[idx] = r.min(g).min(b);
+            grid_rgb[idx] = [r, g, b];
+        }
+    }
+
+    // Estimate atmospheric light A from the brightest 0.5% dark-channel cells
+    let mut indices: Vec<usize> = (0..g_len).collect();
+    let top_k = ((g_len as f32 * 0.005).ceil() as usize).clamp(1, g_len);
+    indices.select_nth_unstable_by(g_len - top_k, |&a, &b| dark[a].total_cmp(&dark[b]));
+    let mut ar = 0.0f32;
+    let mut ag = 0.0f32;
+    let mut ab = 0.0f32;
+    for &idx in &indices[g_len - top_k..] {
+        ar += grid_rgb[idx][0];
+        ag += grid_rgb[idx][1];
+        ab += grid_rgb[idx][2];
+    }
+    let inv_k = 1.0 / top_k as f32;
+    let air_r = (ar * inv_k).clamp(0.72, 0.99);
+    let air_g = (ag * inv_k).clamp(0.72, 0.99);
+    let air_b = (ab * inv_k).clamp(0.72, 0.99);
+
+    // 2-pass separable box blur on dark channel for smooth, halo-free transmission
+    let radius = (gw.min(gh) / 24).clamp(1, 8);
+    let mut tmp = vec![0.0f32; g_len];
+    let mut smooth = dark;
+    for _ in 0..2 {
+        // Horizontal pass
+        for y in 0..gh {
+            let row = y * gw;
+            for x in 0..gw {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius).min(gw - 1);
+                let mut sum = 0.0f32;
+                for xx in x0..=x1 {
+                    sum += smooth[row + xx];
+                }
+                tmp[row + x] = sum / (x1 - x0 + 1) as f32;
+            }
+        }
+        // Vertical pass
+        for y in 0..gh {
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius).min(gh - 1);
+            let denom = (y1 - y0 + 1) as f32;
+            for x in 0..gw {
+                let mut sum = 0.0f32;
+                for yy in y0..=y1 {
+                    sum += tmp[yy * gw + x];
+                }
+                smooth[y * gw + x] = sum / denom;
+            }
+        }
+    }
+
+    let sample_smooth = |u: f32, v: f32| -> f32 {
+        let fx = (u * (gw.saturating_sub(1)) as f32).clamp(0.0, (gw.saturating_sub(1)) as f32);
+        let fy = (v * (gh.saturating_sub(1)) as f32).clamp(0.0, (gh.saturating_sub(1)) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(gw - 1);
+        let y1 = (y0 + 1).min(gh - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let a00 = smooth[y0 * gw + x0];
+        let a10 = smooth[y0 * gw + x1];
+        let a01 = smooth[y1 * gw + x0];
+        let a11 = smooth[y1 * gw + x1];
+        let top = a00 + (a10 - a00) * tx;
+        let bot = a01 + (a11 - a01) * tx;
+        top + (bot - top) * ty
+    };
+
+    let inv_w = 1.0 / (w.saturating_sub(1)).max(1) as f32;
+    let inv_h = 1.0 / (h.saturating_sub(1)).max(1) as f32;
+
+    if dehaze > 0 {
+        let strength = (dehaze as f32 / 50.0).clamp(0.0, 1.0);
+        let omega = 0.78 * strength;
+        for y in 0..h {
+            let v = y as f32 * inv_h;
+            let row_off = y * w;
+            for x in start_col..w {
+                let u = x as f32 * inv_w;
+                let d = sample_smooth(u, v);
+                let t = (1.0 - omega * d).clamp(0.28, 1.0);
+                let inv_t = 1.0 / t;
+                let p = (row_off + x) * 4;
+                let r0 = b2f[out[p + 2] as usize];
+                let g0 = b2f[out[p + 1] as usize];
+                let b0 = b2f[out[p] as usize];
+                let mut r = ((r0 - air_r) * inv_t + air_r).clamp(0.0, 1.0);
+                let mut g = ((g0 - air_g) * inv_t + air_g).clamp(0.0, 1.0);
+                let mut b = ((b0 - air_b) * inv_t + air_b).clamp(0.0, 1.0);
+                // Soft highlight protection to prevent harsh cloud clipping
+                let max_c = r0.max(g0).max(b0);
+                if max_c > 0.90 {
+                    let blend = ((max_c - 0.90) / 0.10).clamp(0.0, 1.0) * 0.45;
+                    r += (r0 - r) * blend;
+                    g += (g0 - g) * blend;
+                    b += (b0 - b) * blend;
+                }
+                out[p + 2] = (r * 255.0 + 0.5) as u8;
+                out[p + 1] = (g * 255.0 + 0.5) as u8;
+                out[p] = (b * 255.0 + 0.5) as u8;
+            }
+        }
+    } else {
+        let strength = ((-dehaze) as f32 / 50.0).clamp(0.0, 1.0);
+        for y in 0..h {
+            let v = y as f32 * inv_h;
+            let row_off = y * w;
+            for x in start_col..w {
+                let u = x as f32 * inv_w;
+                let d = sample_smooth(u, v);
+                let alpha = (strength * 0.45 * (0.55 + 0.45 * d)).clamp(0.0, 0.55);
+                let p = (row_off + x) * 4;
+                let r0 = b2f[out[p + 2] as usize];
+                let g0 = b2f[out[p + 1] as usize];
+                let b0 = b2f[out[p] as usize];
+                let r = (r0 + (air_r - r0) * alpha).clamp(0.0, 1.0);
+                let g = (g0 + (air_g - g0) * alpha).clamp(0.0, 1.0);
+                let b = (b0 + (air_b - b0) * alpha).clamp(0.0, 1.0);
+                out[p + 2] = (r * 255.0 + 0.5) as u8;
+                out[p + 1] = (g * 255.0 + 0.5) as u8;
+                out[p] = (b * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+}
+
+/// Click-to-neutralize white balance eyedropper (LightCraft / Lightroom style).
+/// Samples a 5x5 neighborhood around `(px_x, px_y)` on a clean BGRA8 buffer and returns
+/// `(temperature, tint, sampled_rgb)` so that the sampled neutral patch becomes `R ≈ G ≈ B`.
+pub fn estimate_wb_from_point(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    px_x: u32,
+    px_y: u32,
+) -> Option<(i32, i32, [u8; 3])> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || bgra.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let cx = (px_x as usize).min(w - 1);
+    let cy = (px_y as usize).min(h - 1);
+    let x0 = cx.saturating_sub(2);
+    let x1 = (cx + 2).min(w - 1);
+    let y0 = cy.saturating_sub(2);
+    let y1 = (cy + 2).min(h - 1);
+
+    let b2f = &*BYTE_TO_F32;
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut count = 0u64;
+
+    for y in y0..=y1 {
+        let row = y * w;
+        for x in x0..=x1 {
+            let p = (row + x) * 4;
+            r_sum += b2f[bgra[p + 2] as usize] as f64;
+            g_sum += b2f[bgra[p + 1] as usize] as f64;
+            b_sum += b2f[bgra[p] as usize] as f64;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+
+    let r = (r_sum / count as f64) as f32;
+    let g = (g_sum / count as f64) as f32;
+    let b = (b_sum / count as f64) as f32;
+
+    // Exact inverse of `apply_grading_and_lut_to_bgra_copy` white-balance transform
+    let rb_diff = r - b;
+    let gm_diff = g - 0.5 * (r + b);
+    let temp = ((-0.5 * rb_diff / 0.14) * 50.0).round().clamp(-50.0, 50.0) as i32;
+    let tint = ((gm_diff / 1.2 / 0.10) * 50.0).round().clamp(-50.0, 50.0) as i32;
+
+    let rgb = [
+        (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+    ];
+    Some((temp, tint, rgb))
 }
 
 /// Applies `ColorGrading` + optional `Lut3D` to a specific frame of a GPUI `RenderImage`
@@ -2221,6 +2461,72 @@ mod tests {
             auto.contrast > 0,
             "expected positive contrast, got {}",
             auto.contrast
+        );
+    }
+
+    #[test]
+    fn dehaze_restores_hazy_contrast_and_supports_mist() {
+        // Synthetic hazy 16x16 image: dark shadow lifted to ~140 + bright sky at ~235
+        let mut hazy = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let p = (y * 16 + x) * 4;
+                let v = if y < 8 { 235u8 } else { 140u8 };
+                hazy[p] = v;
+                hazy[p + 1] = v;
+                hazy[p + 2] = v;
+                hazy[p + 3] = 255;
+            }
+        }
+        let pos = ColorGrading {
+            dehaze: 40,
+            ..Default::default()
+        };
+        let cleared = apply_grading_and_lut_to_bgra_copy(&hazy, 16, 16, &pos, None, 1.0, None)
+            .expect("positive dehaze");
+        let dark_px = (12 * 16 + 8) * 4;
+        assert!(
+            cleared[dark_px] < 130,
+            "expected dehaze to deepen hazy shadow below 130, got {}",
+            cleared[dark_px]
+        );
+
+        let neg = ColorGrading {
+            dehaze: -40,
+            ..Default::default()
+        };
+        let misty = apply_grading_and_lut_to_bgra_copy(&hazy, 16, 16, &neg, None, 1.0, None)
+            .expect("negative dehaze");
+        assert!(
+            misty[dark_px] > 145,
+            "expected negative dehaze to lift shadow with mist above 145, got {}",
+            misty[dark_px]
+        );
+    }
+
+    #[test]
+    fn wb_eyedropper_neutralizes_sampled_patch() {
+        // Warm-green tinted gray patch in BGRA: B=140, G=195, R=185
+        let patch = [140u8, 195, 185, 255].repeat(64);
+        let (temp, tint, rgb) = estimate_wb_from_point(&patch, 8, 8, 4, 4).expect("wb sample");
+        assert_eq!(rgb, [185, 195, 140]);
+        assert!(temp < 0, "expected negative temp, got {temp}");
+        assert!(tint > 0, "expected positive tint, got {tint}");
+
+        let g = ColorGrading {
+            temperature: temp,
+            tint,
+            ..Default::default()
+        };
+        let out = apply_grading_and_lut_to_bgra_copy(&patch, 8, 8, &g, None, 1.0, None)
+            .expect("apply wb");
+        let p = (4 * 8 + 4) * 4;
+        let b = out[p] as i32;
+        let gr = out[p + 1] as i32;
+        let r = out[p + 2] as i32;
+        assert!(
+            (r - b).abs() <= 4 && (gr - r).abs() <= 4,
+            "expected neutralized gray, got RGB=({r}, {gr}, {b})"
         );
     }
 }

@@ -141,6 +141,10 @@ impl LumeView {
                 } else if self.show_help {
                     self.show_help = false;
                     cx.notify();
+                } else if self.wb_picker_active {
+                    self.wb_picker_active = false;
+                    self.show_toast(tr("白平衡吸管已关闭", "WB Eyedropper: Off"), cx);
+                    cx.notify();
                 } else if self.color_picker_active {
                     self.toggle_color_picker(cx);
                 } else if self.compare_active {
@@ -203,6 +207,15 @@ impl LumeView {
                     self.show_video_enhance_menu = false;
                 }
                 cx.notify();
+                return;
+            }
+            "\\" if plain && !self.show_settings && !self.show_help && !self.compare_active => {
+                if self.is_single_pro_mode()
+                    && !self.is_active_video()
+                    && self.has_any_grading_or_lut()
+                {
+                    self.toggle_lut_enabled(window, cx);
+                }
                 return;
             }
             _ if self.show_settings || self.show_help => {
@@ -545,7 +558,7 @@ impl LumeView {
     pub fn handle_canvas_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.button != MouseButton::Left {
@@ -553,6 +566,11 @@ impl LumeView {
         }
         let vx = f32::from(event.position.x - self.viewport_origin.x);
         let vy = f32::from(event.position.y - self.viewport_origin.y);
+
+        if self.wb_picker_active {
+            self.pick_white_balance_at(vx, vy, window, cx);
+            return;
+        }
 
         if self.color_picker_active {
             self.update_color_sample(vx, vy);
