@@ -945,6 +945,96 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn apply_auto_white_balance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_video() {
+            return;
+        }
+        let Some((src_img, w, h)) = self
+            .transformed_override
+            .as_ref()
+            .map(|(ov, w, h)| (ov.clone(), *w, *h))
+            .or_else(|| {
+                self.active_image
+                    .as_ref()
+                    .map(|d| (d.render_image.clone(), d.width, d.height))
+            })
+        else {
+            return;
+        };
+        let Some(bytes) = src_img.as_bytes(0) else {
+            return;
+        };
+        let (temp, tint) = crate::lut::estimate_auto_white_balance(bytes, w, h);
+        self.color_grading.temperature = temp;
+        self.color_grading.tint = tint;
+        if self.has_any_grading_or_lut() {
+            self.lut_enabled = true;
+        }
+        self.rebuild_diag_override(window, cx);
+        let msg = if temp == 0 && tint == 0 {
+            tr(
+                "白平衡已接近中性，无需调整",
+                "White balance is already near neutral",
+            )
+            .to_string()
+        } else if is_en() {
+            format!("Auto WB applied (Temp {temp:+} · Tint {tint:+})")
+        } else {
+            format!("已自动校正白平衡（色温 {temp:+} · 色调 {tint:+}）")
+        };
+        self.show_toast(msg, cx);
+        cx.notify();
+    }
+
+    pub fn apply_auto_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active_video() {
+            return;
+        }
+        let Some((src_img, w, h)) = self
+            .transformed_override
+            .as_ref()
+            .map(|(ov, w, h)| (ov.clone(), *w, *h))
+            .or_else(|| {
+                self.active_image
+                    .as_ref()
+                    .map(|d| (d.render_image.clone(), d.width, d.height))
+            })
+        else {
+            return;
+        };
+        let Some(bytes) = src_img.as_bytes(0) else {
+            return;
+        };
+        let prev_sharpness = self.color_grading.sharpness;
+        let mut auto = crate::lut::estimate_auto_color(bytes, w, h);
+        auto.sharpness = prev_sharpness;
+        self.color_grading = auto;
+        if self.has_any_grading_or_lut() {
+            self.lut_enabled = true;
+        }
+        self.lut_sub_tab = LutSubTab::Adjust;
+        self.rebuild_diag_override(window, cx);
+        let msg = if auto.is_identity() {
+            tr(
+                "画面影调与白平衡已较为均衡",
+                "Tone & white balance are already well balanced",
+            )
+            .to_string()
+        } else if is_en() {
+            format!(
+                "Auto Color applied (Exp {:+.1} · Temp {:+} · Tint {:+} · Con {:+})",
+                auto.exposure, auto.temperature, auto.tint, auto.contrast
+            )
+        } else {
+            format!(
+                "一键自动调色完成（曝光 {:+.1} · 色温 {:+} · 色调 {:+} · 对比 {:+}）",
+                auto.exposure, auto.temperature, auto.tint, auto.contrast
+            )
+        };
+        self.show_toast(msg, cx);
+        cx.notify();
+    }
+
     pub fn reset_all_grading_and_lut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_any_grading_or_lut() {
             return;

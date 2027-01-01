@@ -1036,11 +1036,66 @@ fn render_lut_section(
                                         )
                                     } else {
                                         tr(
-                                            "尚未调整画面，可在下方「LUT 滤镜」套用预设，或切至「调色·曲线·锐度」精调。",
-                                            "No look active. Pick a LUT below or switch to Grade·Curve·Sharp.",
+                                            "尚未调整画面，可一键自动校色，或在下方套用 LUT / 精调曲线与参数。",
+                                            "No look active. Try Auto Color below, or pick a LUT / adjust curves.",
                                         )
                                     }),
                             )
+                            .when(!is_video, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("insp-quick-auto-color")
+                                                .flex_1()
+                                                .h(px(25.0))
+                                                .px(px(6.0))
+                                                .rounded(px(5.0))
+                                                .bg(active_bg)
+                                                .border_1()
+                                                .border_color(p.accent)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.accent)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .on_click(cx.listener(|t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.apply_auto_color(w, cx);
+                                                }))
+                                                .child(tr("一键自动调色", "Auto Color")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("insp-quick-auto-wb")
+                                                .flex_1()
+                                                .h(px(25.0))
+                                                .px(px(6.0))
+                                                .rounded(px(5.0))
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .on_click(cx.listener(|t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.apply_auto_white_balance(w, cx);
+                                                }))
+                                                .child(tr("自动白平衡", "Auto WB")),
+                                        ),
+                                )
+                            })
                         })
                         .when(has_any, |el| {
                             let summary_title = match (&active_lut, grading_count) {
@@ -2046,6 +2101,79 @@ fn render_grading_and_curve_section(
         .flex()
         .flex_col()
         .gap(px(12.0))
+        // Quick One-Click Auto Color & Auto White Balance bar
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("insp-adj-auto-color")
+                        .flex_1()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(active_bg)
+                        .border_1()
+                        .border_color(p.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.surface_hover))
+                        .tooltip(icons::build_tooltip(
+                            tr(
+                                "自动分析画面并校正偏色、白平衡、曝光与反差（结果直接回填到下方滑块，可随时微调）",
+                                "Auto-correct color cast, white balance, exposure & contrast (fills sliders below for fine-tuning)",
+                            ),
+                            p.panel_bg,
+                            p.border,
+                            p.text,
+                        ))
+                        .on_click(cx.listener(|t, _, w, cx| {
+                            cx.stop_propagation();
+                            t.apply_auto_color(w, cx);
+                        }))
+                        .child(tr("一键自动调色", "Auto Color")),
+                )
+                .child(
+                    div()
+                        .id("insp-adj-auto-wb")
+                        .flex_1()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.surface_hover))
+                        .tooltip(icons::build_tooltip(
+                            tr(
+                                "仅自动拉回画面偏色（色温/色调），保留当前曝光、对比与曲线不变",
+                                "Neutralize color cast (Temp/Tint) only without changing exposure, contrast, or curve",
+                            ),
+                            p.panel_bg,
+                            p.border,
+                            p.text,
+                        ))
+                        .on_click(cx.listener(|t, _, w, cx| {
+                            cx.stop_propagation();
+                            t.apply_auto_white_balance(w, cx);
+                        }))
+                        .child(tr("仅自动白平衡", "Auto WB")),
+                ),
+        )
         // Card A: 5-Point Monotone Tone Curve
         .child(
             div()

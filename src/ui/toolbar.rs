@@ -588,30 +588,6 @@ pub(super) fn render_toolbar(
             })
         })
         .child({
-            let lut_enabled_mode = this.is_single_pro_mode();
-            let lut_active_btn = (lut_enabled_mode
-                && this.config.show_inspector
-                && this.inspector_tab == crate::app::InspectorTab::Lut)
-                || this.is_grading_or_lut_active();
-            glass_icon_btn(
-                "tb-lut",
-                icons::SLIDERS,
-                icons::IconMotion::NudgeUp,
-                15.0,
-                tr("3D LUT 调色面板", "3D LUT Panel"),
-                lut_active_btn,
-                lut_enabled_mode,
-                p,
-                p.accent,
-                this,
-                cx,
-                |t, _, cx| t.toggle_lut_panel(cx),
-            )
-            .when(!lut_enabled_mode, |el| {
-                el.on_click(cx.listener(|t, _, _, cx| t.toggle_lut_panel(cx)))
-            })
-        })
-        .child({
             let info_enabled = this.is_single_pro_mode();
             glass_icon_btn(
                 "tb-info",
@@ -634,6 +610,30 @@ pub(super) fn render_toolbar(
             )
             .when(!info_enabled, |el| {
                 el.on_click(cx.listener(|t, _, _, cx| t.toggle_inspector(cx)))
+            })
+        })
+        .child({
+            let lut_enabled_mode = this.is_single_pro_mode();
+            let lut_active_btn = (lut_enabled_mode
+                && this.config.show_inspector
+                && this.inspector_tab == crate::app::InspectorTab::Lut)
+                || this.is_grading_or_lut_active();
+            glass_icon_btn(
+                "tb-lut",
+                icons::SLIDERS,
+                icons::IconMotion::NudgeUp,
+                15.0,
+                tr("3D LUT 调色面板", "3D LUT Panel"),
+                lut_active_btn,
+                lut_enabled_mode,
+                p,
+                p.accent,
+                this,
+                cx,
+                |t, _, cx| t.toggle_lut_panel(cx),
+            )
+            .when(!lut_enabled_mode, |el| {
+                el.on_click(cx.listener(|t, _, _, cx| t.toggle_lut_panel(cx)))
             })
         })
         .child(glass_icon_btn(

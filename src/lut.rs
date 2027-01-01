@@ -1740,6 +1740,229 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     Some(out)
 }
 
+/// Estimates quantifiable `(temperature, tint)` white-balance corrections (`-45..=45`)
+/// from a BGRA8 image buffer by combining neutral-weighted pixel statistics with
+/// Shades-of-Gray (p=4) fallback, resisting single-color dominant scenes (sky/foliage).
+pub fn estimate_auto_white_balance(bgra: &[u8], width: u32, height: u32) -> (i32, i32) {
+    let total_px = (width as usize).saturating_mul(height as usize);
+    if total_px == 0 || bgra.len() < total_px * 4 {
+        return (0, 0);
+    }
+    let stride = (total_px / 65_536).max(1);
+    let b2f = &*BYTE_TO_F32;
+
+    let mut neut_w = 0.0f64;
+    let mut neut_r = 0.0f64;
+    let mut neut_g = 0.0f64;
+    let mut neut_b = 0.0f64;
+
+    let mut sog_r = 0.0f64;
+    let mut sog_g = 0.0f64;
+    let mut sog_b = 0.0f64;
+    let mut sog_n = 0u64;
+
+    let pixels = bgra.as_chunks::<4>().0;
+    for px in pixels.iter().take(total_px).step_by(stride) {
+        let r = b2f[px[2] as usize] as f64;
+        let g = b2f[px[1] as usize] as f64;
+        let b = b2f[px[0] as usize] as f64;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if !(0.08..=0.95).contains(&y) {
+            continue;
+        }
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = max_c - min_c;
+
+        // Shades-of-Gray (p = 4) accumulator across valid mid/bright tones
+        let r2 = r * r;
+        let g2 = g * g;
+        let b2 = b * b;
+        sog_r += r2 * r2;
+        sog_g += g2 * g2;
+        sog_b += b2 * b2;
+        sog_n += 1;
+
+        // Neutral-biased sample: favors near-neutral grays/highlights/skins while ignoring vivid primaries
+        if chroma < 0.38 {
+            let w = (1.0 - chroma / 0.38).powi(2) * (0.4 + 0.6 * y);
+            neut_w += w;
+            neut_r += r * w;
+            neut_g += g * w;
+            neut_b += b * w;
+        }
+    }
+
+    if sog_n == 0 {
+        return (0, 0);
+    }
+
+    let (est_r, est_g, est_b) = if neut_w > (sog_n as f64) * 0.03 {
+        let nr = neut_r / neut_w;
+        let ng = neut_g / neut_w;
+        let nb = neut_b / neut_w;
+        let sr = (sog_r / sog_n as f64).powf(0.25);
+        let sg = (sog_g / sog_n as f64).powf(0.25);
+        let sb = (sog_b / sog_n as f64).powf(0.25);
+        // Blend 75% neutral-weighted estimate + 25% Shades-of-Gray for stability
+        (
+            nr * 0.75 + sr * 0.25,
+            ng * 0.75 + sg * 0.25,
+            nb * 0.75 + sb * 0.25,
+        )
+    } else {
+        (
+            (sog_r / sog_n as f64).powf(0.25),
+            (sog_g / sog_n as f64).powf(0.25),
+            (sog_b / sog_n as f64).powf(0.25),
+        )
+    };
+
+    // Match the exact inverse of `apply_grading_and_lut_to_bgra_copy`:
+    //   r' = r + temp_amt + 0.5 * tint_amt  (temp_amt = temp / 50 * 0.14)
+    //   g' = g - 0.7 * tint_amt             (tint_amt = tint / 50 * 0.10)
+    //   b' = b - temp_amt + 0.5 * tint_amt
+    // Notice r' - b' = (r - b) + 2 * temp_amt => temp_amt = -(r - b) / 2
+    // And g' - (r'+b')/2 = (g - (r+b)/2) - 1.2 * tint_amt => tint_amt = (g - (r+b)/2) / 1.2
+    let rb_diff = (est_r - est_b) as f32;
+    let gm_diff = (est_g - 0.5 * (est_r + est_b)) as f32;
+
+    // Gentle damping (0.78) avoids over-neutralizing intentional golden-hour / sunset warmth
+    let raw_temp = (-0.5 * rb_diff / 0.14) * 50.0 * 0.78;
+    let raw_tint = (gm_diff / 1.2 / 0.10) * 50.0 * 0.78;
+
+    let temp = if raw_temp.abs() < 2.0 {
+        0
+    } else {
+        (raw_temp.round() as i32).clamp(-45, 45)
+    };
+    let tint = if raw_tint.abs() < 2.0 {
+        0
+    } else {
+        (raw_tint.round() as i32).clamp(-45, 45)
+    };
+    (temp, tint)
+}
+
+/// Estimates a full one-click Auto Color & Auto Tone `ColorGrading` preset (Photoshop Auto Color +
+/// Lightroom Auto style) from a BGRA8 image buffer, populating transparent, tweakable parameters.
+pub fn estimate_auto_color(bgra: &[u8], width: u32, height: u32) -> ColorGrading {
+    let total_px = (width as usize).saturating_mul(height as usize);
+    if total_px == 0 || bgra.len() < total_px * 4 {
+        return ColorGrading::default();
+    }
+    let (temperature, tint) = estimate_auto_white_balance(bgra, width, height);
+
+    let stride = (total_px / 65_536).max(1);
+    let b2f = &*BYTE_TO_F32;
+    let mut hist = [0u64; 256];
+    let mut n = 0u64;
+    let mut chroma_sum = 0.0f64;
+
+    for px in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(total_px)
+        .step_by(stride)
+    {
+        let r = b2f[px[2] as usize];
+        let g = b2f[px[1] as usize];
+        let b = b2f[px[0] as usize];
+        let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+        hist[(y * 255.0 + 0.5) as usize] += 1;
+        chroma_sum += (r.max(g).max(b) - r.min(g).min(b)) as f64;
+        n += 1;
+    }
+    if n == 0 {
+        return ColorGrading {
+            temperature,
+            tint,
+            ..Default::default()
+        };
+    }
+
+    let pct = |q: f64| -> f32 {
+        let target = ((n as f64) * q).round() as u64;
+        let mut acc = 0u64;
+        for (i, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return i as f32 / 255.0;
+            }
+        }
+        1.0
+    };
+
+    let p01 = pct(0.01);
+    let p05 = pct(0.05);
+    let p50 = pct(0.50);
+    let p95 = pct(0.95);
+    let p99 = pct(0.99);
+    let mean_chroma = (chroma_sum / n as f64) as f32;
+
+    // 1. Exposure: gently bring median luminance toward balanced midtone (~0.46)
+    let mut exposure = 0.0f32;
+    if p50 > 0.04 && (p50 - 0.46).abs() > 0.06 {
+        // In gamma-2.2 space, doubling exposure scales luma by ~sqrt(2) ≈ 1.414
+        let ideal_ev = (0.46 / p50).log2() * 1.15;
+        // Clamp & dampen so moody/high-key photos keep their character
+        let damped = (ideal_ev * 0.65).clamp(-1.2, 1.2);
+        exposure = (damped * 10.0).round() / 10.0;
+    }
+
+    // 2. Highlights & Shadows recovery
+    let highlights = if p99 > 0.94 && p95 > 0.82 {
+        -(((p95 - 0.78) * 140.0).round() as i32).clamp(10, 35)
+    } else if p99 < 0.82 {
+        (((0.86 - p99) * 80.0).round() as i32).clamp(5, 20)
+    } else {
+        0
+    };
+
+    let shadows = if p05 < 0.10 && p50 < 0.44 {
+        (((0.14 - p05) * 200.0).round() as i32).clamp(10, 35)
+    } else {
+        0
+    };
+
+    // 3. Contrast & Black/White anchor points
+    let span = (p95 - p05).max(0.01);
+    let contrast = if span < 0.65 {
+        (((0.68 - span) * 70.0).round() as i32).clamp(5, 25)
+    } else {
+        0
+    };
+
+    let mut curve = [0i32; 5];
+    if p01 > 0.055 {
+        curve[0] = -(((p01 - 0.03) / 0.008 * 0.7).round() as i32).clamp(3, 12);
+    }
+    if p99 < 0.88 {
+        curve[4] = (((0.92 - p99) / 0.008 * 0.5).round() as i32).clamp(3, 9);
+    }
+
+    // 4. Gentle skin-safe Vibrance boost for flat/muted images
+    let vibrance = if mean_chroma < 0.17 {
+        (((0.20 - mean_chroma) * 110.0).round() as i32).clamp(5, 18)
+    } else {
+        0
+    };
+
+    ColorGrading {
+        exposure,
+        contrast,
+        highlights,
+        shadows,
+        temperature,
+        tint,
+        vibrance,
+        saturation: 0,
+        sharpness: 0,
+        curve,
+    }
+}
+
 /// Applies `ColorGrading` + optional `Lut3D` to a specific frame of a GPUI `RenderImage`
 /// for full-resolution export.
 pub fn apply_grading_and_lut_to_render_image(
@@ -1966,5 +2189,38 @@ mod tests {
         assert!(out_s[center] > 180);
         assert_eq!(out_s[center], out_s[center + 1]);
         assert_eq!(out_s[center + 1], out_s[center + 2]);
+    }
+
+    #[test]
+    fn auto_white_balance_and_auto_color_neutralize_cast() {
+        // Warm/yellow cast in BGRA: B=130, G=190, R=215
+        let warm = [130u8, 190, 215, 255].repeat(64);
+        let (temp_w, _tint_w) = estimate_auto_white_balance(&warm, 8, 8);
+        assert!(
+            temp_w < -10,
+            "expected cooling temp for warm cast, got {temp_w}"
+        );
+
+        // Green cast in BGRA: B=130, G=195, R=132
+        let green = [130u8, 195, 132, 255].repeat(64);
+        let (_temp_g, tint_g) = estimate_auto_white_balance(&green, 8, 8);
+        assert!(
+            tint_g > 10,
+            "expected magenta tint for green cast, got {tint_g}"
+        );
+
+        // Flat dark neutral image -> Auto Color should lift exposure & contrast
+        let dark = [55u8, 55, 55, 255].repeat(64);
+        let auto = estimate_auto_color(&dark, 8, 8);
+        assert!(
+            auto.exposure > 0.3,
+            "expected positive exposure, got {}",
+            auto.exposure
+        );
+        assert!(
+            auto.contrast > 0,
+            "expected positive contrast, got {}",
+            auto.contrast
+        );
     }
 }
