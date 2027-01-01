@@ -390,6 +390,16 @@ impl LumeView {
         let Some(entry) = self.current_entry() else {
             return;
         };
+        if entry.is_stream() {
+            self.show_toast(
+                tr(
+                    "网络视频链接不支持重命名",
+                    "Network video streams cannot be renamed",
+                ),
+                cx,
+            );
+            return;
+        }
         let stem = entry
             .path
             .file_stem()

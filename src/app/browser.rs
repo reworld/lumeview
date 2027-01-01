@@ -37,7 +37,112 @@ impl LumeView {
         }
     }
 
+    pub fn open_url_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.url_dialog_error = None;
+        if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
+            && let Some(valid) = normalize_stream_url(&clip)
+        {
+            self.url_dialog_input = valid;
+        }
+        self.url_dialog_active = true;
+        self.show_settings = false;
+        self.show_help = false;
+        self.show_quick_archive = false;
+        self.rename_active = false;
+        self.context_menu_pos = None;
+        self.show_video_enhance_menu = false;
+        if !self.component_probed_once && !self.component_probing {
+            self.refresh_local_component_status(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_url_dialog(&mut self, cx: &mut Context<Self>) {
+        self.url_dialog_active = false;
+        self.url_dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn clear_url_dialog(&mut self, cx: &mut Context<Self>) {
+        self.url_dialog_input.clear();
+        self.url_dialog_error = None;
+        cx.notify();
+    }
+
+    pub fn paste_url_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            let cleaned: String = clip
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(2048)
+                .collect();
+            if !cleaned.is_empty() {
+                if normalize_stream_url(&cleaned).is_some() || self.url_dialog_input.is_empty() {
+                    self.url_dialog_input = cleaned;
+                } else {
+                    self.url_dialog_input.push_str(&cleaned);
+                }
+                self.url_dialog_error = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn submit_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = normalize_stream_url(&self.url_dialog_input) else {
+            self.url_dialog_error = Some(
+                tr(
+                    "请输入有效的网络视频链接（支持 http://、https://、rtsp://、rtmp:// 等）",
+                    "Enter a valid network video URL (http://, https://, rtsp://, rtmp://, etc.)",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.url_dialog_active = false;
+        self.url_dialog_error = None;
+        self.url_dialog_input = url.clone();
+        self.open_stream_url(url, window, cx);
+    }
+
+    pub fn open_stream_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clean_url) = normalize_stream_url(&url) else {
+            self.show_toast(tr("无效的网络视频链接", "Invalid network video URL"), cx);
+            return;
+        };
+        if self.compare_active {
+            self.compare_active = false;
+            self.compare_dragging = false;
+            self.release_all_compare_resources(window, cx);
+        }
+        self.clear_smart_cull();
+        self.reader_aspect_cache.clear();
+        self.current_dir = None;
+        self.dir_watcher = None;
+        self.folder_empty_message = None;
+        self.ext_filter = None;
+        self.favorites_only = false;
+        if matches!(
+            self.config.media_filter,
+            MediaFilter::ImagesOnly | MediaFilter::RawOnly
+        ) {
+            self.config.media_filter = MediaFilter::All;
+        }
+        let item = ImageEntry::from_stream_url(&clean_url);
+        self.all_entries = vec![item.clone()];
+        self.ext_summary = summarize_extensions(&self.all_entries);
+        self.refresh_fav_count();
+        self.entries = vec![item];
+        self.select_index(0, window, cx);
+    }
+
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if is_stream_url(&path) {
+            self.open_stream_url(path.to_string_lossy().into_owned(), window, cx);
+            return;
+        }
         if !path.exists() {
             self.show_toast(tr("路径不存在", "Path does not exist"), cx);
             return;

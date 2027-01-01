@@ -132,16 +132,20 @@ impl LumeView {
         self.component_probing = true;
         let ff_ov = self.config.ffmpeg_path.clone();
         let mpv_ov = self.config.mpv_path.clone();
+        let ytdlp_ov = self.config.ytdlp_path.clone();
         cx.spawn(async move |this, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move { probe_local_components(ff_ov.as_deref(), mpv_ov.as_deref()) })
+                .spawn(async move {
+                    probe_local_components(ff_ov.as_deref(), mpv_ov.as_deref(), ytdlp_ov.as_deref())
+                })
                 .await;
             let _ = this.update(cx, |t, cx| {
                 t.component_probing = false;
                 t.component_probed_once = true;
                 t.startup_tools_probed = true;
                 t.mpv_dll_path = status.mpv_path.clone();
+                t.ytdlp_path = status.ytdlp_path.clone();
                 t.video_tools = status.ffmpeg_tools.clone();
                 t.cache.set_video_tools(status.ffmpeg_tools.clone());
                 t.component_status = status;
@@ -443,6 +447,71 @@ impl LumeView {
         cx.notify();
     }
 
+    pub fn pick_ytdlp_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                tr(
+                    "选择 yt-dlp.exe 或所在目录",
+                    "Select yt-dlp.exe or its folder",
+                )
+                .into(),
+            ),
+        });
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(chosen) = paths.into_iter().next()
+            {
+                let chosen_str = chosen.to_string_lossy().into_owned();
+                let _ = weak_win.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.config.ytdlp_path = Some(chosen_str);
+                        this.config.save();
+                        this.reload_ytdlp_tool(window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_ytdlp_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.ytdlp_path = None;
+        self.config.save();
+        self.reload_ytdlp_tool(window, cx);
+    }
+
+    pub(super) fn reload_ytdlp_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let found = find_ytdlp(self.config.ytdlp_path.as_deref());
+        self.ytdlp_path = found.clone();
+        self.refresh_local_component_status(cx);
+        if let Some(p) = found {
+            self.show_toast(
+                if is_en() {
+                    format!("Detected yt-dlp: {}", p.display())
+                } else {
+                    format!("已检测到 yt-dlp: {}", p.display())
+                },
+                cx,
+            );
+            if self.current_entry().is_some_and(ImageEntry::is_stream) {
+                self.reload_active_video_if_any(window, cx);
+            }
+        } else {
+            self.show_toast(
+                tr(
+                    "未在指定路径或托管目录中找到 yt-dlp.exe",
+                    "yt-dlp.exe not found at the specified path or managed directory",
+                ),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     pub fn check_app_update(&mut self, cx: &mut Context<Self>) {
         if self.app_update_checking {
             return;
@@ -501,6 +570,13 @@ impl LumeView {
                 self.ffmpeg_checking = true;
                 self.ffmpeg_check_error = None;
             }
+            ComponentKind::YtDlp => {
+                if self.ytdlp_checking {
+                    return;
+                }
+                self.ytdlp_checking = true;
+                self.ytdlp_check_error = None;
+            }
         }
         cx.notify();
 
@@ -513,6 +589,7 @@ impl LumeView {
                         ComponentKind::Ffmpeg => {
                             check_ffmpeg_release().map_err(|e| format!("{e:#}"))
                         }
+                        ComponentKind::YtDlp => check_ytdlp_release().map_err(|e| format!("{e:#}")),
                     }
                 })
                 .await;
@@ -570,6 +647,32 @@ impl LumeView {
                             Err(e) => t.ffmpeg_check_error = Some(e),
                         }
                     }
+                    ComponentKind::YtDlp => {
+                        t.ytdlp_checking = false;
+                        match res {
+                            Ok(info) => {
+                                let up_to_date =
+                                    t.component_status.ytdlp_managed.as_ref().is_some_and(|m| {
+                                        m.tag == info.tag_name && m.asset_name == info.asset_name
+                                    });
+                                let msg = if up_to_date {
+                                    if is_en() {
+                                        format!("yt-dlp is up to date ({})", info.tag_name)
+                                    } else {
+                                        format!("yt-dlp 已是最新版本 ({})", info.tag_name)
+                                    }
+                                } else if is_en() {
+                                    format!("Found yt-dlp build {}", info.tag_name)
+                                } else {
+                                    format!("检测到 yt-dlp 构建版本 {}", info.tag_name)
+                                };
+                                t.ytdlp_release = Some(info);
+                                t.ytdlp_check_error = None;
+                                t.show_toast(msg, cx);
+                            }
+                            Err(e) => t.ytdlp_check_error = Some(e),
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -605,6 +708,7 @@ impl LumeView {
         let cached_rel = match kind {
             ComponentKind::Mpv => self.mpv_release.clone(),
             ComponentKind::Ffmpeg => self.ffmpeg_release.clone(),
+            ComponentKind::YtDlp => self.ytdlp_release.clone(),
         };
         self.active_transfer_label = Some(if is_en() {
             format!("Installing {}", kind.display_name())
@@ -638,6 +742,7 @@ impl LumeView {
                         None => match kind {
                             ComponentKind::Mpv => check_mpv_release()?,
                             ComponentKind::Ffmpeg => check_ffmpeg_release()?,
+                            ComponentKind::YtDlp => check_ytdlp_release()?,
                         },
                     };
                     let installed = install_component(&release, &progress, &cancel)?;
@@ -665,6 +770,11 @@ impl LumeView {
                                     t.video_tools = tools.clone();
                                     t.cache.set_video_tools(tools);
                                 }
+                                ComponentKind::YtDlp => {
+                                    t.ytdlp_release = Some(rel);
+                                    t.ytdlp_check_error = None;
+                                    t.ytdlp_path = find_ytdlp(t.config.ytdlp_path.as_deref());
+                                }
                             }
                             t.refresh_local_component_status(cx);
                             t.show_toast(
@@ -688,6 +798,7 @@ impl LumeView {
                             match kind {
                                 ComponentKind::Mpv => t.mpv_check_error = Some(e.clone()),
                                 ComponentKind::Ffmpeg => t.ffmpeg_check_error = Some(e.clone()),
+                                ComponentKind::YtDlp => t.ytdlp_check_error = Some(e.clone()),
                             }
                             t.show_toast(
                                 if is_en() {
@@ -718,6 +829,7 @@ impl LumeView {
         match remove_managed_component(kind) {
             Ok(()) => {
                 self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
+                self.ytdlp_path = find_ytdlp(self.config.ytdlp_path.as_deref());
                 let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
                 self.video_tools = tools.clone();
                 self.cache.set_video_tools(tools);

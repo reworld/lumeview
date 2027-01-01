@@ -15,21 +15,23 @@ use crate::decoder::{
 use crate::file_assoc;
 use crate::folder::{
     ImageEntry, MediaFilter, SortBy, attach_raw_companions, fav_key_for_path,
-    filter_and_sort_entries, is_supported_media, is_supported_raw, is_supported_video, make_entry,
-    scan_directory, sort_entries, summarize_extensions,
+    filter_and_sort_entries, is_stream_url, is_supported_media, is_supported_raw,
+    is_supported_video, make_entry, normalize_stream_url, scan_directory, sort_entries,
+    summarize_extensions,
 };
 use crate::folder_tree::{FolderSortBy, FolderTreeState};
 use crate::i18n::{is_en, tr};
 use crate::mpv::{
     MpvEnhanceStatus, MpvOpenOptions, MpvPlayer, MpvTrack, MpvTrackKind, extract_window_hwnd,
-    find_libmpv,
+    find_libmpv, find_ytdlp,
 };
 use crate::theme::Palette;
 use crate::updater::{
     AppReleaseInfo, ComponentKind, ComponentReleaseInfo, LocalComponentStatus, StagedAppUpdate,
     TransferPhase, TransferProgress, check_app_release, check_ffmpeg_release, check_mpv_release,
-    download_and_stage_app_update, install_component, launch_staged_update, open_external_target,
-    probe_local_components, read_component_manifest, remove_managed_component,
+    check_ytdlp_release, download_and_stage_app_update, install_component, launch_staged_update,
+    open_external_target, probe_local_components, read_component_manifest,
+    remove_managed_component,
 };
 use crate::video::{
     VideoMeta, VideoPlayer, VideoTools, find_video_tools, missing_video_tools_message,
@@ -404,6 +406,9 @@ pub struct LumeView {
     pub rename_active: bool,
     pub rename_stem: String,
     pub rename_ext: String,
+    pub url_dialog_active: bool,
+    pub url_dialog_input: String,
+    pub url_dialog_error: Option<String>,
     pub show_toolbar_overflow: bool,
     pub show_filter_overflow: bool,
     pub show_sort_menu: bool,
@@ -463,6 +468,7 @@ pub struct LumeView {
     // Single-viewport video playback state.
     pub video_tools: Option<VideoTools>,
     pub mpv_dll_path: Option<PathBuf>,
+    pub ytdlp_path: Option<PathBuf>,
     pub active_video: Option<ActiveVideoPlayer>,
     pub video_frame: Option<(Arc<RenderImage>, u32, u32)>,
     pub video_error: Option<String>,
@@ -488,6 +494,9 @@ pub struct LumeView {
     pub ffmpeg_checking: bool,
     pub ffmpeg_release: Option<ComponentReleaseInfo>,
     pub ffmpeg_check_error: Option<String>,
+    pub ytdlp_checking: bool,
+    pub ytdlp_release: Option<ComponentReleaseInfo>,
+    pub ytdlp_check_error: Option<String>,
     pub active_transfer_label: Option<String>,
     pub active_transfer_component: Option<ComponentKind>,
     pub transfer_progress: Arc<Mutex<TransferProgress>>,
@@ -550,6 +559,11 @@ impl LumeView {
         let video_tools = cache.video_tools();
         let mpv_dll_path = if has_initial_video {
             find_libmpv(config.mpv_path.as_deref())
+        } else {
+            None
+        };
+        let ytdlp_path = if has_initial_video {
+            find_ytdlp(config.ytdlp_path.as_deref())
         } else {
             None
         };
@@ -655,6 +669,9 @@ impl LumeView {
             rename_active: false,
             rename_stem: String::new(),
             rename_ext: String::new(),
+            url_dialog_active: false,
+            url_dialog_input: String::new(),
+            url_dialog_error: None,
             show_toolbar_overflow: false,
             show_filter_overflow: false,
             show_sort_menu: false,
@@ -710,6 +727,7 @@ impl LumeView {
 
             video_tools,
             mpv_dll_path,
+            ytdlp_path,
             active_video: None,
             video_frame: None,
             video_error: None,
@@ -734,6 +752,9 @@ impl LumeView {
             ffmpeg_checking: false,
             ffmpeg_release: None,
             ffmpeg_check_error: None,
+            ytdlp_checking: false,
+            ytdlp_release: None,
+            ytdlp_check_error: None,
             active_transfer_label: None,
             active_transfer_component: None,
             transfer_progress: Arc::new(Mutex::new(TransferProgress::default())),
@@ -786,9 +807,10 @@ impl LumeView {
         // off the UI thread so double-clicking a photo starts decoding at t=0ms with zero stalls.
         let ff_ov = this.config.ffmpeg_path.clone();
         let mpv_ov = this.config.mpv_path.clone();
+        let ytdlp_ov = this.config.ytdlp_path.clone();
         let need_tools = !has_initial_video;
         cx.spawn(async move |this, cx| {
-            let (tools, mpv_p, reg, ctx_reg) = cx
+            let (tools, mpv_p, ytdlp_p, reg, ctx_reg) = cx
                 .background_executor()
                 .spawn(async move {
                     let tools = if need_tools {
@@ -801,9 +823,14 @@ impl LumeView {
                     } else {
                         None
                     };
+                    let ytdlp_p = if need_tools {
+                        find_ytdlp(ytdlp_ov.as_deref())
+                    } else {
+                        None
+                    };
                     let reg = file_assoc::is_registered();
                     let ctx_reg = file_assoc::is_context_menu_registered();
-                    (tools, mpv_p, reg, ctx_reg)
+                    (tools, mpv_p, ytdlp_p, reg, ctx_reg)
                 })
                 .await;
             let _ = this.update(cx, |t, cx| {
@@ -811,6 +838,7 @@ impl LumeView {
                     t.video_tools = tools.clone();
                     t.cache.set_video_tools(tools);
                     t.mpv_dll_path = mpv_p;
+                    t.ytdlp_path = ytdlp_p;
                     t.startup_tools_probed = true;
                 }
                 t.file_assoc_registered = reg;
@@ -1085,6 +1113,7 @@ impl LumeView {
             || self.show_help
             || self.show_quick_archive
             || self.rename_active
+            || self.url_dialog_active
             || (!self.minimal_mode && self.show_toolbar_overflow)
             || (!self.minimal_mode && self.show_filter_overflow)
             || (!self.minimal_mode && !self.show_clean_mode && self.show_sort_menu)
@@ -1317,6 +1346,7 @@ impl LumeView {
             && !self.show_settings
             && !self.show_help
             && !self.rename_active
+            && !self.url_dialog_active
             && !self.show_quick_archive
             && self.context_menu_pos.is_none()
             && !self.is_active_video()

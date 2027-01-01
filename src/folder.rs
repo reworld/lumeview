@@ -14,8 +14,72 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 /// Supported video extensions (lowercase, without leading dot).
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "mts", "m2ts",
-    "3gp", "ogv", "mxf", "f4v", "asf", "vob", "rmvb",
+    "3gp", "ogv", "mxf", "f4v", "asf", "vob", "rmvb", "m3u8", "mpd",
 ];
+
+/// Supported network stream URL schemes (lowercase, including `://`).
+const STREAM_URL_SCHEMES: &[&str] = &[
+    "http://", "https://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "mms://", "mmsh://",
+];
+
+/// Returns `true` if `raw` begins with a supported network video stream URL scheme.
+pub fn is_stream_url_str(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    STREAM_URL_SCHEMES.iter().any(|scheme| {
+        if let Some(rest) = lower.strip_prefix(scheme) {
+            !rest.is_empty() && !rest.starts_with('/')
+        } else {
+            false
+        }
+    })
+}
+
+/// Returns `true` if `path` represents a network stream URL rather than a local filesystem path.
+pub fn is_stream_url(path: &Path) -> bool {
+    path.to_str().is_some_and(is_stream_url_str)
+}
+
+/// Normalizes a user-pasted network stream URL, returning `None` if it is empty or not a valid stream scheme.
+pub fn normalize_stream_url(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>')
+        .trim();
+    if !is_stream_url_str(trimmed) || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Derives a concise, human-readable display name and inferred extension from a stream URL.
+pub fn stream_url_display_name(url: &str) -> (String, String) {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let without_query = without_scheme
+        .split(&['?', '#'][..])
+        .next()
+        .unwrap_or(without_scheme);
+    let trimmed = without_query.trim_end_matches('/');
+    let host = trimmed.split('/').next().unwrap_or(trimmed);
+    let last_seg = trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && *s != host);
+
+    let ext = last_seg
+        .and_then(|seg| seg.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 6 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "url".to_string());
+
+    let display = match last_seg {
+        Some(seg) if seg.len() >= 3 && seg.contains('.') => format!("{seg} ({host})"),
+        Some(seg) if !host.is_empty() => format!("{host}/{seg}"),
+        _ if !host.is_empty() => host.to_string(),
+        _ => url.to_string(),
+    };
+    (display, ext)
+}
 
 /// Supported camera RAW extensions (lowercase, without leading dot).
 pub const RAW_EXTENSIONS: &[&str] = &[
@@ -161,9 +225,32 @@ pub fn attach_raw_companions(entries: &mut [ImageEntry]) {
 }
 
 impl ImageEntry {
+    /// Constructs a virtual `ImageEntry` representing a network video stream URL.
+    pub fn from_stream_url(url: &str) -> Self {
+        let path = PathBuf::from(url);
+        let (name, ext) = stream_url_display_name(url);
+        let name_lower = name.to_lowercase();
+        let fav_key = fav_key_for_path(&path);
+        Self {
+            path,
+            name,
+            name_lower,
+            ext,
+            fav_key,
+            companion_raw: None,
+            size_bytes: 0,
+            modified: None,
+        }
+    }
+
+    /// Returns `true` if this entry points to a network stream URL rather than a local file.
+    pub fn is_stream(&self) -> bool {
+        is_stream_url(&self.path)
+    }
+
     /// Returns the media kind inferred from the pre-lowercased extension (`self.ext`), with zero allocation.
     pub fn kind(&self) -> MediaKind {
-        if VIDEO_EXTENSIONS.contains(&self.ext.as_str()) {
+        if self.is_stream() || VIDEO_EXTENSIONS.contains(&self.ext.as_str()) {
             MediaKind::Video
         } else if RAW_EXTENSIONS.contains(&self.ext.as_str()) {
             MediaKind::Raw
@@ -567,5 +654,38 @@ mod tests {
         );
         let summary = summarize_extensions(&all);
         assert_eq!(summary[0], ("jpg".to_string(), 2));
+    }
+
+    #[test]
+    fn stream_url_detection_and_entry_creation() {
+        let mp4 = concat!("https", "://media.test/video/demo.mp4");
+        let mkv = concat!("http", "://nas.local:5244/d/movie.mkv");
+        let rtsp = concat!("rtsp", "://cam.local/live/stream1");
+        let quoted_hls = concat!("  \"https", "://cdn.test/live/index.m3u8?token=abc\" ");
+        assert!(is_stream_url_str(mp4));
+        assert!(is_stream_url_str(mkv));
+        assert!(is_stream_url_str(rtsp));
+        assert!(is_stream_url_str(quoted_hls));
+        assert!(!is_stream_url_str(r"C:\Videos\clip.mp4"));
+        assert!(!is_stream_url_str(concat!("https", "://")));
+        assert!(!is_stream_url_str(concat!("file", ":///C:/clip.mp4")));
+
+        assert_eq!(
+            normalize_stream_url(&format!("  \"{mp4}\"  ")).as_deref(),
+            Some(mp4)
+        );
+        assert_eq!(normalize_stream_url("not a url"), None);
+
+        let hls = concat!("https", "://cdn.test/hls/master.m3u8?sig=1");
+        let e = ImageEntry::from_stream_url(hls);
+        assert!(e.is_stream());
+        assert_eq!(e.kind(), MediaKind::Video);
+        assert_eq!(e.ext, "m3u8");
+        assert_eq!(e.name, "master.m3u8 (cdn.test)");
+
+        let page = ImageEntry::from_stream_url(concat!("https", "://video.test/watch?v=demo123"));
+        assert!(page.is_stream());
+        assert_eq!(page.kind(), MediaKind::Video);
+        assert_eq!(page.ext, "url");
     }
 }

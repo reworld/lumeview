@@ -13,6 +13,35 @@ impl LumeView {
         let alt = event.keystroke.modifiers.alt;
         let plain = !ctrl && !shift && !alt;
 
+        // Open Network Video URL modal captures all text input.
+        if self.url_dialog_active {
+            match key {
+                "escape" => self.cancel_url_dialog(cx),
+                "enter" => self.submit_url_dialog(window, cx),
+                "backspace" if ctrl => self.clear_url_dialog(cx),
+                "backspace" => {
+                    self.url_dialog_input.pop();
+                    self.url_dialog_error = None;
+                    cx.notify();
+                }
+                "a" if ctrl && !alt => self.clear_url_dialog(cx),
+                "v" if ctrl && !alt => self.paste_url_dialog(cx),
+                _ if !ctrl && !alt => {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        for c in ch.chars() {
+                            if !c.is_control() && self.url_dialog_input.len() < 2048 {
+                                self.url_dialog_input.push(c);
+                            }
+                        }
+                        self.url_dialog_error = None;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Inline rename modal captures all text input.
         if self.rename_active {
             match key {
@@ -448,6 +477,7 @@ impl LumeView {
         match action {
             AppAction::OpenFile => self.open_file_dialog(window, cx),
             AppAction::OpenFolder => self.open_folder_dialog(window, cx),
+            AppAction::OpenUrl => self.open_url_dialog(window, cx),
             AppAction::OpenWith => self.open_with_current(cx),
             AppAction::SaveAs => self.save_as_dialog(window, cx),
             AppAction::CopyImage => self.copy_image_to_clipboard(cx),

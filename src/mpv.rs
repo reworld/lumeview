@@ -97,6 +97,88 @@ pub fn find_libmpv(override_mpv: Option<&str>) -> Option<PathBuf> {
     locate_libmpv_with_source(override_mpv).map(|(p, _)| p)
 }
 
+/// Discovery candidate filenames for `yt-dlp` on Windows.
+#[cfg(windows)]
+const YTDLP_EXE_NAMES: &[&str] = &["yt-dlp.exe", "yt-dlp_x86.exe"];
+
+/// Discovers `yt-dlp.exe` along with its source priority.
+///
+/// Search order:
+/// 1. Explicit `override_ytdlp` (file path or directory containing `yt-dlp.exe`).
+/// 2. Environment variables `LUMEVIEW_YTDLP`, `YTDLP_PATH`.
+/// 3. Managed components directory (`%LOCALAPPDATA%\LumeView\components\yt-dlp`).
+/// 4. Directory containing `lumeview.exe`.
+/// 5. System `PATH`.
+pub fn locate_ytdlp_with_source(override_ytdlp: Option<&str>) -> Option<(PathBuf, ToolSource)> {
+    #[cfg(not(windows))]
+    {
+        let _ = override_ytdlp;
+        None
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<(PathBuf, ToolSource)> = Vec::new();
+
+        if let Some(path) = override_ytdlp.and_then(normalize_path_str) {
+            candidates.push((path, ToolSource::Custom));
+        }
+        for var in ["LUMEVIEW_YTDLP", "YTDLP_PATH"] {
+            if let Some(val) = env::var_os(var) {
+                let lossy = val.to_string_lossy();
+                if let Some(path) = normalize_path_str(&lossy) {
+                    candidates.push((path, ToolSource::EnvVar));
+                }
+            }
+        }
+        if let Some(managed) = crate::config::managed_components_dir() {
+            let root = managed.join("yt-dlp");
+            candidates.push((root.clone(), ToolSource::Managed));
+            candidates.push((root.join("bin"), ToolSource::Managed));
+        }
+        if let Ok(exe) = env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push((dir.to_path_buf(), ToolSource::AppDir));
+        }
+        if let Some(path_var) = env::var_os("PATH") {
+            for p in env::split_paths(&path_var) {
+                candidates.push((p, ToolSource::SystemPath));
+            }
+        }
+
+        for (cand, src) in candidates {
+            if cand.is_file() {
+                if is_ytdlp_exe(&cand) {
+                    return Some((cand, src));
+                }
+            } else if cand.is_dir() {
+                for name in YTDLP_EXE_NAMES {
+                    let p = cand.join(name);
+                    if p.is_file() {
+                        return Some((p, src));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Convenience helper returning just the discovered `yt-dlp.exe` path.
+pub fn find_ytdlp(override_ytdlp: Option<&str>) -> Option<PathBuf> {
+    locate_ytdlp_with_source(override_ytdlp).map(|(p, _)| p)
+}
+
+#[cfg(windows)]
+fn is_ytdlp_exe(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    YTDLP_EXE_NAMES
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+}
+
 #[cfg(windows)]
 fn normalize_path_str(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"').trim();
@@ -133,6 +215,8 @@ pub struct MpvOpenOptions {
     pub start_pos: Option<Duration>,
     pub start_paused: bool,
     pub image_lut: Option<String>,
+    pub is_stream: bool,
+    pub ytdlp_path: Option<PathBuf>,
 }
 
 /// Track category reported by `libmpv`'s `track-list`.
@@ -1101,6 +1185,25 @@ mod win_mpv {
             let _ = set_opt("speed", &format!("{:.3}", opts.speed.clamp(0.25, 4.0)));
             if opts.start_paused {
                 let _ = set_opt("pause", "yes");
+            }
+            if opts.is_stream {
+                let _ = set_opt("cache", "yes");
+                let _ = set_opt("demuxer-max-bytes", "64MiB");
+                let _ = set_opt("demuxer-max-back-bytes", "16MiB");
+                let _ = set_opt("network-timeout", "20");
+                if let Some(ytdlp) = opts.ytdlp_path.as_deref() {
+                    let _ = set_opt("ytdl", "yes");
+                    let _ = set_opt(
+                        "script-opts",
+                        &format!("ytdl_hook-ytdl_path={}", ytdlp.to_string_lossy()),
+                    );
+                    let _ = set_opt(
+                        "ytdl-format",
+                        "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
+                    );
+                } else {
+                    let _ = set_opt("ytdl", "no");
+                }
             }
             let mut image_lut_active = false;
             if let Some(lut_path) = opts.image_lut.as_deref().filter(|s| !s.is_empty()) {

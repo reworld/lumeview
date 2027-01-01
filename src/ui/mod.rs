@@ -9,7 +9,7 @@ use crate::mpv::format_enhance_badge;
 use crate::theme::{CheckerMode, Palette, ThemeMode};
 use crate::updater::{
     APP_RELEASES_URL, APP_REPO_URL, APP_VERSION, ComponentKind, FFMPEG_RELEASES_URL,
-    MPV_RELEASES_URL, ReleaseNoteBlock, StagedAppUpdate, TransferPhase,
+    MPV_RELEASES_URL, ReleaseNoteBlock, StagedAppUpdate, TransferPhase, YTDLP_RELEASES_URL,
 };
 use crate::viewport::ZoomMode;
 use gpui::{
@@ -145,6 +145,7 @@ pub fn render_root(
         && !this.show_settings
         && !this.show_help
         && !this.rename_active
+        && !this.url_dialog_active
         && !this.show_quick_archive
         && !this.show_smart_cull
         && !this.show_reader_menu
@@ -538,6 +539,9 @@ pub fn render_root(
         })
         .when(this.rename_active, |el| {
             el.child(render_rename_overlay(this, p, cx))
+        })
+        .when(this.url_dialog_active, |el| {
+            el.child(render_url_dialog_overlay(this, p, cx))
         })
 }
 

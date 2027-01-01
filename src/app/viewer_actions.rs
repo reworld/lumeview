@@ -2233,6 +2233,16 @@ impl LumeView {
     }
 
     pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if is_stream_url(path) {
+            self.show_toast(
+                tr(
+                    "网络视频链接无本地文件路径",
+                    "Network video streams have no local file path",
+                ),
+                cx,
+            );
+            return;
+        }
         cx.reveal_path(path);
     }
 
@@ -2246,6 +2256,10 @@ impl LumeView {
     }
 
     pub fn open_with_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if is_stream_url(&path) {
+            self.open_external_url(&path.to_string_lossy(), cx);
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -2310,6 +2324,16 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_stream_url(target) {
+            self.show_toast(
+                tr(
+                    "网络视频链接不支持移至回收站",
+                    "Network video streams cannot be moved to Recycle Bin",
+                ),
+                cx,
+            );
+            return;
+        }
         if self.compare_active {
             self.show_toast(
                 tr(

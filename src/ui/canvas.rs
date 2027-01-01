@@ -345,6 +345,13 @@ pub(super) fn render_viewport_canvas(
                         tr("一键安装 FFmpeg（~82 MB）", "Install FFmpeg (~82 MB)")
                     }
                 }
+                Some(ComponentKind::YtDlp) => {
+                    if this.active_transfer_component == Some(ComponentKind::YtDlp) {
+                        tr("正在安装 yt-dlp…", "Installing yt-dlp…")
+                    } else {
+                        tr("一键安装 yt-dlp（~17 MB）", "Install yt-dlp (~17 MB)")
+                    }
+                }
                 None => "",
             };
             el.child(
@@ -1356,6 +1363,27 @@ pub(super) fn render_empty_state(
                                 })
                                 .on_click(cx.listener(|t, _, w, cx| t.open_folder_dialog(w, cx)))
                                 .child(tr("打开文件夹", "Open Folder")),
+                        )
+                        .child(
+                            div()
+                                .id("empty-open-url")
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .shadow(p.top_rim_shadow())
+                                .text_color(p.text)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover))
+                                .active(move |s| {
+                                    s.bg(p.surface_pressed).shadow(p.recessed_shadow())
+                                })
+                                .on_click(cx.listener(|t, _, w, cx| t.open_url_dialog(w, cx)))
+                                .child(tr("打开网络链接", "Open URL")),
                         ),
                 )
                 .when(!recent_dirs.is_empty(), |el| {

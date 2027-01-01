@@ -396,6 +396,332 @@ pub(super) fn render_rename_overlay(
         )
 }
 
+pub(super) fn render_url_dialog_overlay(
+    this: &LumeView,
+    p: Palette,
+    cx: &mut Context<LumeView>,
+) -> impl IntoElement {
+    let cs = &this.component_status;
+    let mpv_ok = cs.mpv_path.is_some() || this.mpv_dll_path.is_some();
+    let ytdlp_ok = cs.ytdlp_path.is_some() || this.ytdlp_path.is_some();
+    let busy = this.active_transfer_label.is_some();
+    let has_input = !this.url_dialog_input.trim().is_empty();
+    let input_display = if this.url_dialog_input.is_empty() {
+        None
+    } else {
+        Some(format!("{}|", this.url_dialog_input))
+    };
+
+    div()
+        .id("url-dialog-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000078))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .occlude()
+        .on_click(cx.listener(|t, _, _, cx| {
+            cx.stop_propagation();
+            t.cancel_url_dialog(cx);
+        }))
+        .child(
+            div()
+                .id("url-dialog-card")
+                .w(px(540.0))
+                .max_w_full()
+                .p(px(18.0))
+                .rounded(px(10.0))
+                .bg(p.panel_bg)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .occlude()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(tr(
+                                    "打开网络视频链接 (Ctrl+U)",
+                                    "Open Network Video URL (Ctrl+U)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("url-dialog-close")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| t.cancel_url_dialog(cx)))
+                                .child("Esc"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(p.chrome_bg)
+                        .border_1()
+                        .border_color(if this.url_dialog_error.is_some() {
+                            p.danger_hover
+                        } else {
+                            p.accent
+                        })
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(if let Some(val) = input_display {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text)
+                                .overflow_hidden()
+                                .child(val)
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text_dim)
+                                .child(tr(
+                                    "粘贴或输入直链 / HLS (.m3u8) / NAS / YouTube / Bilibili 链接…",
+                                    "Paste or type direct URL / HLS (.m3u8) / RTSP / YouTube / Bilibili link…",
+                                ))
+                        }),
+                )
+                .when_some(this.url_dialog_error.as_ref(), |el, err| {
+                    el.child(div().text_xs().text_color(p.danger_hover).child(err.clone()))
+                })
+                // Component readiness row (libmpv + optional yt-dlp)
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(p.chrome_bg)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if mpv_ok { p.success } else { p.warning })
+                                        .child(if mpv_ok {
+                                            tr(
+                                                "● libmpv 已就绪（支持直链、HLS/DASH、RTSP、NAS/WebDAV）",
+                                                "● libmpv ready (direct links, HLS/DASH, RTSP, NAS/WebDAV)",
+                                            )
+                                        } else {
+                                            tr(
+                                                "○ 未安装 libmpv（播放在线视频必需）",
+                                                "○ libmpv not installed (required for online streams)",
+                                            )
+                                        }),
+                                )
+                                .when(!mpv_ok, |el| {
+                                    el.child(
+                                        div()
+                                            .id("url-install-mpv")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.accent)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent_text)
+                                            .when(!busy, |s| {
+                                                s.cursor_pointer().on_click(cx.listener(
+                                                    |t, _, w, cx| {
+                                                        t.url_dialog_active = false;
+                                                        t.show_settings = true;
+                                                        t.settings_tab = SettingsTab::VideoComponents;
+                                                        t.start_component_install(
+                                                            ComponentKind::Mpv,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                            })
+                                            .child(tr("一键安装", "Install")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if ytdlp_ok {
+                                            p.success
+                                        } else {
+                                            p.text_muted
+                                        })
+                                        .child(if ytdlp_ok {
+                                            tr(
+                                                "● yt-dlp 已就绪（可直接解析 YouTube / Bilibili 等网页链接）",
+                                                "● yt-dlp ready (resolves YouTube / Bilibili & web video pages)",
+                                            )
+                                        } else {
+                                            tr(
+                                                "○ yt-dlp 未安装（可选：直链无需安装；播网页视频建议安装）",
+                                                "○ yt-dlp not installed (optional: needed only for webpage links)",
+                                            )
+                                        }),
+                                )
+                                .when(!ytdlp_ok, |el| {
+                                    el.child(
+                                        div()
+                                            .id("url-install-ytdlp")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .when(!busy, |s| {
+                                                s.cursor_pointer()
+                                                    .hover(move |s| s.bg(p.surface_hover))
+                                                    .on_click(cx.listener(|t, _, w, cx| {
+                                                        t.url_dialog_active = false;
+                                                        t.show_settings = true;
+                                                        t.settings_tab = SettingsTab::VideoComponents;
+                                                        t.start_component_install(
+                                                            ComponentKind::YtDlp,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .child(tr("安装 yt-dlp", "Install yt-dlp")),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("url-dialog-paste")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.surface)
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                        .on_click(cx.listener(|t, _, _, cx| t.paste_url_dialog(cx)))
+                                        .child(tr("粘贴 (Ctrl+V)", "Paste (Ctrl+V)")),
+                                )
+                                .when(has_input, |el| {
+                                    el.child(
+                                        div()
+                                            .id("url-dialog-clear")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.surface)
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                            .on_click(
+                                                cx.listener(|t, _, _, cx| t.clear_url_dialog(cx)),
+                                            )
+                                            .child(tr("清空", "Clear")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("url-dialog-cancel")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.surface)
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                        .on_click(
+                                            cx.listener(|t, _, _, cx| t.cancel_url_dialog(cx)),
+                                        )
+                                        .child(tr("取消", "Cancel")),
+                                )
+                                .child(
+                                    div()
+                                        .id("url-dialog-ok")
+                                        .px(px(14.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.accent)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent_text)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|t, _, w, cx| {
+                                            t.submit_url_dialog(w, cx)
+                                        }))
+                                        .child(tr("打开播放", "Play URL")),
+                                ),
+                        ),
+                ),
+        )
+}
+
 pub(super) fn render_color_picker_hud(
     this: &LumeView,
     p: Palette,
@@ -750,6 +1076,14 @@ pub(super) fn render_help_overlay(
             tr(
                 "打开文件 / 打开文件夹 / 另存为",
                 "Open File / Open Folder / Save As",
+            )
+            .into(),
+        ),
+        (
+            k(AppAction::OpenUrl),
+            tr(
+                "打开网络视频链接（直链 / HLS / yt-dlp）",
+                "Open Network Video URL (direct / HLS / yt-dlp)",
             )
             .into(),
         ),

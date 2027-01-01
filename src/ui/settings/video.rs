@@ -95,6 +95,74 @@ pub(super) fn render_settings_tab_video_components(
         .zip(this.ffmpeg_release.as_ref())
         .is_some_and(|(m, r)| m.tag == r.tag_name && m.asset_name == r.asset_name);
 
+    let ytdlp_ok = cs.ytdlp_path.is_some() || this.ytdlp_path.is_some();
+    let ytdlp_path_display = cs
+        .ytdlp_path
+        .as_ref()
+        .or(this.ytdlp_path.as_ref())
+        .map(|d| d.display().to_string());
+    let ytdlp_meta = if ytdlp_path_display.is_some() {
+        let src = cs
+            .ytdlp_source
+            .map(|s| s.label())
+            .unwrap_or_else(|| tr("已检测", "Detected"));
+        let tag = cs
+            .ytdlp_managed
+            .as_ref()
+            .map(|m| {
+                if is_en() {
+                    format!(" · Managed {}", m.tag)
+                } else {
+                    format!(" · 托管版本 {}", m.tag)
+                }
+            })
+            .unwrap_or_default();
+        format!("{src}{tag}")
+    } else {
+        tr(
+            "未安装（可选）。播放普通直链 / HLS (.m3u8) / NAS 视频无需安装；安装后可直接用 Ctrl+U 打开 YouTube、Bilibili 等网页视频链接（官方单文件约 17 MB）。",
+            "Not installed (optional). Direct links / HLS (.m3u8) / NAS streams work with libmpv alone; install to open YouTube, Bilibili, and other webpage video URLs via Ctrl+U (~17 MB).",
+        )
+        .to_string()
+    };
+    let ytdlp_up_to_date = cs
+        .ytdlp_managed
+        .as_ref()
+        .zip(this.ytdlp_release.as_ref())
+        .is_some_and(|(m, r)| m.tag == r.tag_name && m.asset_name == r.asset_name);
+    let ytdlp_install_label = match (&this.ytdlp_release, ytdlp_ok, ytdlp_up_to_date) {
+        (Some(_), true, true) => tr("重新安装", "Reinstall").to_string(),
+        (Some(r), true, false) => {
+            if is_en() {
+                format!(
+                    "Update to {} ({})",
+                    r.tag_name,
+                    format_file_size(r.asset_size)
+                )
+            } else {
+                format!("更新到 {} ({})", r.tag_name, format_file_size(r.asset_size))
+            }
+        }
+        (Some(r), false, _) => {
+            if is_en() {
+                format!(
+                    "Install {} ({})",
+                    r.tag_name,
+                    format_file_size(r.asset_size)
+                )
+            } else {
+                format!(
+                    "一键安装 {} ({})",
+                    r.tag_name,
+                    format_file_size(r.asset_size)
+                )
+            }
+        }
+        (None, true, _) => tr("重装/更新托管版", "Reinstall / Update").to_string(),
+        (None, false, _) => tr("一键下载安装", "Download & Install").to_string(),
+    };
+    let ytdlp_primary = !ytdlp_ok || (this.ytdlp_release.is_some() && !ytdlp_up_to_date);
+
     let mpv_install_label = match (&this.mpv_release, mpv_ok, mpv_up_to_date) {
         (Some(_), true, true) => tr("重新安装", "Reinstall").to_string(),
         (Some(r), true, false) => {
@@ -895,6 +963,255 @@ pub(super) fn render_settings_tab_video_components(
                                                     .map(|r| r.html_url.clone())
                                                     .unwrap_or_else(|| {
                                                         FFMPEG_RELEASES_URL.to_string()
+                                                    });
+                                                cx.listener(move |t, _, _, cx| {
+                                                    t.open_external_url(&url, cx)
+                                                })
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                // yt-dlp optional component card
+                .child(
+                    div()
+                        .rounded(px(10.0))
+                        .bg(p.glass_bar)
+                        .border_1()
+                        .border_color(p.border)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .p(px(14.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child("yt-dlp"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_dim)
+                                                        .child(tr(
+                                                            "可选网络视频解析 · Ctrl+U 打开 YouTube / Bilibili 等网页链接",
+                                                            "Optional Web Video Resolver · Ctrl+U for YouTube / Bilibili URLs",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(if ytdlp_ok {
+                                            settings_status_badge(
+                                                tr("已就绪", "Ready"),
+                                                p.success,
+                                                p.success,
+                                                p.accent_bg,
+                                            )
+                                        } else {
+                                            settings_status_badge(
+                                                tr("未安装（可选）", "Optional"),
+                                                p.text_muted,
+                                                p.text_muted,
+                                                p.surface,
+                                            )
+                                        }),
+                                )
+                                .child(div().text_xs().text_color(p.text_muted).child(ytdlp_meta))
+                                .when_some(ytdlp_path_display, |el, path_s| {
+                                    el.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.chrome_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_xs()
+                                            .text_color(p.text_dim)
+                                            .child(path_s),
+                                    )
+                                })
+                                .when_some(this.ytdlp_release.as_ref(), |el, rel| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if ytdlp_up_to_date {
+                                                p.success
+                                            } else {
+                                                p.accent_text
+                                            })
+                                            .child(if ytdlp_up_to_date {
+                                                if is_en() {
+                                                    format!(
+                                                        "Up to date ({} · {})",
+                                                        rel.tag_name, rel.published_at
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "当前托管版本已是最新（{} · {}）",
+                                                        rel.tag_name, rel.published_at
+                                                    )
+                                                }
+                                            } else if is_en() {
+                                                format!(
+                                                    "Latest official build: {} ({} · {} · SHA-256)",
+                                                    rel.tag_name,
+                                                    rel.published_at,
+                                                    format_file_size(rel.asset_size)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "发现新版官方构建：{}（{} · {} · SHA-256）",
+                                                    rel.tag_name,
+                                                    rel.published_at,
+                                                    format_file_size(rel.asset_size)
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when_some(this.ytdlp_check_error.as_ref(), |el, err| {
+                                    el.child(
+                                        div().text_xs().text_color(p.danger_hover).child(err.clone()),
+                                    )
+                                }),
+                        )
+                        .when_some(
+                            render_component_inline_progress(this, ComponentKind::YtDlp, p),
+                            |el, bar| el.child(bar),
+                        )
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .bg(p.chrome_bg)
+                                .border_t_1()
+                                .border_color(p.border)
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(settings_btn(
+                                            "set-ytdlp-install",
+                                            ytdlp_install_label,
+                                            None,
+                                            if ytdlp_primary {
+                                                SettingsBtnStyle::Primary
+                                            } else {
+                                                SettingsBtnStyle::Secondary
+                                            },
+                                            !busy,
+                                            p,
+                                            cx.listener(|t, _, w, cx| {
+                                                t.start_component_install(
+                                                    ComponentKind::YtDlp,
+                                                    w,
+                                                    cx,
+                                                )
+                                            }),
+                                        ))
+                                        .child(settings_btn(
+                                            "set-ytdlp-check",
+                                            if this.ytdlp_checking {
+                                                tr("检查中…", "Checking…")
+                                            } else {
+                                                tr("检查更新", "Check Update")
+                                            },
+                                            None,
+                                            SettingsBtnStyle::Secondary,
+                                            !this.ytdlp_checking && !busy,
+                                            p,
+                                            cx.listener(|t, _, _, cx| {
+                                                t.check_component_update(ComponentKind::YtDlp, cx)
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(settings_btn(
+                                            "set-ytdlp-pick",
+                                            tr("指定路径…", "Browse…"),
+                                            None,
+                                            SettingsBtnStyle::Subtle,
+                                            !busy,
+                                            p,
+                                            cx.listener(|t, _, w, cx| t.pick_ytdlp_path(w, cx)),
+                                        ))
+                                        .when(this.config.ytdlp_path.is_some(), |el| {
+                                            el.child(settings_btn(
+                                                "set-ytdlp-reset",
+                                                tr("恢复自动", "Reset Auto"),
+                                                None,
+                                                SettingsBtnStyle::Subtle,
+                                                !busy,
+                                                p,
+                                                cx.listener(|t, _, w, cx| {
+                                                    t.clear_ytdlp_path(w, cx)
+                                                }),
+                                            ))
+                                        })
+                                        .when(cs.ytdlp_managed.is_some(), |el| {
+                                            el.child(settings_btn(
+                                                "set-ytdlp-rm",
+                                                tr("移除托管", "Remove"),
+                                                None,
+                                                SettingsBtnStyle::Danger,
+                                                !busy,
+                                                p,
+                                                cx.listener(|t, _, w, cx| {
+                                                    t.remove_managed_component_ui(
+                                                        ComponentKind::YtDlp,
+                                                        w,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ))
+                                        })
+                                        .child(settings_btn(
+                                            "set-ytdlp-web",
+                                            tr("发布页 ↗", "Releases ↗"),
+                                            None,
+                                            SettingsBtnStyle::Subtle,
+                                            true,
+                                            p,
+                                            {
+                                                let url = this
+                                                    .ytdlp_release
+                                                    .as_ref()
+                                                    .map(|r| r.html_url.clone())
+                                                    .unwrap_or_else(|| {
+                                                        YTDLP_RELEASES_URL.to_string()
                                                     });
                                                 cx.listener(move |t, _, _, cx| {
                                                     t.open_external_url(&url, cx)

@@ -86,8 +86,10 @@ impl LumeView {
                 self.video_tools = tools.clone();
                 self.cache.set_video_tools(tools);
                 self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
+                self.ytdlp_path = find_ytdlp(self.config.ytdlp_path.as_deref());
                 self.startup_tools_probed = true;
             }
+            let is_stream = is_stream_url(&target_path);
             self.cache.set_active_target(None);
             self.active_image = None;
             self.clear_active_video(window, cx);
@@ -95,9 +97,10 @@ impl LumeView {
             let open_seq = self.video_open_seq;
 
             // 1. Prefer dynamic `libmpv-2.dll` (zero-copy D3D11VA + audio + native HDR) when enabled.
+            // Network streams always use libmpv (which handles HTTP/HLS/DASH/RTSP + yt-dlp natively).
             let mut mpv_fallback_reason: Option<String> = None;
-            let try_mpv =
-                self.config.video_engine == VideoEnginePreference::Auto && !self.compare_active;
+            let try_mpv = (is_stream || self.config.video_engine == VideoEnginePreference::Auto)
+                && !self.compare_active;
             if try_mpv
                 && let Some(dll_path) = self.mpv_dll_path.clone()
                 && let Some(parent_hwnd) = extract_window_hwnd(window)
@@ -120,6 +123,12 @@ impl LumeView {
                     start_pos,
                     start_paused,
                     image_lut: self.active_video_cube_lut_path(),
+                    is_stream,
+                    ytdlp_path: if is_stream {
+                        self.ytdlp_path.clone()
+                    } else {
+                        None
+                    },
                 };
                 match MpvPlayer::open(target_path.clone(), &dll_path, parent_hwnd, opts) {
                     Ok(mut mpv) => {
@@ -143,7 +152,16 @@ impl LumeView {
             // 2. Fallback to enhanced FFmpeg (D3D11VA + HDR→SDR tone-mapping) when libmpv unavailable.
             if self.active_video.is_none() {
                 self.show_video_enhance_menu = false;
-                if let Some(tools) = self.video_tools.clone() {
+                if is_stream {
+                    self.loading_active = false;
+                    self.video_error = Some(mpv_fallback_reason.unwrap_or_else(|| {
+                        tr(
+                            "播放在线视频需要 libmpv 组件。请点击下方「一键安装 libmpv」，如需直接打开 YouTube / Bilibili 等网页链接，建议同时安装可选组件 yt-dlp。",
+                            "Playing online video streams requires libmpv. Click \"Install libmpv\" below; to open webpage links (YouTube / Bilibili, etc.), also install the optional yt-dlp component.",
+                        )
+                        .to_string()
+                    }));
+                } else if let Some(tools) = self.video_tools.clone() {
                     if let Some(reason) = mpv_fallback_reason {
                         self.show_toast(
                             if is_en() {

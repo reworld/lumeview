@@ -7,7 +7,8 @@
 
 use crate::config::managed_components_dir;
 use crate::mpv::{
-    invalidate_libmpv_api_cache, locate_libmpv_with_source, probe_libmpv_api_version,
+    invalidate_libmpv_api_cache, locate_libmpv_with_source, locate_ytdlp_with_source,
+    probe_libmpv_api_version,
 };
 use crate::video::{
     FfmpegCapabilities, ToolSource, VideoTools, invalidate_ffmpeg_caps_cache,
@@ -33,11 +34,14 @@ pub const MPV_REPO: &str = "zhongfly/mpv-winbuild";
 pub const MPV_RELEASES_URL: &str = "https://github.com/zhongfly/mpv-winbuild/releases";
 pub const FFMPEG_REPO: &str = "BtbN/FFmpeg-Builds";
 pub const FFMPEG_RELEASES_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases";
+pub const YTDLP_REPO: &str = "yt-dlp/yt-dlp";
+pub const YTDLP_RELEASES_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentKind {
     Mpv,
     Ffmpeg,
+    YtDlp,
 }
 
 impl ComponentKind {
@@ -45,6 +49,7 @@ impl ComponentKind {
         match self {
             Self::Mpv => "mpv",
             Self::Ffmpeg => "ffmpeg",
+            Self::YtDlp => "yt-dlp",
         }
     }
 
@@ -52,6 +57,7 @@ impl ComponentKind {
         match self {
             Self::Mpv => "libmpv",
             Self::Ffmpeg => "FFmpeg",
+            Self::YtDlp => "yt-dlp",
         }
     }
 }
@@ -76,6 +82,9 @@ pub struct LocalComponentStatus {
     pub ffmpeg_source: Option<ToolSource>,
     pub ffmpeg_caps: Option<FfmpegCapabilities>,
     pub ffmpeg_managed: Option<ComponentManifest>,
+    pub ytdlp_path: Option<PathBuf>,
+    pub ytdlp_source: Option<ToolSource>,
+    pub ytdlp_managed: Option<ComponentManifest>,
 }
 
 /// Structured block parsed from GitHub Release Markdown notes for native UI rendering.
@@ -222,6 +231,7 @@ struct GhAsset {
 pub fn probe_local_components(
     ffmpeg_override: Option<&str>,
     mpv_override: Option<&str>,
+    ytdlp_override: Option<&str>,
 ) -> LocalComponentStatus {
     let mpv_found = locate_libmpv_with_source(mpv_override);
     let (mpv_path, mpv_source) = match mpv_found {
@@ -241,6 +251,13 @@ pub fn probe_local_components(
         .map(|t| probe_ffmpeg_capabilities(&t.ffmpeg));
     let ffmpeg_managed = read_component_manifest(ComponentKind::Ffmpeg);
 
+    let ytdlp_found = locate_ytdlp_with_source(ytdlp_override);
+    let (ytdlp_path, ytdlp_source) = match ytdlp_found {
+        Some((p, s)) => (Some(p), Some(s)),
+        None => (None, None),
+    };
+    let ytdlp_managed = read_component_manifest(ComponentKind::YtDlp);
+
     LocalComponentStatus {
         mpv_path,
         mpv_source,
@@ -250,6 +267,9 @@ pub fn probe_local_components(
         ffmpeg_source,
         ffmpeg_caps,
         ffmpeg_managed,
+        ytdlp_path,
+        ytdlp_source,
+        ytdlp_managed,
     }
 }
 
@@ -397,6 +417,46 @@ pub fn check_ffmpeg_release() -> Result<ComponentReleaseInfo> {
     })
 }
 
+/// Fetches latest standalone Windows x64 `yt-dlp.exe` release from `yt-dlp/yt-dlp`.
+pub fn check_ytdlp_release() -> Result<ComponentReleaseInfo> {
+    let url = format!("https://api.github.com/repos/{YTDLP_REPO}/releases/latest");
+    let body = http_get_text(&url)?;
+    let rel: GhRelease = serde_json::from_str(&body).context("解析 yt-dlp Release JSON 失败")?;
+
+    let asset = pick_ytdlp_asset(&rel.assets)
+        .ok_or_else(|| anyhow!("未在最新版本中找到 Windows x64 yt-dlp.exe"))?;
+    let checksum_url = rel
+        .assets
+        .iter()
+        .find(|a| {
+            a.name.eq_ignore_ascii_case("SHA2-256SUMS")
+                || a.name.eq_ignore_ascii_case("SHA256SUMS")
+                || a.name.ends_with(".sha256")
+        })
+        .map(|a| a.browser_download_url.clone());
+
+    Ok(ComponentReleaseInfo {
+        kind: ComponentKind::YtDlp,
+        tag_name: rel.tag_name,
+        published_at: short_date(&rel.published_at),
+        html_url: if rel.html_url.is_empty() {
+            YTDLP_RELEASES_URL.to_string()
+        } else {
+            rel.html_url
+        },
+        asset_name: asset.name.clone(),
+        asset_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
+        checksum_url,
+    })
+}
+
+fn pick_ytdlp_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("yt-dlp.exe"))
+}
+
 fn pick_mpv_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     // Strictly select LGPL dev packages only so LumeView never silently falls back to a GPL build.
     // Prefer universal (non-`-v3-`) archives before AVX2 `-v3-` builds for broader CPU support.
@@ -527,16 +587,18 @@ pub fn install_component(
             }
         }
 
-        set_stage(
-            progress,
-            TransferPhase::Extracting,
-            crate::i18n::tr("正在解压组件文件…", "Extracting component files…").to_string(),
-            0,
-            0,
-        );
         let extract_dir = staging.join("extracted");
-        fs::create_dir_all(&extract_dir)?;
-        extract_archive(&archive_path, &extract_dir)?;
+        if release.kind != ComponentKind::YtDlp {
+            set_stage(
+                progress,
+                TransferPhase::Extracting,
+                crate::i18n::tr("正在解压组件文件…", "Extracting component files…").to_string(),
+                0,
+                0,
+            );
+            fs::create_dir_all(&extract_dir)?;
+            extract_archive(&archive_path, &extract_dir)?;
+        }
 
         set_stage(
             progress,
@@ -553,6 +615,21 @@ pub fn install_component(
         let staged_install_dir = dest_dir.with_extension("new");
         let _ = fs::remove_dir_all(&staged_install_dir);
         let installed_target = match release.kind {
+            ComponentKind::YtDlp => {
+                fs::create_dir_all(&staged_install_dir)?;
+                let target_exe = staged_install_dir.join("yt-dlp.exe");
+                fs::copy(&archive_path, &target_exe)?;
+                if !target_exe.is_file() {
+                    let _ = fs::remove_dir_all(&staged_install_dir);
+                    return Err(anyhow!("安装 yt-dlp.exe 失败"));
+                }
+                swap_dir_atomically(
+                    &staged_install_dir,
+                    &dest_dir,
+                    "无法覆盖旧版 yt-dlp（请先停止当前视频播放再重试）",
+                )?;
+                dest_dir.join("yt-dlp.exe")
+            }
             ComponentKind::Mpv => {
                 let dll_src = find_file_recursive(&extract_dir, &["libmpv-2.dll", "mpv-2.dll"])
                     .ok_or_else(|| anyhow!("压缩包中未找到 libmpv-2.dll"))?;
@@ -2054,5 +2131,31 @@ mod tests {
             std::ffi::OsString::from(r"C:\apps\lumeview.exe"),
         ];
         assert!(filter_startup_paths(args2).is_empty());
+    }
+
+    #[test]
+    fn pick_ytdlp_asset_selects_windows_x64_exe() {
+        let mk = |name: &str| GhAsset {
+            name: name.to_string(),
+            browser_download_url: format!("{}://{}/{}", "https", "downloads.test", name),
+            size: 17_000_000,
+        };
+        let assets = vec![
+            mk("yt-dlp"),
+            mk("yt-dlp_x86.exe"),
+            mk("yt-dlp_win.zip"),
+            mk("yt-dlp.exe"),
+            mk("SHA2-256SUMS"),
+        ];
+        let picked = pick_ytdlp_asset(&assets).expect("should pick yt-dlp.exe");
+        assert_eq!(picked.name, "yt-dlp.exe");
+
+        let sums = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  yt-dlp_x86.exe\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  yt-dlp.exe\n";
+        assert_eq!(
+            extract_sha256_from_text(sums, Some("yt-dlp.exe")).as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
     }
 }

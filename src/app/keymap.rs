@@ -213,6 +213,7 @@ pub enum AppAction {
     // File & system
     OpenFile,
     OpenFolder,
+    OpenUrl,
     OpenWith,
     SaveAs,
     CopyImage,
@@ -271,6 +272,7 @@ impl AppAction {
         // File & system
         Self::OpenFile,
         Self::OpenFolder,
+        Self::OpenUrl,
         Self::OpenWith,
         Self::SaveAs,
         Self::CopyImage,
@@ -324,6 +326,7 @@ impl AppAction {
         match self {
             Self::OpenFile => "open_file",
             Self::OpenFolder => "open_folder",
+            Self::OpenUrl => "open_url",
             Self::OpenWith => "open_with",
             Self::SaveAs => "save_as",
             Self::CopyImage => "copy_image",
@@ -379,6 +382,7 @@ impl AppAction {
         match self {
             Self::OpenFile => tr("打开文件", "Open File"),
             Self::OpenFolder => tr("打开文件夹", "Open Folder"),
+            Self::OpenUrl => tr("打开网络视频链接", "Open Network Video URL"),
             Self::OpenWith => tr("打开方式…（系统弹窗）", "Open With… (System Dialog)"),
             Self::SaveAs => tr("另存为", "Save As"),
             Self::CopyImage => tr("复制图片", "Copy Image"),
@@ -437,6 +441,7 @@ impl AppAction {
         match self {
             Self::OpenFile
             | Self::OpenFolder
+            | Self::OpenUrl
             | Self::OpenWith
             | Self::SaveAs
             | Self::CopyImage
@@ -491,6 +496,7 @@ impl AppAction {
         match self {
             Self::OpenFile
             | Self::OpenFolder
+            | Self::OpenUrl
             | Self::OpenWith
             | Self::SaveAs
             | Self::CopyImage
@@ -542,6 +548,7 @@ impl AppAction {
         match self {
             Self::OpenFile => KeyChord::ctrl("o"),
             Self::OpenFolder => KeyChord::ctrl_shift("o"),
+            Self::OpenUrl => KeyChord::ctrl("u"),
             Self::OpenWith => KeyChord::ctrl_alt("o"),
             Self::SaveAs => KeyChord::ctrl("s"),
             Self::CopyImage => KeyChord::ctrl("c"),
