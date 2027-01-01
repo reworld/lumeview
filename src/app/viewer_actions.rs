@@ -156,7 +156,7 @@ impl LumeView {
                     if entry.kind() != crate::folder::MediaKind::Video {
                         let prio = if idx == cur { 0 } else { 1 };
                         self.cache
-                            .request_full_with_dim(&entry.path, prio, cache_gen, 1800);
+                            .request_full_with_dim(&entry.path, prio, cache_gen, 2400);
                     }
                 }
                 let t_start = cur.saturating_sub(10);
@@ -194,6 +194,7 @@ impl LumeView {
             return;
         }
         self.config.reading_mode = mode;
+        self.reader_zoom = 1.0;
         self.config.save();
         self.show_reader_menu = false;
         self.reader_prefetch_active(cx);
@@ -203,6 +204,29 @@ impl LumeView {
             String::new()
         };
         self.show_toast(format!("阅读模式: {}{dir_hint}", mode.label()), cx);
+        cx.notify();
+    }
+
+    pub fn is_reader_multi_mode(&self) -> bool {
+        !self.compare_active
+            && self.active_video.is_none()
+            && self.config.reading_mode != crate::reader_mode::ReadingMode::Single
+    }
+
+    pub fn reader_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let mut next = (self.reader_zoom * factor).clamp(0.35, 3.0);
+        if (next - 1.0).abs() < 0.03 {
+            next = 1.0;
+        }
+        self.reader_zoom = next;
+        let pct = (next * 100.0).round() as u32;
+        self.show_zoom_hud(format!("{pct}%"), cx);
+        cx.notify();
+    }
+
+    pub fn reader_reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.reader_zoom = 1.0;
+        self.show_zoom_hud("100%", cx);
         cx.notify();
     }
 
@@ -558,6 +582,17 @@ impl LumeView {
     }
 
     pub fn set_zoom_mode(&mut self, mode: ZoomMode, cx: &mut Context<Self>) {
+        if self.is_reader_multi_mode() {
+            match mode {
+                ZoomMode::ActualSize => {
+                    self.reader_zoom = 1.5;
+                    self.show_zoom_hud("150%", cx);
+                    cx.notify();
+                }
+                _ => self.reader_reset_zoom(cx),
+            }
+            return;
+        }
         self.viewport.reset_to_mode(mode);
         if matches!(
             mode,
@@ -574,6 +609,10 @@ impl LumeView {
     }
 
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        if self.is_reader_multi_mode() {
+            self.reader_zoom_by(factor, cx);
+            return;
+        }
         let Some((w, h)) = self.displayed_dims() else {
             return;
         };

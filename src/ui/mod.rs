@@ -255,7 +255,44 @@ pub fn render_root(
                         .child(if this.compare_active {
                             crate::ui_compare::render_compare_view(this, p, cx).into_any_element()
                         } else if is_reader_multi_mode {
-                            reader_view::render_reader_view(this, p, liquid_glass, cx)
+                            let left_tree_w =
+                                if enhanced && !compact_mode && this.config.show_folder_tree {
+                                    this.config.folder_tree_width
+                                } else if enhanced && !compact_mode && !this.config.show_folder_tree
+                                {
+                                    18.0
+                                } else {
+                                    0.0
+                                };
+                            let right_insp_w = if enhanced
+                                && !compact_mode
+                                && !this.compare_active
+                                && this.config.show_inspector
+                                && has_media
+                            {
+                                280.0
+                            } else {
+                                0.0
+                            };
+                            let top_chrome = (if show_chrome { 34.0 } else { 0.0 })
+                                + (if enhanced && this.config.show_toolbar {
+                                    40.0
+                                } else {
+                                    0.0
+                                });
+                            let bottom_chrome = (if show_filter_bar { 30.0 } else { 0.0 })
+                                + (if gallery_visible { 82.0 } else { 0.0 })
+                                + (if enhanced { 26.0 } else { 0.0 });
+                            let reader_w = (win_w - left_tree_w - right_insp_w).max(240.0);
+                            let reader_h = (win_h - top_chrome - bottom_chrome).max(200.0);
+                            reader_view::render_reader_view(
+                                this,
+                                reader_w,
+                                reader_h,
+                                p,
+                                liquid_glass,
+                                cx,
+                            )
                         } else if has_media {
                             render_viewport_canvas(
                                 this,

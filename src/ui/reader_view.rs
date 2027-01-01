@@ -4,29 +4,58 @@ use crate::reader_mode::{ReadingDirection, ReadingMode};
 fn mode_description(mode: ReadingMode) -> &'static str {
     match mode {
         ReadingMode::Single => "GPU 单图精细缩放与审片",
-        ReadingMode::DoublePage => "左右双页同屏，支持封面单页与宽图独占",
-        ReadingMode::VerticalFlow => "连续纵向滚动，页间保留留白与圆角",
-        ReadingMode::WebtoonSeamless => "零间距上下无缝衔接，适合条漫/长图",
+        ReadingMode::DoublePage => "左右双页同屏，支持封面单页、宽图独占与缩放",
+        ReadingMode::VerticalFlow => "分页纵向卷轴，页间留白+圆角卡片+页码标",
+        ReadingMode::WebtoonSeamless => "0 间距上下无缝拼接，去边框与页码，适合条漫",
         ReadingMode::GridOverview => "整窗缩略图画廊，点击任意项直达单页",
+    }
+}
+
+/// Fetches the best cached image for `path` along with its exact `(width, height)` in pixels.
+fn cached_image_with_dims(
+    this: &LumeView,
+    path: &std::path::Path,
+) -> Option<(Arc<RenderImage>, f32, f32)> {
+    if let Some(decoded) = this.cache.peek(path) {
+        let w = (decoded.logical_width.max(1)) as f32;
+        let h = (decoded.logical_height.max(1)) as f32;
+        return Some((Arc::clone(&decoded.render_image), w, h));
+    }
+    if let Some(thumb) = this.cache.get_thumb(path) {
+        let sz = thumb.size(0);
+        let w = (sz.width.0.max(1)) as f32;
+        let h = (sz.height.0.max(1)) as f32;
+        return Some((thumb, w, h));
+    }
+    None
+}
+
+fn scroll_wheel_dy(ev: &gpui::ScrollEvent) -> f32 {
+    match ev.delta {
+        gpui::ScrollDelta::Lines(p) => p.y,
+        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
     }
 }
 
 /// Renders the active multi-mode gallery/reading viewport (all non-`Single` modes).
 pub(super) fn render_reader_view(
     this: &LumeView,
+    canvas_w: f32,
+    canvas_h: f32,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> gpui::AnyElement {
     match this.config.reading_mode {
         ReadingMode::DoublePage => {
-            render_double_page_view(this, p, liquid_glass, cx).into_any_element()
+            render_double_page_view(this, canvas_w, canvas_h, p, liquid_glass, cx)
+                .into_any_element()
         }
         ReadingMode::VerticalFlow => {
-            render_vertical_flow_view(this, false, p, liquid_glass, cx).into_any_element()
+            render_vertical_flow_view(this, false, canvas_w, p, liquid_glass, cx).into_any_element()
         }
         ReadingMode::WebtoonSeamless => {
-            render_vertical_flow_view(this, true, p, liquid_glass, cx).into_any_element()
+            render_vertical_flow_view(this, true, canvas_w, p, liquid_glass, cx).into_any_element()
         }
         ReadingMode::GridOverview => {
             render_grid_overview_view(this, p, liquid_glass, cx).into_any_element()
@@ -37,6 +66,8 @@ pub(super) fn render_reader_view(
 
 fn render_double_page_view(
     this: &LumeView,
+    canvas_w: f32,
+    canvas_h: f32,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
@@ -45,8 +76,10 @@ fn render_double_page_view(
     let spread = this.reader_current_spread();
     let dir = this.config.reading_direction;
     let is_rtl = dir == ReadingDirection::Rtl;
+    let zoom = this.reader_zoom.clamp(0.35, 3.0);
+    let zoomed = zoom > 1.01;
+    let zoom_pct = (zoom * 100.0).round() as u32;
 
-    // Display page range label in logical ascending order (e.g. "第 2–3 页 / 42").
     let page_label = match spread.as_slice() {
         [] => format!("0 / {total}"),
         [a] => format!("第 {} 页 / {total}", a + 1),
@@ -58,59 +91,68 @@ fn render_double_page_view(
         _ => format!("第 {} 页 / {total}", this.current_index.unwrap_or(0) + 1),
     };
 
+    let single_page = spread.len() <= 1;
+    let avail_h = (canvas_h - 68.0).max(160.0);
+    let avail_w = (canvas_w - 28.0).max(200.0);
+    let slot_max_w = if single_page {
+        avail_w
+    } else {
+        (avail_w - 4.0) * 0.5
+    };
+
     let mut pages_row = div()
-        .size_full()
+        .min_w_full()
+        .min_h_full()
         .px(px(12.0))
         .pt(px(10.0))
-        .pb(px(54.0))
+        .pb(px(56.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(4.0));
 
-    let single_page = spread.len() <= 1;
-    for (slot, &idx) in spread.iter().enumerate() {
+    for &idx in &spread {
         if let Some(entry) = this.entries.get(idx) {
-            let full_img = this
-                .cache
-                .peek(&entry.path)
-                .map(|d| Arc::clone(&d.render_image));
-            let fallback_thumb = if full_img.is_none() {
-                this.cache.get_thumb(&entry.path)
-            } else {
-                None
-            };
-            let img_opt = full_img.or(fallback_thumb);
             let name = entry.name.clone();
             let is_fav = this.is_favorite(&entry.path);
-            let align_right = !single_page && slot == 0;
-            let align_left = !single_page && slot == 1;
+            let cached = cached_image_with_dims(this, &entry.path);
 
-            let mut slot_el = div()
-                .id(("reader-dp-page", idx))
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .relative()
-                .flex()
-                .items_center();
-            slot_el = if align_right {
-                slot_el.justify_end()
-            } else if align_left {
-                slot_el.justify_start()
-            } else {
-                slot_el.justify_center()
-            };
-
-            let content = if let Some(render_img) = img_opt {
-                img(render_img)
-                    .max_w_full()
-                    .max_h_full()
-                    .object_fit(ObjectFit::Contain)
+            let content = if let Some((render_img, nat_w, nat_h)) = cached {
+                let fit_scale = (slot_max_w / nat_w).min(avail_h / nat_h);
+                let draw_w = (nat_w * fit_scale * zoom).round().max(1.0);
+                let draw_h = (nat_h * fit_scale * zoom).round().max(1.0);
+                div()
+                    .id(("reader-dp-page", idx))
+                    .relative()
+                    .flex_none()
+                    .w(px(draw_w))
+                    .h(px(draw_h))
+                    .child(
+                        img(render_img)
+                            .w(px(draw_w))
+                            .h(px(draw_h))
+                            .object_fit(ObjectFit::Fill),
+                    )
+                    .when(is_fav, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .right(px(8.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0x00000088))
+                                .text_xs()
+                                .text_color(rgb(0xfbbf24))
+                                .child("★"),
+                        )
+                    })
                     .into_any_element()
             } else {
                 div()
+                    .id(("reader-dp-page", idx))
                     .w(px(260.0))
                     .h(px(360.0))
                     .rounded(px(8.0))
@@ -140,21 +182,7 @@ fn render_double_page_view(
                     .into_any_element()
             };
 
-            pages_row = pages_row.child(slot_el.child(content).when(is_fav, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(8.0))
-                        .right(px(8.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(rgba(0x00000088))
-                        .text_xs()
-                        .text_color(rgb(0xfbbf24))
-                        .child("★"),
-                )
-            }));
+            pages_row = pages_row.child(content);
         }
     }
 
@@ -167,35 +195,57 @@ fn render_double_page_view(
         .relative()
         .bg(p.canvas_bg)
         .overflow_hidden()
-        .child(pages_row)
-        // Left click zone (28% width)
+        .on_scroll(cx.listener(|t, ev: &gpui::ScrollEvent, w, cx| {
+            let dy = scroll_wheel_dy(ev);
+            if dy.abs() < 1e-4 {
+                return;
+            }
+            if ev.modifiers.control {
+                cx.stop_propagation();
+                let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                t.reader_zoom_by(factor, cx);
+            } else if t.reader_zoom <= 1.01 {
+                cx.stop_propagation();
+                let step = if dy > 0.0 { -1 } else { 1 };
+                t.navigate(step, w, cx);
+            }
+        }))
         .child(
             div()
-                .id("reader-dp-zone-left")
-                .absolute()
-                .top_0()
-                .bottom(px(52.0))
-                .left_0()
-                .w(gpui::relative(0.28))
-                .cursor_pointer()
-                .on_click(cx.listener(move |t, _, w, cx| {
-                    t.navigate(left_delta, w, cx);
-                })),
+                .id("reader-dp-scroll")
+                .size_full()
+                .overflow_scroll()
+                .child(pages_row),
         )
-        // Right click zone (28% width)
-        .child(
-            div()
-                .id("reader-dp-zone-right")
-                .absolute()
-                .top_0()
-                .bottom(px(52.0))
-                .right_0()
-                .w(gpui::relative(0.28))
-                .cursor_pointer()
-                .on_click(cx.listener(move |t, _, w, cx| {
-                    t.navigate(right_delta, w, cx);
-                })),
-        )
+        // Left & right 28% click zones only when not zoomed in (so zoomed scrolling isn't hijacked)
+        .when(!zoomed, |el| {
+            el.child(
+                div()
+                    .id("reader-dp-zone-left")
+                    .absolute()
+                    .top_0()
+                    .bottom(px(52.0))
+                    .left_0()
+                    .w(gpui::relative(0.28))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        t.navigate(left_delta, w, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("reader-dp-zone-right")
+                    .absolute()
+                    .top_0()
+                    .bottom(px(52.0))
+                    .right_0()
+                    .w(gpui::relative(0.28))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        t.navigate(right_delta, w, cx);
+                    })),
+            )
+        })
         // Bottom floating reading HUD
         .child(
             div()
@@ -248,6 +298,49 @@ fn render_double_page_view(
                         .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
                         .child(
                             div()
+                                .id("reader-dp-zout")
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    t.reader_zoom_by(1.0 / 1.2, cx);
+                                }))
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .id("reader-dp-zreset")
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_color(if zoomed { p.accent } else { p.text_muted })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    t.reader_reset_zoom(cx);
+                                }))
+                                .child(format!("{zoom_pct}%")),
+                        )
+                        .child(
+                            div()
+                                .id("reader-dp-zin")
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    t.reader_zoom_by(1.2, cx);
+                                }))
+                                .child("+"),
+                        )
+                        .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
+                        .child(
+                            div()
                                 .id("reader-dp-dir")
                                 .px(px(6.0))
                                 .py(px(2.0))
@@ -279,7 +372,7 @@ fn render_double_page_view(
                                 .child(if this.config.reader_cover_single {
                                     "封面单页 ✓"
                                 } else {
-                                    "封面双页"
+                                    "封面单页"
                                 }),
                         )
                         .child(
@@ -303,6 +396,7 @@ fn render_double_page_view(
 fn render_vertical_flow_view(
     this: &LumeView,
     seamless: bool,
+    canvas_w: f32,
     p: Palette,
     liquid_glass: bool,
     cx: &mut Context<LumeView>,
@@ -312,14 +406,23 @@ fn render_vertical_flow_view(
     let win_start = cur.saturating_sub(10);
     let win_end = (cur + 22).min(total);
     let width_pct = this.config.reader_flow_width_pct.clamp(50, 100) as f32 / 100.0;
+    let zoom = this.reader_zoom.clamp(0.35, 3.0);
+    let zoom_pct = (zoom * 100.0).round() as u32;
+
+    // Compute exact column width in pixels so every image gets an exact aspect-matched height
+    // (eliminating Taffy intrinsic-height letterboxing and ensuring 0px seamless stitching).
+    let base_col_w = (canvas_w * width_pct).clamp(200.0, 1440.0);
+    let col_w = (base_col_w * zoom)
+        .round()
+        .clamp(160.0, (canvas_w * 3.0).max(2400.0));
 
     let mut stack = div()
-        .w(gpui::relative(width_pct))
-        .max_w(px(1440.0))
+        .w(px(col_w))
+        .flex_none()
         .flex()
         .flex_col()
         .items_center()
-        .when(!seamless, |el| el.gap(px(14.0)).py(px(16.0)))
+        .when(!seamless, |el| el.gap(px(16.0)).py(px(16.0)))
         .when(seamless, |el| el.gap(px(0.0)).py(px(0.0)));
 
     if win_start > 0 {
@@ -327,9 +430,8 @@ fn render_vertical_flow_view(
         stack = stack.child(
             div()
                 .id("reader-flow-load-prev")
-                .w_full()
+                .w(px(col_w))
                 .py(px(10.0))
-                .mb(px(if seamless { 0.0 } else { 4.0 }))
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -350,26 +452,52 @@ fn render_vertical_flow_view(
 
     for idx in win_start..win_end {
         let entry = &this.entries[idx];
-        let full_img = this
-            .cache
-            .peek(&entry.path)
-            .map(|d| Arc::clone(&d.render_image));
-        let fallback_thumb = if full_img.is_none() {
-            this.cache.get_thumb(&entry.path)
-        } else {
-            None
-        };
-        let img_opt = full_img.or(fallback_thumb);
+        let cached = cached_image_with_dims(this, &entry.path);
         let is_cur = idx == cur;
         let name = entry.name.clone();
 
+        let (item_h, body) = if let Some((render_img, nat_w, nat_h)) = cached {
+            // Exact pixel-tight height from image aspect ratio => zero vertical letterboxing!
+            let draw_h = (col_w * (nat_h / nat_w.max(1.0))).round().max(1.0);
+            (
+                draw_h,
+                img(render_img)
+                    .w(px(col_w))
+                    .h(px(draw_h))
+                    .object_fit(ObjectFit::Fill)
+                    .into_any_element(),
+            )
+        } else {
+            let ph_h = (col_w * 0.65).clamp(200.0, 420.0).round();
+            (
+                ph_h,
+                div()
+                    .w(px(col_w))
+                    .h(px(ph_h))
+                    .bg(p.surface)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child(format!("第 {} 页 · 点击聚焦加载", idx + 1)),
+                    )
+                    .child(div().text_xs().text_color(p.text_dim).child(name))
+                    .into_any_element(),
+            )
+        };
+
         let mut item = div()
             .id(("reader-flow-item", idx))
-            .w_full()
+            .w(px(col_w))
+            .h(px(item_h))
+            .flex_none()
             .relative()
-            .flex()
-            .flex_col()
-            .items_center()
             .cursor_pointer()
             .on_click(cx.listener(move |t, _, w, cx| {
                 t.select_index(idx, w, cx);
@@ -382,32 +510,6 @@ fn render_vertical_flow_view(
                 .border_1()
                 .border_color(if is_cur { p.accent } else { p.border });
         }
-
-        let body = if let Some(render_img) = img_opt {
-            img(render_img)
-                .w_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .h(px(360.0))
-                .bg(p.surface)
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_muted)
-                        .child(format!("第 {} 页 · 点击聚焦加载", idx + 1)),
-                )
-                .child(div().text_xs().text_color(p.text_dim).child(name))
-                .into_any_element()
-        };
 
         stack = stack.child(item.child(body).when(!seamless, |el| {
             el.child(
@@ -432,9 +534,8 @@ fn render_vertical_flow_view(
         stack = stack.child(
             div()
                 .id("reader-flow-load-next")
-                .w_full()
+                .w(px(col_w))
                 .py(px(12.0))
-                .mt(px(if seamless { 0.0 } else { 4.0 }))
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
@@ -453,8 +554,15 @@ fn render_vertical_flow_view(
         );
     }
 
-    // Bottom breathing room for floating HUD
+    // Bottom breathing room so the last page isn't covered by the floating HUD pill
     stack = stack.child(div().h(px(56.0)));
+
+    let scroll_inner = div()
+        .min_w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(stack);
 
     div()
         .id("reader-flow-root")
@@ -462,15 +570,22 @@ fn render_vertical_flow_view(
         .relative()
         .bg(p.canvas_bg)
         .overflow_hidden()
+        .on_scroll(cx.listener(|t, ev: &gpui::ScrollEvent, _, cx| {
+            if ev.modifiers.control {
+                let dy = scroll_wheel_dy(ev);
+                if dy.abs() > 1e-4 {
+                    cx.stop_propagation();
+                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    t.reader_zoom_by(factor, cx);
+                }
+            }
+        }))
         .child(
             div()
                 .id("reader-flow-scroll")
                 .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(stack),
+                .overflow_scroll()
+                .child(scroll_inner),
         )
         .child(
             div().absolute().bottom(px(12.0)).right(px(16.0)).child(
@@ -488,17 +603,64 @@ fn render_vertical_flow_view(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(format!(
-                                "{} · 第 {}/{} 页 · {}%",
+                                "{} · 第 {}/{} 页",
                                 if seamless {
                                     "条漫无缝"
                                 } else {
                                     "连续卷轴"
                                 },
                                 cur + 1,
-                                total,
-                                this.config.reader_flow_width_pct
+                                total
                             )),
                     )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
+                    .child(
+                        div()
+                            .id("reader-flow-zout")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.reader_zoom_by(1.0 / 1.2, cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .id("reader-flow-zreset")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .text_color(if (zoom - 1.0).abs() > 0.02 {
+                                p.accent
+                            } else {
+                                p.text_muted
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.reader_reset_zoom(cx);
+                            }))
+                            .child(format!("{zoom_pct}%")),
+                    )
+                    .child(
+                        div()
+                            .id("reader-flow-zin")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.reader_zoom_by(1.2, cx);
+                            }))
+                            .child("+"),
+                    )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
                     .child(
                         div()
                             .id("reader-flow-toggle-seamless")
@@ -546,6 +708,9 @@ fn render_grid_overview_view(
     let cur = this.current_index.unwrap_or(0).min(total.saturating_sub(1));
     let win_start = cur.saturating_sub(48);
     let win_end = (cur + 96).min(total);
+    let zoom = this.reader_zoom.clamp(0.6, 2.0);
+    let card_w = (176.0 * zoom).round();
+    let thumb_h = (126.0 * zoom).round();
 
     let mut grid = div()
         .w_full()
@@ -600,7 +765,7 @@ fn render_grid_overview_view(
 
         let card = div()
             .id(("reader-grid-card", idx))
-            .w(px(176.0))
+            .w(px(card_w))
             .rounded(px(8.0))
             .bg(p.surface)
             .border_2()
@@ -617,7 +782,7 @@ fn render_grid_overview_view(
             .child(
                 div()
                     .w_full()
-                    .h(px(126.0))
+                    .h(px(thumb_h))
                     .relative()
                     .bg(p.canvas_bg)
                     .flex()
@@ -732,6 +897,16 @@ fn render_grid_overview_view(
         .relative()
         .bg(p.canvas_bg)
         .overflow_hidden()
+        .on_scroll(cx.listener(|t, ev: &gpui::ScrollEvent, _, cx| {
+            if ev.modifiers.control {
+                let dy = scroll_wheel_dy(ev);
+                if dy.abs() > 1e-4 {
+                    cx.stop_propagation();
+                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    t.reader_zoom_by(factor, cx);
+                }
+            }
+        }))
         .child(
             div()
                 .id("reader-grid-scroll")
@@ -1014,7 +1189,7 @@ pub(super) fn render_reader_mode_menu(
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child("卷轴 / 条漫显示宽度"),
+                                .child("卷轴 / 条漫显示宽度（Ctrl+滚轮 / +- 可缩放）"),
                         )
                         .child(width_row),
                 ),
