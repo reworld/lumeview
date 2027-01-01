@@ -338,6 +338,9 @@ pub struct LumeView {
     /// Toggleable mass-friendly diagnostic overlays (default all OFF; non-destructive).
     pub diag: crate::color::DiagOptions,
     pub diag_override: Option<(Arc<RenderImage>, u32, u32)>,
+    pub diag_gen: u64,
+    /// Cached downscaled BGRA proxy (`(src_ptr, w, h, bytes)`) for instant interactive slider grading.
+    pub grading_proxy_cache: Option<(usize, u32, u32, Arc<Vec<u8>>)>,
     /// Active 3D LUT filter (`.cube`, Hald CLUT PNG, or built-in preset; non-destructive).
     pub active_lut: Option<Arc<crate::lut::Lut3D>>,
     pub custom_luts: Vec<Arc<crate::lut::Lut3D>>,
@@ -590,6 +593,8 @@ impl LumeView {
             transform: ViewTransform::default(),
             diag: crate::color::DiagOptions::default(),
             diag_override: None,
+            diag_gen: 0,
+            grading_proxy_cache: None,
             active_lut: None,
             custom_luts: Vec::new(),
             lut_enabled: true,

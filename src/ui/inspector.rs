@@ -597,6 +597,117 @@ pub(super) fn render_inspector(
                     })
                 }),
         )
+        .when(is_lut_tab && !is_video && entry.is_some(), |el| {
+            let is_true_raw = entry.is_some_and(|e| crate::folder::is_supported_raw(&e.path))
+                && this
+                    .active_image
+                    .as_ref()
+                    .is_some_and(|d| !d.meta.raw_is_preview);
+            let export_hint = if is_true_raw && lut_live {
+                tr(
+                    "全分辨率 RAW + 调色导出 · Ctrl+S",
+                    "Full-res RAW + Grade · Ctrl+S",
+                )
+            } else if is_true_raw {
+                tr("全分辨率 RAW 导出 · Ctrl+S", "Full-res RAW Export · Ctrl+S")
+            } else if lut_live {
+                tr(
+                    "应用当前调色与 LUT 导出 · Ctrl+S",
+                    "Export with Grading & LUT · Ctrl+S",
+                )
+            } else {
+                tr("导出副本（不覆盖原图）· Ctrl+S", "Export Copy · Ctrl+S")
+            };
+            el.child(
+                div()
+                    .flex_none()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(p.glass_border_outer)
+                    .bg(p.panel_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_dim)
+                                    .child(export_hint),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("insp-sticky-export-jpg")
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(p.accent)
+                                    .hover(|s| {
+                                        s.bg(Rgba {
+                                            r: (p.accent.r * 1.08).min(1.0),
+                                            g: (p.accent.g * 1.08).min(1.0),
+                                            b: (p.accent.b * 1.08).min(1.0),
+                                            a: 1.0,
+                                        })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Rgba {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 1.0,
+                                    })
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.save_as_dialog_with_ext("jpg", w, cx);
+                                    }))
+                                    .child(tr("导出 JPG…", "Export JPG…")),
+                            )
+                            .child(
+                                div()
+                                    .id("insp-sticky-export-png")
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .rounded(px(7.0))
+                                    .bg(p.glass_control)
+                                    .border_1()
+                                    .border_color(p.glass_border_outer)
+                                    .hover(|s| s.bg(p.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.save_as_dialog_with_ext("png", w, cx);
+                                    }))
+                                    .child(tr("导出 PNG…", "Export PNG…")),
+                            ),
+                    ),
+            )
+        })
 }
 
 fn render_histogram_section(

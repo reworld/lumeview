@@ -879,7 +879,16 @@ impl LumeView {
         }
     }
 
-    pub fn save_as_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_as_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as_dialog_with_ext("png", window, cx);
+    }
+
+    pub fn save_as_dialog_with_ext(
+        &mut self,
+        default_ext: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Export from the clean base image (never baking diagnostic overlays or split-line into disk copies).
         let base_img = if let Some((ov, _, _)) = &self.transformed_override {
             Some(ov.clone())
@@ -927,14 +936,16 @@ impl LumeView {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".to_string());
+        let ext = default_ext.trim_start_matches('.');
+        let ext = if ext.is_empty() { "png" } else { ext };
         let suggested = if let Some(lut) = &active_lut {
-            format!("{stem}_lut_{}.png", lut.export_slug())
+            format!("{stem}_lut_{}.{ext}", lut.export_slug())
         } else if active_grading.is_some() {
-            format!("{stem}_graded.png")
+            format!("{stem}_graded.{ext}")
         } else if self.transform.is_identity() {
-            format!("{stem}_export.png")
+            format!("{stem}_export.{ext}")
         } else {
-            format!("{stem}_edited.png")
+            format!("{stem}_edited.{ext}")
         };
         let frame_idx = self.current_frame;
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));

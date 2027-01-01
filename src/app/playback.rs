@@ -62,6 +62,8 @@ impl LumeView {
         if let Some((ov, _, _)) = self.transformed_override.take() {
             cx.drop_image(ov, Some(window));
         }
+        self.diag_gen = self.diag_gen.wrapping_add(1);
+        self.grading_proxy_cache = None;
         if let Some((dov, _, _)) = self.diag_override.take() {
             cx.drop_image(dov, Some(window));
         }

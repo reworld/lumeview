@@ -1532,6 +1532,105 @@ fn sample_curve_lut(lut: &[f32; 256], v: f32) -> f32 {
 ///
 /// Order: Basic Light/Color -> Tone Curve -> 3D LUT -> Luminance Unsharp Mask.
 /// When `split_x` is `Some(0.5)`, pixels left of the split stay untouched for live A/B comparison.
+/// Returns the optimal worker count for CPU-bound pixel loops, avoiding thread-spawn
+/// overhead on tiny images/thumbnails while scaling across cores on high-res photos & RAW.
+fn grading_thread_count(total_pixels: usize) -> usize {
+    if total_pixels < 65_536 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 12)
+}
+
+/// Fast multi-threaded bilinear downsampler for interactive grading previews (`<= max_edge`).
+/// Returns `None` when the image is already within `max_edge` or invalid.
+pub fn downsample_bgra_fast(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let w = width as usize;
+    let h = height as usize;
+    let max_e = max_edge as usize;
+    if w == 0 || h == 0 || max_e == 0 || w.max(h) <= max_e {
+        return None;
+    }
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
+    }
+
+    let scale = max_e as f32 / w.max(h) as f32;
+    let dw = ((w as f32 * scale).round() as usize).max(1);
+    let dh = ((h as f32 * scale).round() as usize).max(1);
+    let mut dst = vec![0u8; dw.checked_mul(dh)?.checked_mul(4)?];
+
+    let x_ratio = if dw > 1 {
+        (w - 1) as f32 / (dw - 1) as f32
+    } else {
+        0.0
+    };
+    let y_ratio = if dh > 1 {
+        (h - 1) as f32 / (dh - 1) as f32
+    } else {
+        0.0
+    };
+
+    let threads = grading_thread_count(dw * dh);
+    let dst_row_bytes = dw * 4;
+    let band_rows = dh.div_ceil(threads).max(1);
+
+    std::thread::scope(|scope| {
+        for (band_idx, band) in dst.chunks_mut(band_rows * dst_row_bytes).enumerate() {
+            let y_start = band_idx * band_rows;
+            scope.spawn(move || {
+                for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
+                    let dy = y_start + local_y;
+                    let sy = dy as f32 * y_ratio;
+                    let y0 = (sy as usize).min(h - 1);
+                    let y1 = (y0 + 1).min(h - 1);
+                    let fy = sy - y0 as f32;
+                    let iy = 1.0 - fy;
+                    let row0 = y0 * w;
+                    let row1 = y1 * w;
+
+                    for dx in 0..dw {
+                        let sx = dx as f32 * x_ratio;
+                        let x0 = (sx as usize).min(w - 1);
+                        let x1 = (x0 + 1).min(w - 1);
+                        let fx = sx - x0 as f32;
+                        let ix = 1.0 - fx;
+
+                        let w00 = ix * iy;
+                        let w10 = fx * iy;
+                        let w01 = ix * fy;
+                        let w11 = fx * fy;
+
+                        let p00 = (row0 + x0) * 4;
+                        let p10 = (row0 + x1) * 4;
+                        let p01 = (row1 + x0) * 4;
+                        let p11 = (row1 + x1) * 4;
+                        let dp = dx * 4;
+
+                        for c in 0..4 {
+                            let v = bgra[p00 + c] as f32 * w00
+                                + bgra[p10 + c] as f32 * w10
+                                + bgra[p01 + c] as f32 * w01
+                                + bgra[p11 + c] as f32 * w11;
+                            dst_row[dp + c] = (v + 0.5) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    Some((dw as u32, dh as u32, dst))
+}
+
 pub fn apply_grading_and_lut_to_bgra_copy(
     bgra: &[u8],
     width: u32,
@@ -1687,20 +1786,46 @@ pub fn apply_grading_and_lut_to_bgra_copy(
         px[0] = (b * 255.0 + 0.5) as u8;
     };
 
+    let threads = grading_thread_count(w * h);
+    let row_bytes = w * 4;
+
     if has_basic || has_curve || lut_active.is_some() {
-        if start_col == 0 {
-            for px in out.as_chunks_mut::<4>().0 {
-                process_pixel(px);
-            }
-        } else {
-            let row_bytes = w * 4;
-            for row in out.chunks_exact_mut(row_bytes) {
-                if let Some(after) = row.get_mut(start_col * 4..) {
-                    for px in after.as_chunks_mut::<4>().0 {
-                        process_pixel(px);
+        if threads <= 1 {
+            if start_col == 0 {
+                for px in out.as_chunks_mut::<4>().0 {
+                    process_pixel(px);
+                }
+            } else {
+                for row in out.chunks_exact_mut(row_bytes) {
+                    if let Some(after) = row.get_mut(start_col * 4..) {
+                        for px in after.as_chunks_mut::<4>().0 {
+                            process_pixel(px);
+                        }
                     }
                 }
             }
+        } else {
+            let band_rows = h.div_ceil(threads).max(1);
+            let process_ref = &process_pixel;
+            std::thread::scope(|scope| {
+                for band in out.chunks_mut(band_rows * row_bytes) {
+                    scope.spawn(move || {
+                        if start_col == 0 {
+                            for px in band.as_chunks_mut::<4>().0 {
+                                process_ref(px);
+                            }
+                        } else {
+                            for row in band.chunks_exact_mut(row_bytes) {
+                                if let Some(after) = row.get_mut(start_col * 4..) {
+                                    for px in after.as_chunks_mut::<4>().0 {
+                                        process_ref(px);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -1708,34 +1833,96 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     if has_sharp && w >= 3 && h >= 3 {
         let amount = (grading.sharpness as f32 / 100.0) * 1.4;
         let mut luma = vec![0.0f32; w * h];
-        for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
-            luma[i] = 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+        if threads <= 1 {
+            for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
+                luma[i] = 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+            }
+        } else {
+            let band_rows = h.div_ceil(threads).max(1);
+            std::thread::scope(|scope| {
+                for (px_band, luma_band) in out
+                    .chunks(band_rows * row_bytes)
+                    .zip(luma.chunks_mut(band_rows * w))
+                {
+                    scope.spawn(move || {
+                        for (dst, px) in luma_band.iter_mut().zip(px_band.as_chunks::<4>().0) {
+                            *dst = 0.2126 * px[2] as f32
+                                + 0.7152 * px[1] as f32
+                                + 0.0722 * px[0] as f32;
+                        }
+                    });
+                }
+            });
         }
+
         let x_start = start_col.max(1);
         let x_end = w - 1;
-        for y in 1..(h - 1) {
-            let row_off = y * w;
-            for x in x_start..x_end {
-                let idx = row_off + x;
-                // 3x3 Gaussian-like kernel [1,2,1; 2,4,2; 1,2,1] / 16
-                let blur = (luma[idx - w - 1]
-                    + 2.0 * luma[idx - w]
-                    + luma[idx - w + 1]
-                    + 2.0 * luma[idx - 1]
-                    + 4.0 * luma[idx]
-                    + 2.0 * luma[idx + 1]
-                    + luma[idx + w - 1]
-                    + 2.0 * luma[idx + w]
-                    + luma[idx + w + 1])
-                    * (1.0 / 16.0);
-                let delta = (luma[idx] - blur) * amount;
-                if delta.abs() > 0.25 {
-                    let p_off = idx * 4;
-                    out[p_off] = (out[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
-                    out[p_off + 1] = (out[p_off + 1] as f32 + delta).clamp(0.0, 255.0) as u8;
-                    out[p_off + 2] = (out[p_off + 2] as f32 + delta).clamp(0.0, 255.0) as u8;
+        let luma_ref: &[f32] = &luma;
+        let inner_rows = h - 2;
+        if threads <= 1 || inner_rows < threads {
+            for y in 1..(h - 1) {
+                let row_off = y * w;
+                for x in x_start..x_end {
+                    let idx = row_off + x;
+                    // 3x3 Gaussian-like kernel [1,2,1; 2,4,2; 1,2,1] / 16
+                    let blur = (luma_ref[idx - w - 1]
+                        + 2.0 * luma_ref[idx - w]
+                        + luma_ref[idx - w + 1]
+                        + 2.0 * luma_ref[idx - 1]
+                        + 4.0 * luma_ref[idx]
+                        + 2.0 * luma_ref[idx + 1]
+                        + luma_ref[idx + w - 1]
+                        + 2.0 * luma_ref[idx + w]
+                        + luma_ref[idx + w + 1])
+                        * (1.0 / 16.0);
+                    let delta = (luma_ref[idx] - blur) * amount;
+                    if delta.abs() > 0.25 {
+                        let p_off = idx * 4;
+                        out[p_off] = (out[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
+                        out[p_off + 1] = (out[p_off + 1] as f32 + delta).clamp(0.0, 255.0) as u8;
+                        out[p_off + 2] = (out[p_off + 2] as f32 + delta).clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
+        } else {
+            let band_rows = inner_rows.div_ceil(threads).max(1);
+            let inner_slice = &mut out[row_bytes..(h - 1) * row_bytes];
+            std::thread::scope(|scope| {
+                for (band_idx, band) in inner_slice.chunks_mut(band_rows * row_bytes).enumerate() {
+                    let y_base = 1 + band_idx * band_rows;
+                    scope.spawn(move || {
+                        for (local_y, row_slice) in band.chunks_exact_mut(row_bytes).enumerate() {
+                            let y = y_base + local_y;
+                            let row_off = y * w;
+                            for x in x_start..x_end {
+                                let idx = row_off + x;
+                                let blur = (luma_ref[idx - w - 1]
+                                    + 2.0 * luma_ref[idx - w]
+                                    + luma_ref[idx - w + 1]
+                                    + 2.0 * luma_ref[idx - 1]
+                                    + 4.0 * luma_ref[idx]
+                                    + 2.0 * luma_ref[idx + 1]
+                                    + luma_ref[idx + w - 1]
+                                    + 2.0 * luma_ref[idx + w]
+                                    + luma_ref[idx + w + 1])
+                                    * (1.0 / 16.0);
+                                let delta = (luma_ref[idx] - blur) * amount;
+                                if delta.abs() > 0.25 {
+                                    let p_off = x * 4;
+                                    row_slice[p_off] =
+                                        (row_slice[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
+                                    row_slice[p_off + 1] = (row_slice[p_off + 1] as f32 + delta)
+                                        .clamp(0.0, 255.0)
+                                        as u8;
+                                    row_slice[p_off + 2] = (row_slice[p_off + 2] as f32 + delta)
+                                        .clamp(0.0, 255.0)
+                                        as u8;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -2087,22 +2274,25 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
 
     let inv_w = 1.0 / (w.saturating_sub(1)).max(1) as f32;
     let inv_h = 1.0 / (h.saturating_sub(1)).max(1) as f32;
+    let row_bytes = w * 4;
+    let threads = grading_thread_count(w * h);
+    let band_rows = h.div_ceil(threads).max(1);
+    let sample_ref = &sample_smooth;
 
-    if dehaze > 0 {
-        let strength = (dehaze as f32 / 50.0).clamp(0.0, 1.0);
-        let omega = 0.78 * strength;
-        for y in 0..h {
-            let v = y as f32 * inv_h;
-            let row_off = y * w;
+    let process_row = |y: usize, row_slice: &mut [u8]| {
+        let v = y as f32 * inv_h;
+        if dehaze > 0 {
+            let strength = (dehaze as f32 / 50.0).clamp(0.0, 1.0);
+            let omega = 0.78 * strength;
             for x in start_col..w {
                 let u = x as f32 * inv_w;
-                let d = sample_smooth(u, v);
+                let d = sample_ref(u, v);
                 let t = (1.0 - omega * d).clamp(0.28, 1.0);
                 let inv_t = 1.0 / t;
-                let p = (row_off + x) * 4;
-                let r0 = b2f[out[p + 2] as usize];
-                let g0 = b2f[out[p + 1] as usize];
-                let b0 = b2f[out[p] as usize];
+                let p = x * 4;
+                let r0 = b2f[row_slice[p + 2] as usize];
+                let g0 = b2f[row_slice[p + 1] as usize];
+                let b0 = b2f[row_slice[p] as usize];
                 let mut r = ((r0 - air_r) * inv_t + air_r).clamp(0.0, 1.0);
                 let mut g = ((g0 - air_g) * inv_t + air_g).clamp(0.0, 1.0);
                 let mut b = ((b0 - air_b) * inv_t + air_b).clamp(0.0, 1.0);
@@ -2114,32 +2304,46 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
                     g += (g0 - g) * blend;
                     b += (b0 - b) * blend;
                 }
-                out[p + 2] = (r * 255.0 + 0.5) as u8;
-                out[p + 1] = (g * 255.0 + 0.5) as u8;
-                out[p] = (b * 255.0 + 0.5) as u8;
+                row_slice[p + 2] = (r * 255.0 + 0.5) as u8;
+                row_slice[p + 1] = (g * 255.0 + 0.5) as u8;
+                row_slice[p] = (b * 255.0 + 0.5) as u8;
             }
-        }
-    } else {
-        let strength = ((-dehaze) as f32 / 50.0).clamp(0.0, 1.0);
-        for y in 0..h {
-            let v = y as f32 * inv_h;
-            let row_off = y * w;
+        } else {
+            let strength = ((-dehaze) as f32 / 50.0).clamp(0.0, 1.0);
             for x in start_col..w {
                 let u = x as f32 * inv_w;
-                let d = sample_smooth(u, v);
+                let d = sample_ref(u, v);
                 let alpha = (strength * 0.45 * (0.55 + 0.45 * d)).clamp(0.0, 0.55);
-                let p = (row_off + x) * 4;
-                let r0 = b2f[out[p + 2] as usize];
-                let g0 = b2f[out[p + 1] as usize];
-                let b0 = b2f[out[p] as usize];
+                let p = x * 4;
+                let r0 = b2f[row_slice[p + 2] as usize];
+                let g0 = b2f[row_slice[p + 1] as usize];
+                let b0 = b2f[row_slice[p] as usize];
                 let r = (r0 + (air_r - r0) * alpha).clamp(0.0, 1.0);
                 let g = (g0 + (air_g - g0) * alpha).clamp(0.0, 1.0);
                 let b = (b0 + (air_b - b0) * alpha).clamp(0.0, 1.0);
-                out[p + 2] = (r * 255.0 + 0.5) as u8;
-                out[p + 1] = (g * 255.0 + 0.5) as u8;
-                out[p] = (b * 255.0 + 0.5) as u8;
+                row_slice[p + 2] = (r * 255.0 + 0.5) as u8;
+                row_slice[p + 1] = (g * 255.0 + 0.5) as u8;
+                row_slice[p] = (b * 255.0 + 0.5) as u8;
             }
         }
+    };
+
+    if threads <= 1 {
+        for (y, row_slice) in out.chunks_exact_mut(row_bytes).enumerate() {
+            process_row(y, row_slice);
+        }
+    } else {
+        let row_fn = &process_row;
+        std::thread::scope(|scope| {
+            for (band_idx, band) in out.chunks_mut(band_rows * row_bytes).enumerate() {
+                let y_base = band_idx * band_rows;
+                scope.spawn(move || {
+                    for (local_y, row_slice) in band.chunks_exact_mut(row_bytes).enumerate() {
+                        row_fn(y_base + local_y, row_slice);
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -2528,5 +2732,50 @@ mod tests {
             (r - b).abs() <= 4 && (gr - r).abs() <= 4,
             "expected neutralized gray, got RGB=({r}, {gr}, {b})"
         );
+    }
+
+    #[test]
+    fn downsample_bgra_fast_preserves_aspect_and_uniform_color() {
+        // 400x200 uniform teal BGRA image -> max_edge 100 => 100x50
+        let src = [180u8, 140, 60, 255].repeat(400 * 200);
+        assert!(downsample_bgra_fast(&src, 400, 200, 400).is_none());
+        let (dw, dh, out) = downsample_bgra_fast(&src, 400, 200, 100).expect("downsampled");
+        assert_eq!((dw, dh), (100, 50));
+        assert_eq!(out.len(), 100 * 50 * 4);
+        assert_eq!(&out[0..4], &[180, 140, 60, 255]);
+        let last = (100 * 50 - 1) * 4;
+        assert_eq!(&out[last..last + 4], &[180, 140, 60, 255]);
+    }
+
+    #[test]
+    fn multithreaded_grading_pipeline_runs_cleanly_on_large_buffer() {
+        // 300x300 = 90,000 pixels (>= 65,536 threshold -> exercises multi-threaded row bands)
+        let w = 300u32;
+        let h = 300u32;
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x + y) % 200 + 30) as u8;
+                src.extend_from_slice(&[v, v.saturating_add(10), v.saturating_sub(10), 255]);
+            }
+        }
+        let g = ColorGrading {
+            exposure: 0.3,
+            contrast: 15,
+            highlights: -10,
+            shadows: 12,
+            temperature: 8,
+            tint: -4,
+            vibrance: 10,
+            saturation: 5,
+            dehaze: 18,
+            sharpness: 30,
+            curve: [0, -4, 0, 6, 0],
+        };
+        let lut = LutPreset::FujiClassicChrome.build();
+        let out = apply_grading_and_lut_to_bgra_copy(&src, w, h, &g, Some(&lut), 0.75, None)
+            .expect("multithreaded grading");
+        assert_eq!(out.len(), src.len());
+        assert_ne!(out, src);
     }
 }

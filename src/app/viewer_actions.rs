@@ -621,14 +621,17 @@ impl LumeView {
     }
 
     pub fn rebuild_diag_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((old, _, _)) = self.diag_override.take() {
-            cx.drop_image(old, Some(window));
-        }
+        self.diag_gen = self.diag_gen.wrapping_add(1);
+        let diag_gen = self.diag_gen;
+
         let grade_or_lut_active = self.is_grading_or_lut_active();
         if !self.is_single_pro_mode()
             || (!self.diag.is_any() && !grade_or_lut_active)
             || self.is_active_video()
         {
+            if let Some((old, _, _)) = self.diag_override.take() {
+                cx.drop_image(old, Some(window));
+            }
             return;
         }
         let (src_img, w, h) = if let Some((ov, w, h)) = &self.transformed_override {
@@ -636,37 +639,136 @@ impl LumeView {
         } else if let Some(d) = &self.active_image {
             (d.render_image.clone(), d.width, d.height)
         } else {
+            if let Some((old, _, _)) = self.diag_override.take() {
+                cx.drop_image(old, Some(window));
+            }
             return;
         };
         let Some(bytes) = src_img.as_bytes(0) else {
             return;
         };
-        let lut_buf = if grade_or_lut_active {
-            let split = self.lut_split_compare.then_some(0.5);
-            crate::lut::apply_grading_and_lut_to_bgra_copy(
-                bytes,
-                w,
-                h,
-                &self.color_grading,
-                self.active_lut.as_deref(),
-                self.lut_strength,
-                split,
-            )
-        } else {
-            None
-        };
-        if self.diag.is_any() {
-            let input = lut_buf.as_deref().unwrap_or(bytes);
-            if let Some(ov) = crate::color::render_diagnostic_frame(input, w, h, self.diag) {
-                self.diag_override = Some((ov, w, h));
+
+        const INTERACTIVE_PROXY_MAX_EDGE: u32 = 1600;
+        let split = self.lut_split_compare.then_some(0.5);
+        let grading = self.color_grading;
+        let active_lut = self.active_lut.clone();
+        let lut_strength = self.lut_strength;
+        let diag = self.diag;
+
+        let render_grade_buf = |buf: &[u8], bw: u32, bh: u32| -> Option<Arc<RenderImage>> {
+            let lut_buf = if grade_or_lut_active {
+                crate::lut::apply_grading_and_lut_to_bgra_copy(
+                    buf,
+                    bw,
+                    bh,
+                    &grading,
+                    active_lut.as_deref(),
+                    lut_strength,
+                    split,
+                )
+            } else {
+                None
+            };
+            if diag.is_any() {
+                let input = lut_buf.as_deref().unwrap_or(buf);
+                crate::color::render_diagnostic_frame(input, bw, bh, diag)
+            } else if let Some(out) = lut_buf
+                && let Some(img) = image::RgbaImage::from_raw(bw, bh, out)
+            {
+                Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(img)
+                ])))
+            } else {
+                None
             }
-        } else if let Some(out) = lut_buf
-            && let Some(img) = image::RgbaImage::from_raw(w, h, out)
-        {
-            let ov = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-                img
-            )]));
-            self.diag_override = Some((ov, w, h));
+        };
+
+        if w.max(h) > INTERACTIVE_PROXY_MAX_EDGE {
+            // Stage 1: instant (<4ms) interactive preview using cached <=1600px proxy
+            let src_ptr = Arc::as_ptr(&src_img) as usize;
+            let need_rebuild_proxy = !matches!(
+                self.grading_proxy_cache,
+                Some((ptr, _, _, _)) if ptr == src_ptr
+            );
+            if need_rebuild_proxy {
+                self.grading_proxy_cache =
+                    crate::lut::downsample_bgra_fast(bytes, w, h, INTERACTIVE_PROXY_MAX_EDGE)
+                        .map(|(pw, ph, pbytes)| (src_ptr, pw, ph, Arc::new(pbytes)));
+            }
+            if let Some((_, pw, ph, pbytes)) = &self.grading_proxy_cache
+                && let Some(ov) = render_grade_buf(pbytes.as_slice(), *pw, *ph)
+                && let Some((old, _, _)) = self.diag_override.replace((ov, w, h))
+            {
+                cx.drop_image(old, Some(window));
+            }
+
+            // Stage 2: debounced async full-resolution refinement on background threads
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+                let still_current = this
+                    .read_with(cx, |this, _| this.diag_gen == diag_gen)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+                let full_ov = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let full_bytes = src_img.as_bytes(0)?;
+                        let lut_buf = if grade_or_lut_active {
+                            crate::lut::apply_grading_and_lut_to_bgra_copy(
+                                full_bytes,
+                                w,
+                                h,
+                                &grading,
+                                active_lut.as_deref(),
+                                lut_strength,
+                                split,
+                            )
+                        } else {
+                            None
+                        };
+                        if diag.is_any() {
+                            let input = lut_buf.as_deref().unwrap_or(full_bytes);
+                            crate::color::render_diagnostic_frame(input, w, h, diag)
+                        } else if let Some(out) = lut_buf
+                            && let Some(img) = image::RgbaImage::from_raw(w, h, out)
+                        {
+                            Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                                image::Frame::new(img)
+                            ])))
+                        } else {
+                            None
+                        }
+                    })
+                    .await;
+
+                if let Some(ov) = full_ov {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.diag_gen != diag_gen {
+                            cx.drop_image(ov, Some(window));
+                            return;
+                        }
+                        if let Some((old, _, _)) = this.diag_override.replace((ov, w, h)) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        // Small/medium images (<=1600px): grade directly at full resolution
+        if let Some(ov) = render_grade_buf(bytes, w, h) {
+            if let Some((old, _, _)) = self.diag_override.replace((ov, w, h)) {
+                cx.drop_image(old, Some(window));
+            }
+        } else if let Some((old, _, _)) = self.diag_override.take() {
+            cx.drop_image(old, Some(window));
         }
     }
 
