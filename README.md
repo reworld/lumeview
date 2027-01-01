@@ -5,7 +5,7 @@
 <h1 align="center">LumeView</h1>
 
 <p align="center">
-  <strong>极速、超轻量、原生 GPU 加速的 Windows 图片 / 相机 RAW / 漫画条漫 / HDR 视频浏览器与摄影选片工具</strong>
+  <strong>极速、超轻量、原生 GPU 加速的 Windows 图片 / 相机真 RAW / 3D LUT 调色 / 漫画条漫 / HDR 视频浏览器与摄影选片工具</strong>
 </p>
 
 <p align="center">
@@ -38,7 +38,7 @@
 
 | 单文件绿色便携 | 原生 GPU 渲染 | 零依赖零打扰 | 全场景覆盖 |
 | :--- | :--- | :--- | :--- |
-| 约 **17.8 MiB**（CI 设 **19 MiB** 体积红线） | Direct3D 11 硬件管线，缩放拖动 `< 0.5 ms` | 零 Electron / WebView2 / .NET，启动零联网、零常驻 | 摄影选片、RAW 预览、双页/条漫阅读、多图对比、HDR 视频 |
+| 约 **15.6 MiB**（CI 设 **19 MiB** 体积红线） | Direct3D 11 硬件管线，缩放拖动 `< 0.5 ms` | 零 Electron / WebView2 / .NET，启动零联网、零常驻 | 摄影选片、真 RAW 解码、3D LUT 与基础调色、条漫阅读、HDR 视频 |
 
 ---
 
@@ -76,7 +76,7 @@
 
 ## 📥 下载与快速上手
 
-1. 前往 [**GitHub Releases**](https://github.com/reworld/lumeview/releases/latest) 下载 `lumeview-vX.Y.Z-windows-x64.zip`（另在 `packaging/` 目录提供 **Scoop** 与 **WinGet** 便携安装清单）。
+1. 前往 [**GitHub Releases**](https://github.com/reworld/lumeview/releases/latest) 下载 `lumeview-windows-x64.zip`（另在 `packaging/` 目录提供 **Scoop** 与 **WinGet** 便携安装清单）。
 2. 解压后直接运行 `lumeview.exe` 即可看图、阅读漫画/条漫与浏览相机 RAW（支持拖入文件/文件夹或直接命令行传参）。
 3. **可选增强**（均在软件右上角 **「设置」** 内一键完成）：
    - **默认看图软件与右键菜单**：「设置 → 文件关联」一键开启资源管理器右键菜单与三档格式预设（`极速核心 / 常用精简 / 全量`，纯当前用户 `HKCU` 无需管理员权限；支持 `--register` / `--unregister`）。
@@ -89,9 +89,15 @@
 
 ### ⚡ 极简 / 专业双模式与毫秒冷启动
 - **极简优先冷启动**：双击图片启动默认进入极简模式，隐藏全部面板并跳过后台批量缩略图扫描；底部迷你悬浮控制胶囊自动隐藏实现零遮挡，鼠标移至底缘即时浮现。按 `E` 一键切换专业模式。
-- **相机 JPEG & RAW 秒开与渐进式解码**：128 KB 前缀直提 EXIF 缩略图、纯 Rust `File + Seek` 切片提取相机 RAW 机内高质量预览、单遍融合 `RGB8→BGRA8` 转换；大图优先屏幕分辨率秒开，后台无感升级原图分辨率，主图独占高速解码通道。
+- **相机 JPEG & 真 RAW 双模式解码**：默认通过纯 Rust `File + Seek` 切片直提相机 RAW 机内高质量预览实现毫秒秒开；需要调色或全分辨率出片时，一键 **「还原真 RAW」** 即可按需启用内置纯 Rust `flashraw` 传感器解拜耳（`EdgeAware` 边缘感知 + 色度降噪 + 轻量亮度锐化），缩放与复制不回退预览，导出直出传感器原生分辨率。
 - **ICC 色彩管理与非破坏性画质预警**：内置 `moxcms` 自动将 Display P3 / Adobe RGB 等广色域 ICC 转换至 sRGB；单页信息面板直方图下方提供 **曝光预警（红过曝 / 蓝死黑）**、**对焦峰值（绿合焦边）** 与 **暗部临时提亮**（仅预览，不改原图）。
 - **实时目录监听与双层缓存**：基于 Windows 原生 `ReadDirectoryChangesW` 异步 I/O（空闲 0% CPU）自动监听新图写入；配合 QOI 有界持久化磁盘缩略图缓存与可调上限的 LRU 显存缓存（默认 512 MB）。
+
+### 🎨 非破坏性 3D LUT、基础调色与一键校色
+- **独立 3D LUT 调色侧栏**：原生支持 `.cube` 与 Hald CLUT（PNG），内置 **27 款分类预设**（品牌胶片、电影色调、人像、黑白等），支持自定义 LUT 导入管理；视频播放时支持通过 `libmpv` 实时挂载 3D LUT。
+- **可量化基础调色、去雾与 5 段单调曲线**：内置曝光、对比度、高光、阴影、**暗通道去雾（Dehaze，正值去雾 / 负值柔雾）**、色温、色调、自然饱和度、饱和度、亮度锐化与 Fritsch-Carlson 5 段单调色调曲线（含实时曲线图与 5 套预设）。全部滑块支持直接拖动、色温/色调彩色轨道提示与双击单项归零。
+- **一键自动调色 & 白平衡吸管**：提供 **一键自动调色**（自动均衡曝光、白平衡、对比与黑白场，与 3D LUT 互斥防叠色冲突）、**自动白平衡**（中性加权 + Shades-of-Gray 融合估计）与 **点击白平衡吸管**（点击画面中性白/灰点采样 5×5 干净原图均值反算精准色温色调，可与 3D LUT 叠用）。
+- **无损管线与即时对比**：严格按 `去雾 → 基础调色 → 色调曲线 → 3D LUT → 亮度锐化` 串联渲染；支持 **`\` 键瞬间切换原图/调色后**、**50/50 分屏对比**，以及全分辨率 / 真 RAW 安全副本导出（绝不覆盖原文件）。
 
 ### 📚 多模式画廊与漫画 / 条漫阅读（`Shift+M`）
 - **5 种阅读视图无缝切换**：**单页** / **双页对开** / **连续卷轴** / **条漫无缝** / **网格总览**，全模式支持 `+/-`、`0`、`Ctrl+滚轮` 自由缩放。
@@ -114,8 +120,8 @@
 - **优先引擎 — 动态 `libmpv-2.dll`（推荐）**：仅播放视频时按需加载、停止即 `FreeLibrary` 卸载（纯看图零内存占用）；使用 `vo=gpu-next` + `d3d11` + `hwdec=auto-safe`，支持 WASAPI 原声、原生 HDR10/HLG 直通、**RTX VSR 2× 超分**、**RTX Video HDR**、**帧平滑/插帧**、多音轨/字幕加载（`.srt/.ass/.vtt`）、无损截帧（`Ctrl+Alt+S`）与 A-B 循环（`Ctrl+L`）。
 - **兜底与对比引擎 — 增强版 `FFmpeg / FFprobe`**：自动探测 D3D11VA 硬解（0 帧自动降级 CPU）、识别 HDR10/HLG/DoVi 并自动 `zscale + Hable` 色调映射、双段精准 Seek。
 
-### 📱 扁平极简 UI、快捷键自定义与多屏适配
-- **深色 / 纯黑 (OLED) / 浅色三套主题**：统一线性 SVG 矢量图标（悬停微动效可关闭）、微凹分段胶囊控件、顶部与底部双重 Priority+ 自动收束不截断。
+### 📱 扁平极简 UI、双语切换、快捷键自定义与多屏适配
+- **深色 / 纯黑 (OLED) / 浅色三套主题 + 中英双语（i18n）**：零依赖原生简体中文 / English 实时切换；统一线性 SVG 矢量图标（悬停微动效可关闭）、微凹分段胶囊控件、顶部与底部双重 Priority+ 自动收束不截断。
 - **可视化快捷键编辑器**：在「设置 → 快捷键」内支持单源配置、实时按键录制、冲突检测与一键重置。
 - **原生右键集成与窄屏/手机 RDP 适配（`< 780px`，最小 `360×420`）**：集成 Windows 原生「打开方式…」（`Ctrl+Alt+O`）；窄屏下目录树与信息面板自动转为侧滑抽屉，适应模式支持左右滑动切图与底部单手触控栏。
 
@@ -127,7 +133,7 @@
 | :--- | :--- | :--- |
 | **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL / AVIF / HEIC / HEIF / HIF` | 纯 Rust 原生解码（含 `moxcms` ICC→sRGB、透明白底导出、EXIF 方向）；`AVIF/HEIC/HEIF` 走 Windows 原生 WIC（零体积捆绑） |
 | **动图与矢量** | `GIF / APNG / 动图 WebP / SVG / SVGZ` | 逐帧播放控制 + 系统字体 SVG 渲染（`resvg`） |
-| **相机 RAW（19 种）** | `ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW / ERF / MRW / 3FR / IIQ / SR2 / SRF / KDC / DCR` | 纯 Rust 机内高质量预览切片直读 + EXIF / 传感器尺寸识别 |
+| **相机 RAW（19 种）** | `ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW / ERF / MRW / 3FR / IIQ / SR2 / SRF / KDC / DCR` | 纯 Rust 机内高质量预览秒开 + 按需 `flashraw` 传感器真 RAW 解拜耳与全分辨率导出 |
 | **视频容器（20 种）** | `MP4 / M4V / MOV / MKV / WebM / AVI / WMV / FLV / MPG / MPEG / TS / MTS / M2TS / 3GP / OGV / MXF / F4V / ASF / VOB / RMVB` | 动态 `libmpv-2.dll` 优先 + 增强版 `FFmpeg` 兜底（含 HDR10 / HLG / DoVi 识别） |
 
 ---
@@ -160,7 +166,7 @@
 | `0 / 1 / 9 / W / Z` | 自动适应 / 100% / 适应窗口 / 适宽 / 锁定缩放（单页） |
 | `R / L`（或 `Ctrl+→ / ←`） | 顺时针 / 逆时针旋转 90°（单页） |
 | `Shift+H / Shift+V` | 水平 / 垂直翻转（单页） |
-| `S / B / G / K` | 幻灯片 / 透明棋盘格 / 灰度预览 / 实时取色器 |
+| `S / B / G / K / \` | 幻灯片 / 透明棋盘格 / 灰度预览 / 实时取色器 / 原图与调色后快速对比 |
 
 ### 选片、批量多选与文件操作
 | 快捷键 | 功能 |
@@ -190,7 +196,7 @@
 - **为什么采用 Direct3D 11 而不是 Direct3D 12？**  
   GPUI 0.3.0 在 Windows 上原生使用 `gpui_renderer_d3d11`。对于每帧仅绘制数十个 2D 纹理矩形的图片浏览器，D3D11 单帧 GPU 耗时已 `< 0.5 ms`，冷启动更快、核显与 Windows 远程桌面（RDP）兼容性最好；同时 DX11 + DXGI 完全支持原生 HDR10（`libmpv` 的 `gpu-api=d3d11` 即可直通系统 HDR）。
 - **为什么内置更新器与组件管理不会导致软件臃肿？**  
-  全链路直接调用 Windows 原生 `winhttp.dll`、`bcrypt.dll`、`shell32.dll`、`ole32.dll`、`kernel32.dll` 与系统 `tar.exe`，未引入 `tokio`/`reqwest`/`rustls` 等重型依赖，所有联网动作均为纯手动触发，主程序稳定保持单文件约 **17.8 MiB**（CI 19 MiB 门禁）。
+  全链路直接调用 Windows 原生 `winhttp.dll`、`bcrypt.dll`、`shell32.dll`、`ole32.dll`、`kernel32.dll` 与系统 `tar.exe`，未引入 `tokio`/`reqwest`/`rustls` 等重型依赖，所有联网动作均为纯手动触发；配合 `opt-level = "z"` + `fat LTO` + 核心解码器定向 `O3` 的 Release 配置，即使内置完整真 RAW 解拜耳与 3D LUT 引擎，主程序依然仅约 **15.6 MiB**（CI 19 MiB 门禁）。
 
 ### 从源码构建
 
@@ -219,13 +225,15 @@ src/
 ├── video.rs         # 零依赖 FFmpeg/FFprobe 探测、D3D11VA 硬解、HDR→SDR 映射与双段 Seek
 ├── updater.rs       # 基于 WinHTTP + CNG SHA-256 + 系统 tar 的按需更新与组件管理器
 ├── decoder.rs       # 多格式单次解码、渐进式代理、EXIF 缩略图秒提、SVG 字体与导出
+├── lut.rs           # 3D LUT (.cube/Hald CLUT)、27 套预设、基础调色、暗通道去雾、5 段单调曲线与自动校色/吸管
 ├── color.rs         # 纯 Rust ICC 色彩管理（moxcms）与非破坏性画质预警 / 对焦峰值 / 暗部提亮
+├── i18n.rs          # 零依赖简体中文 / English 双语运行时切换
 ├── wic.rs           # Windows 原生 WIC（windowscodecs.dll）HEIC / HEIF / AVIF 解码器
 ├── dir_watch.rs     # Windows ReadDirectoryChangesW 异步目录实时监听与媒体噪声过滤
 ├── cache.rs         # LRU 显存缓存、多核优先级解码池与可见窗口固定保护
 ├── folder.rs        # 图片/RAW/视频目录扫描、RAW+JPG 配对、媒体筛选与自然排序
 ├── folder_tree.rs   # 懒加载折叠目录树与子目录探针缓存
-├── raw.rs           # 纯 Rust 相机 RAW 机内预览切片提取与方向处理
+├── raw.rs           # 纯 Rust 相机 RAW 机内预览切片直提 + 按需 flashraw 真 RAW 传感器解拜耳
 ├── file_assoc.rs    # Windows Win32 原生 HKCU 文件关联、右键菜单、SHOpenWithDialog 与实时探测
 ├── metadata.rs      # 单次 EXIF、本地时区、AI 元数据读取与 64-bin RGB/亮度直方图
 ├── thumb_cache.rs   # 基于 QOI 的有界持久化磁盘缩略图缓存
