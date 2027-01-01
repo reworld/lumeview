@@ -67,9 +67,8 @@
 ### `v0.8.0+` — 深度影像能力 & 远期备忘
 - [ ] **C2. 外置可选 `ArtCNN` 超分着色器**（MIT，按需下载、默认关闭，照顾非 N 卡及动漫场景）。
 - [ ] **B3. Ultra HDR / ISO 21496-1 静图 Gain Map**：引入 `ultrajpeg`（MIT/Apache-2.0）或 `ultrahdr-core`（Apache-2.0）；*前置验证*：先确认 GPUI 0.3.0 Windows D3D11 静图 swapchain 是否支持原生 HDR 输出（`SetColorSpace1`），再决定直通或兜底策略。
-- [ ] **B4 + F2. 真 RAW 传感器解码 & RAW 套滤镜重新导出**（按需深度模式，不拖慢日常秒开）：
-  - **纯 Rust 方案调研与实测**：优先验证 `flashraw`（MIT OR Apache-2.0，宣称支持 ~40 种 RAW 与 SIMD/ICC）vs `rawler`（LGPL-2.1）+ `demosaic`（MIT/Apache-2.0），评估色彩还原、体积增量与耗时后输出 16-bit 线性 RGB 再套用 3D LUT / 色调曲线并导出（注意区分 sRGB / 线性 / Log 输入空间，防止硬套发灰偏暗）。
-  - **外置 CLI 零膨胀备选**：可选探测用户本机已安装的 `darktable-cli`（XMP `lut3d`）或 `rawtherapee-cli`（`.pp3` HaldCLUT），**均为 GPLv3，绝不随主程序捆绑**。
+- [x] **B4 + F2. 真 RAW 传感器解码 & RAW 套滤镜重新导出**（按需深度模式，不拖慢日常秒开）：
+  - 集成纯 Rust `flashraw`（MIT/Apache-2.0，SIMD + Rayon，支持 ARW / CR2 / CR3 / NEF / RAF / DNG / RW2 / ORF / PEF 等 ~40 种 RAW）：日常看图仍走毫秒级机内预览；在 3D LUT 面板点击「还原真 RAW 底片」可按需解拜耳去除机内烘焙风格，在纯净底片上套用 3D LUT 预览，并按原生传感器全分辨率无损另存副本（绝不覆盖原 RAW）。
 - [ ] **C3. 外置 VapourSynth / RIFE 挂载口**：仅开放高阶用户自配路径，本体不捆绑 Python 或 GPL 组件。
 - [ ] **G2. 免解压直看 `.cbz` / `.zip` 漫画包**：复用现有 `flate2` 依赖按需流式读取目录与页面，承接 `ehview` 等工具导出的 CBZ 归档，不增加重型依赖。
 - [ ] **C4（远期备忘）**：字幕自动抓取（待 `C1` 基础字幕链路稳定后评估）。

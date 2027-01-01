@@ -896,6 +896,11 @@ impl LumeView {
             return;
         };
         let src_path = entry.path.clone();
+        let is_true_raw = is_supported_raw(&src_path)
+            && self
+                .active_image
+                .as_ref()
+                .is_some_and(|d| !d.meta.raw_is_preview);
         let needs_full_decode = self.active_video.is_none()
             && self
                 .active_image
@@ -945,7 +950,12 @@ impl LumeView {
                             .to_string());
                         }
                         let mut target_img = if needs_full_decode {
-                            let full = decode_full(&src_path).map_err(|e| format!("{e:#}"))?;
+                            let full = if is_true_raw {
+                                crate::decoder::decode_raw_sensor_image(&src_path, None)
+                                    .map_err(|e| format!("{e:#}"))?
+                            } else {
+                                decode_full(&src_path).map_err(|e| format!("{e:#}"))?
+                            };
                             if transform.is_identity() {
                                 full.render_image
                             } else {

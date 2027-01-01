@@ -835,11 +835,141 @@ fn render_lut_section(
 
     let custom_luts = this.custom_luts.clone();
     let custom_count = custom_luts.len();
+    let is_raw_file = !is_video
+        && this
+            .current_entry()
+            .is_some_and(|e| crate::folder::is_supported_raw(&e.path));
+    let raw_is_preview = this
+        .active_image
+        .as_ref()
+        .is_none_or(|d| d.meta.raw_is_preview);
+    let raw_decoding = this.raw_sensor_decoding;
 
     div()
         .flex()
         .flex_col()
         .gap(px(12.0))
+        // 0. True RAW Sensor Mode Card (shown when viewing camera RAW files)
+        .when(is_raw_file, |el| {
+            let badge = if raw_decoding {
+                tr("解码中…", "Decoding…")
+            } else if !raw_is_preview {
+                tr("真 RAW 底片", "True RAW")
+            } else {
+                tr("机内预览", "Camera Preview")
+            };
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                                    .child(tr("RAW 底片源", "RAW Source")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if !raw_is_preview || raw_decoding {
+                                        p.accent
+                                    } else {
+                                        p.text_dim
+                                    })
+                                    .child(badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(p.glass_control)
+                            .border_1()
+                            .border_color(if !raw_is_preview {
+                                p.accent
+                            } else {
+                                p.glass_border_outer
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("insp-raw-sensor-toggle")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(if !raw_is_preview {
+                                        active_bg
+                                    } else {
+                                        p.surface
+                                    })
+                                    .border_1()
+                                    .border_color(if !raw_is_preview {
+                                        p.accent
+                                    } else {
+                                        p.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if !raw_is_preview {
+                                        p.accent
+                                    } else {
+                                        p.text
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if !raw_is_preview {
+                                            active_bg
+                                        } else {
+                                            p.surface_hover
+                                        })
+                                    })
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.toggle_raw_sensor_mode(w, cx);
+                                    }))
+                                    .child(if raw_decoding {
+                                        tr("正在解码真 RAW 传感器数据…", "Decoding Sensor RAW…")
+                                    } else if raw_is_preview {
+                                        tr(
+                                            "还原真 RAW 底片（去除机内风格）",
+                                            "Decode True RAW (Strip Camera Look)",
+                                        )
+                                    } else {
+                                        tr("切回机内预览（对比）", "Switch to Camera Preview")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_dim)
+                                    .child(if raw_is_preview {
+                                        tr(
+                                            "当前为相机内嵌 JPEG（已含机内风格）；点击上方按钮可解拜耳还原纯净底片后再套 LUT 与全分辨率导出。",
+                                            "Currently showing camera JPEG preview. Decode sensor RAW above to strip in-camera style before LUT grading & full-res export.",
+                                        )
+                                    } else {
+                                        tr(
+                                            "已使用纯 Rust 真 RAW 传感器解码（无烘焙机内风格）；另存副本时将按原生传感器全分辨率套用当前 LUT 导出。",
+                                            "Pure-Rust sensor RAW active (no baked camera look). Saving a copy exports at full native sensor resolution with your LUT.",
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+        })
         // 1. Active LUT Status & Controls Card
         .child(
             div()

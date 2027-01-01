@@ -934,6 +934,110 @@ impl LumeView {
         cx.notify();
     }
 
+    /// Toggles a camera RAW file between fast camera-embedded JPEG preview and true sensor RAW
+    /// demosaicing (`flashraw`), stripping camera-baked looks before LUT grading & export.
+    pub fn toggle_raw_sensor_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.raw_sensor_decoding {
+            return;
+        }
+        let Some(entry) = self.current_entry() else {
+            return;
+        };
+        if !crate::folder::is_supported_raw(&entry.path) {
+            return;
+        }
+        let path = entry.path.clone();
+        let currently_preview = self
+            .active_image
+            .as_ref()
+            .is_none_or(|d| d.meta.raw_is_preview);
+
+        self.raw_sensor_decoding = true;
+        self.show_toast(
+            if currently_preview {
+                tr(
+                    "正在解码真 RAW 传感器底片…",
+                    "Decoding true RAW sensor data…",
+                )
+            } else {
+                tr("正在切回机内预览…", "Switching back to camera preview…")
+            },
+            cx,
+        );
+        cx.notify();
+
+        let target_true_raw = currently_preview;
+        cx.spawn_in(window, async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    if target_true_raw {
+                        crate::decoder::decode_raw_sensor_image(&path, Some(4096))
+                            .map(|img| (path, img))
+                            .map_err(|e| format!("{e:#}"))
+                    } else {
+                        crate::decoder::decode_full(&path)
+                            .map(|img| (path, img))
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.raw_sensor_decoding = false;
+                match decoded {
+                    Ok((done_path, img)) => {
+                        let still_same = this
+                            .current_entry()
+                            .is_some_and(|e| e.path == done_path);
+                        if !still_same {
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(old) = this.active_image.take() {
+                            cx.drop_image(old.render_image, Some(window));
+                        }
+                        if let Some((old_ov, _, _)) = this.transformed_override.take() {
+                            cx.drop_image(old_ov, Some(window));
+                        }
+                        let (ow, oh, ms) = (img.meta.orig_width, img.meta.orig_height, img.meta.decode_ms);
+                        if !this.transform.is_identity() {
+                            let (ov, tw, th) = apply_view_transform(&img, this.transform);
+                            this.transformed_override = Some((ov, tw, th));
+                        }
+                        this.active_image = Some(img);
+                        this.active_quality_note = None;
+                        this.rebuild_diag_override(window, cx);
+                        let msg = if target_true_raw {
+                            if is_en() {
+                                format!("True RAW sensor ready ({ow}×{oh} · {ms:.0} ms) — clean base for LUT")
+                            } else {
+                                format!("已还原真 RAW 底片（{ow}×{oh} · {ms:.0} ms），可直接套用 LUT 调色与导出")
+                            }
+                        } else if is_en() {
+                            "Switched back to camera-embedded preview".to_string()
+                        } else {
+                            "已切回机内预览".to_string()
+                        };
+                        this.show_toast(msg, cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.show_toast(
+                            if is_en() {
+                                format!("True RAW decode failed: {e}")
+                            } else {
+                                format!("真 RAW 解码失败: {e}")
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn clear_lut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_lut.is_none() {
             return;

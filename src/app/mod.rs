@@ -339,6 +339,8 @@ pub struct LumeView {
     pub lut_preset_category: crate::lut::LutCategory,
     pub lut_split_compare: bool,
     pub inspector_tab: InspectorTab,
+    /// True while a background true-RAW sensor decode (`flashraw`) is in flight.
+    pub raw_sensor_decoding: bool,
     /// Lazily computed quality warning summary (only evaluated when Inspector or diagnostics open).
     active_quality_note: Option<(PathBuf, u32, u32, Option<String>)>,
     pub load_error: Option<String>,
@@ -585,6 +587,7 @@ impl LumeView {
             lut_preset_category: crate::lut::LutCategory::Sony,
             lut_split_compare: false,
             inspector_tab: InspectorTab::Info,
+            raw_sensor_decoding: false,
             active_quality_note: None,
             load_error: None,
             loading_active: false,

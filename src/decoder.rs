@@ -332,6 +332,55 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
     })
 }
 
+/// True RAW sensor decoding into a `DecodedImage` (bypasses camera-embedded JPEG preview).
+/// Pass `max_dim: Some(4096)` for responsive viewport LUT grading, or `None` for full-res export.
+pub fn decode_raw_sensor_image(path: &Path, max_dim: Option<u32>) -> Result<DecodedImage> {
+    ACTIVE_FULL_DECODES.fetch_add(1, Ordering::AcqRel);
+    let _active_guard = ActiveDecodeGuard;
+    let started = Instant::now();
+    let exif_summary = read_exif_summary(path);
+    let raw = crate::raw::decode_raw_sensor(path, max_dim)?;
+    let (w, h) = (raw.width, raw.height);
+    let (orig_w, orig_h) = (raw.orig_width, raw.orig_height);
+    let histogram = Some(Arc::new(compute_bgra_histogram(raw.bgra.as_raw())));
+    let byte_size = raw.bgra.len();
+    let render_image = Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(raw.bgra)]));
+    let (logical_width, logical_height) = cap_dims_preserve_aspect(orig_w, orig_h, MAX_DISPLAY_DIM);
+    let modified_text =
+        format_system_time_local(fs::metadata(path).ok().and_then(|m| m.modified().ok()));
+    let decode_ms = started.elapsed().as_secs_f32() * 1000.0;
+    Ok(DecodedImage {
+        render_image,
+        frame_delays_ms: vec![0],
+        width: w,
+        height: h,
+        logical_width,
+        logical_height,
+        byte_size,
+        is_progressive_proxy: raw.downscaled,
+        meta: ImageMetadata {
+            format_name: raw.format_name,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            display_width: w,
+            display_height: h,
+            color_type: "RGB16→sRGB8 (Sensor RAW)".to_string(),
+            has_alpha: false,
+            frame_count: 1,
+            is_animated: false,
+            frames_truncated: false,
+            decode_ms,
+            downscaled_for_gpu: raw.downscaled,
+            raw_is_preview: false,
+            raw_preview_dims: None,
+            modified_text,
+            icc_profile_name: None,
+            exif: exif_summary.fields,
+            histogram,
+        },
+    })
+}
+
 /// Scales `(w, h)` proportionally so the long edge does not exceed `max_dim`.
 pub fn cap_dims_preserve_aspect(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     if w == 0 || h == 0 || w.max(h) <= max_dim {

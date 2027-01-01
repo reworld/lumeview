@@ -176,8 +176,11 @@ pub fn decode_raw_full_with_orientation(
         }
     }
 
-    // Final fallback: direct TIFF decoding (works for uncompressed/linear DNG).
+    // Final fallback: direct TIFF decoding (works for uncompressed/linear DNG) or full sensor decode.
     drop(file);
+    if let Ok(sensor) = decode_raw_sensor(path, Some(max_dim)) {
+        return Ok(sensor);
+    }
     let data = fs::read(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
     if let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Tiff) {
         let (bgra, w, h, orig_w, orig_h, downscaled) =
@@ -197,13 +200,68 @@ pub fn decode_raw_full_with_orientation(
     Err(anyhow!(
         "{}",
         if crate::i18n::is_en() {
-            format!(
-                "Could not extract preview from {ext} (unsupported compressed RAW or corrupted file)"
-            )
+            format!("Could not decode {ext} (unsupported compressed RAW or corrupted file)")
         } else {
-            format!("无法从 {ext} 文件中提取预览图（可能是暂不支持的压缩 RAW 或文件已损坏）")
+            format!("无法解码 {ext} 文件（可能是暂不支持的压缩 RAW 或文件已损坏）")
         }
     ))
+}
+
+/// True camera RAW sensor demosaicing via pure-Rust `flashraw` (strips camera-baked JPEG looks).
+///
+/// Decodes sensor data into clean neutral sRGB BGRA8 with hue-preserving highlight blending and
+/// gentle chroma noise reduction. Pass `max_dim: Some(4096)` for responsive viewport LUT preview,
+/// or `None` for 100% native full-resolution export.
+pub fn decode_raw_sensor(path: &Path, max_dim: Option<u32>) -> Result<DecodedRaw> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "RAW".to_string());
+    let bytes = fs::read(path).with_context(|| format!("无法读取 RAW 文件: {}", path.display()))?;
+    let raw = flashraw::FlashRaw::open(bytes)
+        .map_err(|e| anyhow!("FlashRaw 无法解析 {ext} 文件: {e}"))?;
+    let mut opts = flashraw::DecodeOptions::new(flashraw::OutputFormat::Rgba8);
+    opts.highlights = flashraw::Highlights::Blend;
+    opts.tone = flashraw::Tone::Standard;
+    opts.chroma_noise_reduction = 0.35;
+    let frame = raw
+        .decode(opts)
+        .map_err(|e| anyhow!("FlashRaw 传感器解码失败 ({ext}): {e}"))?;
+    let orig_w = frame.width();
+    let orig_h = frame.height();
+    let rgba = frame
+        .as_u8()
+        .ok_or_else(|| anyhow!("FlashRaw 未返回预期 Rgba8 像素缓冲"))?;
+    let mut bgra_vec = rgba.to_vec();
+    for px in bgra_vec.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let mut bgra = RgbaImage::from_raw(orig_w, orig_h, bgra_vec)
+        .ok_or_else(|| anyhow!("FlashRaw 像素尺寸与缓冲大小不匹配"))?;
+    let mut downscaled = false;
+    if let Some(limit) = max_dim
+        && orig_w.max(orig_h) > limit
+    {
+        let (nw, nh) = crate::decoder::cap_dims_preserve_aspect(orig_w, orig_h, limit);
+        bgra = image::imageops::resize(&bgra, nw, nh, image::imageops::FilterType::Triangle);
+        downscaled = true;
+    }
+    let (w, h) = bgra.dimensions();
+    Ok(DecodedRaw {
+        bgra,
+        width: w,
+        height: h,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        downscaled,
+        format_name: if crate::i18n::is_en() {
+            format!("RAW ({ext}) · Sensor RAW")
+        } else {
+            format!("RAW ({ext}) · 真 RAW 底片")
+        },
+        is_embedded_preview: false,
+    })
 }
 
 /// Fast aspect-fit thumbnail extracted from the most appropriate embedded JPEG preview.

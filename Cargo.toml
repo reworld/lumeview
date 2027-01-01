@@ -12,6 +12,7 @@ categories = ["multimedia::images", "gui"]
 [dependencies]
 anyhow = "1"
 flate2 = "1"
+flashraw = { version = "0.7", default-features = false, features = ["rayon", "simd"] }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 image = { version = "0.25", default-features = false, features = [
