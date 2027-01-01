@@ -12,12 +12,16 @@ env:
 
 jobs:
   windows:
+    # Avoid running duplicate builds on `main` when pushing a `chore(release):` commit + tag together.
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v') || !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -56,7 +60,7 @@ jobs:
         run: |
           $stage = "dist/lumeview-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/lumeview.exe", "README.md", "LICENSE" -Destination $stage
+          Copy-Item "target/release/lumeview.exe", "README.md", "README_EN.md", "LICENSE" -Destination $stage
           $zipPath = "dist/lumeview-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
@@ -71,7 +75,57 @@ jobs:
             dist/lumeview-windows-x64.zip
             dist/SHA256SUMS.txt
             README.md
+            README_EN.md
             LICENSE
+
+      - name: Generate release notes from git commits
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $currTag = $env:GITHUB_REF_NAME
+          $prevTag = (git describe --tags --abbrev=0 --match "v*" "$currTag^" 2>$null | Out-String).Trim()
+          $range = if ($prevTag) { "$prevTag..$currTag" } else { $currTag }
+          $raw = git log $range --no-merges --pretty=format:"%h`t%s"
+
+          $feats = @()
+          $fixes = @()
+          $perfUi = @()
+          $docsOther = @()
+
+          foreach ($line in $raw) {
+            if (-not $line) { continue }
+            $parts = $line -split "`t", 2
+            $sha = $parts[0]
+            $subj = $parts[1]
+            if ($subj -match '^chore\(release\):') { continue }
+            $item = "- $subj ($sha)"
+            if ($subj -match '^feat(\(.+\))?:') {
+              $feats += $item
+            } elseif ($subj -match '^fix(\(.+\))?:') {
+              $fixes += $item
+            } elseif ($subj -match '^(perf|style|refactor)(\(.+\))?:') {
+              $perfUi += $item
+            } else {
+              $docsOther += $item
+            }
+          }
+
+          $out = @("## What's Changed", "")
+          if ($feats.Count -gt 0) { $out += "### Features"; $out += $feats; $out += "" }
+          if ($fixes.Count -gt 0) { $out += "### Fixes"; $out += $fixes; $out += "" }
+          if ($perfUi.Count -gt 0) { $out += "### Performance & UI"; $out += $perfUi; $out += "" }
+          if ($docsOther.Count -gt 0) { $out += "### Docs & Maintenance"; $out += $docsOther; $out += "" }
+          if ($feats.Count + $fixes.Count + $perfUi.Count + $docsOther.Count -eq 0) {
+            $out += "- Maintenance release."
+            $out += ""
+          }
+          if ($prevTag) {
+            $out += "**Full Changelog**: $($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/compare/$prevTag...$currTag"
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $out -join "`n" | Set-Content -Path "dist/RELEASE_NOTES.md" -Encoding utf8
+          Get-Content "dist/RELEASE_NOTES.md"
 
       - name: Publish GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -80,4 +134,5 @@ jobs:
           files: |
             dist/lumeview-windows-x64.zip
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: false
