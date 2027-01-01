@@ -116,8 +116,11 @@ pub fn render_root(
             .as_ref()
             .is_some_and(crate::app::ActiveVideoPlayer::is_mpv);
     this.sync_active_mpv_bounds(compact_mode, show_single_video_bar);
-    let show_inspector_panel =
-        enhanced && !this.compare_active && this.config.show_inspector && has_media && !is_video;
+    let show_inspector_panel = enhanced
+        && this.is_single_pro_mode()
+        && this.config.show_inspector
+        && has_media
+        && !is_video;
     let lazy_qnote = if !this.compare_active
         && !is_video
         && this.config.reading_mode == crate::reader_mode::ReadingMode::Single
@@ -270,16 +273,7 @@ pub fn render_root(
                                 } else {
                                     0.0
                                 };
-                            let right_insp_w = if enhanced
-                                && !compact_mode
-                                && !this.compare_active
-                                && this.config.show_inspector
-                                && has_media
-                            {
-                                280.0
-                            } else {
-                                0.0
-                            };
+                            let right_insp_w = 0.0;
                             let top_chrome = (if show_chrome { 34.0 } else { 0.0 })
                                 + (if enhanced && this.config.show_toolbar {
                                     40.0
@@ -334,9 +328,10 @@ pub fn render_root(
                         .when(show_single_anim_bar, |el| {
                             el.child(render_anim_controls(this, p, liquid_glass, cx))
                         })
-                        .when(!this.compare_active && this.color_picker_active, |el| {
-                            el.child(render_color_picker_hud(this, p, liquid_glass))
-                        })
+                        .when(
+                            this.is_single_pro_mode() && this.color_picker_active,
+                            |el| el.child(render_color_picker_hud(this, p, liquid_glass)),
+                        )
                         .when_some(this.zoom_hud.clone(), |el, (msg, _, _)| {
                             el.child(render_zoom_hud(msg, p, liquid_glass))
                         })
@@ -362,7 +357,7 @@ pub fn render_root(
                 .when(
                     enhanced
                         && !compact_mode
-                        && !this.compare_active
+                        && this.is_single_pro_mode()
                         && this.config.show_inspector
                         && has_media,
                     |el| {
@@ -409,7 +404,7 @@ pub fn render_root(
                 .when(
                     enhanced
                         && compact_mode
-                        && !this.compare_active
+                        && this.is_single_pro_mode()
                         && this.config.show_inspector
                         && has_media,
                     |el| {

@@ -208,7 +208,18 @@ impl LumeView {
         self.reader_zoom = 1.0;
         self.config.save();
         self.show_reader_menu = false;
-        self.reader_prefetch_active(Some(window), cx);
+        if mode != crate::reader_mode::ReadingMode::Single {
+            // Suspend single-image pro overlays (eyedropper / diagnostic pixel pass) in gallery modes.
+            self.color_picker_active = false;
+            self.sampled_color = None;
+            if let Some((old, _, _)) = self.diag_override.take() {
+                cx.drop_image(old, Some(window));
+            }
+            self.reader_prefetch_active(Some(window), cx);
+        } else {
+            // Restore single-image diagnostics if they were enabled.
+            self.rebuild_diag_override(window, cx);
+        }
         let dir_hint = if mode == crate::reader_mode::ReadingMode::DoublePage {
             format!(" · {}", self.config.reading_direction.short_label())
         } else {
@@ -216,6 +227,10 @@ impl LumeView {
         };
         self.show_toast(format!("阅读模式: {}{dir_hint}", mode.label()), cx);
         cx.notify();
+    }
+
+    pub fn is_single_pro_mode(&self) -> bool {
+        !self.compare_active && self.config.reading_mode == crate::reader_mode::ReadingMode::Single
     }
 
     pub fn is_reader_multi_mode(&self) -> bool {
@@ -364,7 +379,7 @@ impl LumeView {
         if let Some((old, _, _)) = self.diag_override.take() {
             cx.drop_image(old, Some(window));
         }
-        if !self.diag.is_any() || self.is_active_video() {
+        if !self.is_single_pro_mode() || !self.diag.is_any() || self.is_active_video() {
             return;
         }
         let (src_img, w, h) = if let Some((ov, w, h)) = &self.transformed_override {
@@ -382,6 +397,10 @@ impl LumeView {
     }
 
     pub fn toggle_diag_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.show_toast("曝光预警仅在单页模式下可用", cx);
+            return;
+        }
         self.diag.exposure_warning = !self.diag.exposure_warning;
         self.rebuild_diag_override(window, cx);
         self.show_toast(
@@ -396,6 +415,10 @@ impl LumeView {
     }
 
     pub fn toggle_diag_focus_peaking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.show_toast("对焦峰值仅在单页模式下可用", cx);
+            return;
+        }
         self.diag.focus_peaking = !self.diag.focus_peaking;
         self.rebuild_diag_override(window, cx);
         self.show_toast(
@@ -410,6 +433,10 @@ impl LumeView {
     }
 
     pub fn toggle_diag_shadow_boost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.show_toast("暗部提亮仅在单页模式下可用", cx);
+            return;
+        }
         self.diag.shadow_boost = !self.diag.shadow_boost;
         self.rebuild_diag_override(window, cx);
         self.show_toast(
@@ -839,6 +866,10 @@ impl LumeView {
     }
 
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.show_toast("信息与直方图面板仅在单页模式下可用", cx);
+            return;
+        }
         self.config.show_inspector = !self.config.show_inspector;
         self.config.save();
         cx.notify();
@@ -858,6 +889,10 @@ impl LumeView {
     }
 
     pub fn toggle_color_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.is_single_pro_mode() {
+            self.show_toast("取色器仅在单页模式下可用", cx);
+            return;
+        }
         self.color_picker_active = !self.color_picker_active;
         if !self.color_picker_active {
             self.sampled_color = None;
