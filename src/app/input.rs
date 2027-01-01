@@ -319,10 +319,15 @@ impl LumeView {
             }
             "left" | "a" if plain => {
                 if self.is_reader_multi_mode()
-                    && self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless
+                    && matches!(
+                        self.config.reading_mode,
+                        crate::reader_mode::ReadingMode::VerticalFlow
+                            | crate::reader_mode::ReadingMode::WebtoonSeamless
+                    )
                 {
+                    let mode_name = self.config.reading_mode.label();
                     self.show_toast(
-                        "条漫模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览",
+                        format!("{mode_name}模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览"),
                         cx,
                     );
                     return;
@@ -342,10 +347,15 @@ impl LumeView {
             }
             "right" | "d" if plain => {
                 if self.is_reader_multi_mode()
-                    && self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless
+                    && matches!(
+                        self.config.reading_mode,
+                        crate::reader_mode::ReadingMode::VerticalFlow
+                            | crate::reader_mode::ReadingMode::WebtoonSeamless
+                    )
                 {
+                    let mode_name = self.config.reading_mode.label();
                     self.show_toast(
-                        "条漫模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览",
+                        format!("{mode_name}模式不支持左右翻页，请使用滚轮、↑/↓ 或 PageUp/PageDown 上下浏览"),
                         cx,
                     );
                     return;

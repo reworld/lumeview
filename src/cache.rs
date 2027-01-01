@@ -235,11 +235,12 @@ impl ImageCacheManager {
                             }
                         };
 
-                        // Skip superseded prefetch tasks immediately, but NEVER drop priority-0 / active targets.
+                        // Skip superseded tasks immediately once a newer generation has started,
+                        // while NEVER dropping the current active target.
                         let cur_gen = gen_ctr.load(Ordering::Relaxed);
                         let still_active = is_active_target
                             || fq.0.lock().active_target.as_deref() == Some(task.path.as_path());
-                        if !still_active && task.priority > 0 && task.generation < cur_gen {
+                        if !still_active && task.generation < cur_gen {
                             // Remove from `executing_full` BEFORE pushing to `done_full` so
                             // `drain_completed_pinned` can never observe a finished item as still running.
                             {
@@ -712,6 +713,23 @@ impl ImageCacheManager {
             self.in_flight_thumb.remove(&task.path);
         }
         q.dropped.clear();
+    }
+
+    /// Drops ALL queued (not yet executing) full-image decode tasks, including stale
+    /// priority-0 tasks left over from multi-page reading modes.
+    pub fn clear_all_pending_full(&mut self) {
+        let mut q = self.full_queue.0.lock();
+        let dropped: Vec<PathBuf> = q.tasks.drain(..).map(|t| t.path).collect();
+        for p in dropped {
+            match max_remaining_dim(&q, &p) {
+                Some(dim) => {
+                    self.in_flight_full.insert(p, dim);
+                }
+                None => {
+                    self.in_flight_full.remove(&p);
+                }
+            }
+        }
     }
 
     pub fn clear_pending_prefetch(&mut self) {

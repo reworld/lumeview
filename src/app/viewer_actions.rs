@@ -119,7 +119,6 @@ impl LumeView {
         if len == 0 {
             return;
         }
-        let cache_gen = self.cache.current_generation();
         let cur = self.current_index.unwrap_or(0);
         // Screen-aware decode cap avoids decoding multi-gigapixel 8K textures when viewing at
         // screen scale (4x-6x faster CPU decode and 8x-16x lower RAM/VRAM pressure).
@@ -131,13 +130,21 @@ impl LumeView {
         match self.config.reading_mode {
             crate::reader_mode::ReadingMode::Single => {}
             crate::reader_mode::ReadingMode::DoublePage => {
+                let cache_gen = self.cache.bump_generation();
+                self.cache.clear_all_pending_full();
                 let spread = self.reader_current_spread();
-                for &idx in &spread {
+                if let Some(&first_idx) = spread.first()
+                    && let Some(first_ent) = self.entries.get(first_idx)
+                {
+                    self.cache.set_active_target(Some(&first_ent.path));
+                }
+                for (slot, &idx) in spread.iter().enumerate() {
                     if let Some(entry) = self.entries.get(idx)
                         && entry.kind() != crate::folder::MediaKind::Video
                     {
+                        let prio = if slot == 0 { 0 } else { 1 };
                         self.cache
-                            .request_full_with_dim(&entry.path, 0, cache_gen, screen_dim);
+                            .request_full_with_dim(&entry.path, prio, cache_gen, screen_dim);
                     }
                 }
                 // Prefetch only immediate next/prev spread at screen cap to avoid saturating workers.
@@ -154,20 +161,28 @@ impl LumeView {
             }
             crate::reader_mode::ReadingMode::VerticalFlow
             | crate::reader_mode::ReadingMode::WebtoonSeamless => {
+                // Prune superseded scroll-past tasks and keep ONLY `cur` at priority 0 so we
+                // never flood all 4 decode workers simultaneously (which causes 3-4x CPU/SSD
+                // contention and slows decode_ms to 600ms+).
+                let cache_gen = self.cache.bump_generation();
+                self.cache.clear_all_pending_full();
+                if let Some(cur_ent) = self.entries.get(cur) {
+                    self.cache.set_active_target(Some(&cur_ent.path));
+                }
                 // Request crisp screen-capped full-res for EVERY page in the virtualized live
-                // window (cur-2..cur+6) so no visible or upcoming page stays blurry.
+                // window (cur-2..cur+6) in distance order so no visible or upcoming page stays blurry.
                 let flow_dim = screen_dim.clamp(1400, 3200);
                 let start = cur.saturating_sub(2);
                 let end = (cur + 6).min(len);
                 for idx in start..end {
                     let entry = &self.entries[idx];
                     if entry.kind() != crate::folder::MediaKind::Video {
-                        let prio = if idx == cur || idx == cur + 1 {
+                        let prio = if idx == cur {
                             0
                         } else if idx > cur {
-                            1
+                            (idx - cur).min(6) as u8
                         } else {
-                            2
+                            (6 + (cur - idx)).min(9) as u8
                         };
                         self.cache
                             .request_full_with_dim(&entry.path, prio, cache_gen, flow_dim);
@@ -226,8 +241,11 @@ impl LumeView {
             // Immediately cancel any lingering multi-mode full/thumb background queue so
             // single-image decoding regains 100% uncontended CPU and disk I/O bandwidth.
             self.cache.bump_generation();
-            self.cache.clear_pending_prefetch();
+            self.cache.clear_all_pending_full();
             self.cache.clear_pending_thumbs();
+            if let Some(cur) = self.current_index {
+                self.select_index(cur, window, cx);
+            }
             // Restore single-image diagnostics if they were enabled.
             self.rebuild_diag_override(window, cx);
         }
@@ -409,9 +427,17 @@ impl LumeView {
 
     pub fn toggle_reading_direction(&mut self, cx: &mut Context<Self>) {
         if self.is_reader_multi_mode()
-            && self.config.reading_mode == crate::reader_mode::ReadingMode::WebtoonSeamless
+            && matches!(
+                self.config.reading_mode,
+                crate::reader_mode::ReadingMode::VerticalFlow
+                    | crate::reader_mode::ReadingMode::WebtoonSeamless
+            )
         {
-            self.show_toast("条漫模式为纵向无缝浏览，不支持切换左右翻页方向", cx);
+            let mode_name = self.config.reading_mode.label();
+            self.show_toast(
+                format!("{mode_name}模式为纵向浏览，不支持切换左右翻页方向"),
+                cx,
+            );
             return;
         }
         self.config.reading_direction = self.config.reading_direction.toggle();
