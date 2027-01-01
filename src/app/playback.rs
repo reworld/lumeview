@@ -282,6 +282,9 @@ impl LumeView {
             self.schedule_prefetch(index, gen_id);
             self.request_visible_thumbs(index);
         }
+        if self.is_reader_multi_mode() {
+            self.reader_prefetch_active(Some(window), cx);
+        }
         self.smooth_center_gallery_on(index, window, cx);
         self.ensure_poll_loop(window, cx);
         self.update_window_title(window);

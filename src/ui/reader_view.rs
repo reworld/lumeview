@@ -11,15 +11,14 @@ fn mode_description(mode: ReadingMode) -> &'static str {
     }
 }
 
-/// Fetches the best cached image for `path` along with its exact `(width, height)` in pixels.
+/// Fetches the best cached image for `path` along with its exact `(width, height)` in pixels
+/// without cloning `ImageMetadata` or histograms.
 fn cached_image_with_dims(
     this: &LumeView,
     path: &std::path::Path,
 ) -> Option<(Arc<RenderImage>, f32, f32)> {
-    if let Some(decoded) = this.cache.peek(path) {
-        let w = (decoded.logical_width.max(1)) as f32;
-        let h = (decoded.logical_height.max(1)) as f32;
-        return Some((Arc::clone(&decoded.render_image), w, h));
+    if let Some((img, w, h)) = this.cache.peek_render_dims(path) {
+        return Some((img, w as f32, h as f32));
     }
     if let Some(thumb) = this.cache.get_thumb(path) {
         let sz = thumb.size(0);
@@ -403,8 +402,10 @@ fn render_vertical_flow_view(
 ) -> impl IntoElement {
     let total = this.entries.len();
     let cur = this.current_index.unwrap_or(0).min(total.saturating_sub(1));
-    let win_start = cur.saturating_sub(10);
-    let win_end = (cur + 22).min(total);
+    // Keep at most 12 live images mounted in the GPUI layout/paint tree so scroll & zoom stay
+    // locked at high FPS and D3D11 atlas memory stays bounded.
+    let win_start = cur.saturating_sub(4);
+    let win_end = (cur + 8).min(total);
     let width_pct = this.config.reader_flow_width_pct.clamp(50, 100) as f32 / 100.0;
     let zoom = this.reader_zoom.clamp(0.35, 3.0);
     let zoom_pct = (zoom * 100.0).round() as u32;
@@ -426,7 +427,7 @@ fn render_vertical_flow_view(
         .when(seamless, |el| el.gap(px(0.0)).py(px(0.0)));
 
     if win_start > 0 {
-        let jump_prev = win_start.saturating_sub(12);
+        let jump_prev = win_start.saturating_sub(6);
         stack = stack.child(
             div()
                 .id("reader-flow-load-prev")
@@ -585,6 +586,7 @@ fn render_vertical_flow_view(
                 .id("reader-flow-scroll")
                 .size_full()
                 .overflow_scroll()
+                .track_scroll(&this.reader_flow_scroll)
                 .child(scroll_inner),
         )
         .child(
@@ -706,8 +708,9 @@ fn render_grid_overview_view(
 ) -> impl IntoElement {
     let total = this.entries.len();
     let cur = this.current_index.unwrap_or(0).min(total.saturating_sub(1));
-    let win_start = cur.saturating_sub(48);
-    let win_end = (cur + 96).min(total);
+    // Cap live grid cards at 60 per batch so hover/scroll re-renders stay crisp even in 1000+ folders.
+    let win_start = cur.saturating_sub(20);
+    let win_end = (cur + 40).min(total);
     let zoom = this.reader_zoom.clamp(0.6, 2.0);
     let card_w = (176.0 * zoom).round();
     let thumb_h = (126.0 * zoom).round();
@@ -723,7 +726,7 @@ fn render_grid_overview_view(
         .content_start();
 
     if win_start > 0 {
-        let jump_prev = win_start.saturating_sub(48);
+        let jump_prev = win_start.saturating_sub(20);
         grid = grid.child(
             div()
                 .id("reader-grid-prev-batch")
@@ -753,8 +756,8 @@ fn render_grid_overview_view(
         let is_fav = this.is_favorite(&entry.path);
         let thumb = this.cache.get_thumb(&entry.path).or_else(|| {
             this.cache
-                .peek(&entry.path)
-                .map(|d| Arc::clone(&d.render_image))
+                .peek_render_dims(&entry.path)
+                .map(|(img, _, _)| img)
         });
         let cull_badge = this
             .smart_cull_report

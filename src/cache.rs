@@ -510,6 +510,18 @@ impl ImageCacheManager {
         self.entries.get(path).cloned()
     }
 
+    /// Lightweight per-frame lookup returning only `Arc<RenderImage>` and logical dimensions,
+    /// avoiding cloning `ImageMetadata` strings, EXIF fields, and histogram arrays during scrolling.
+    pub fn peek_render_dims(&self, path: &Path) -> Option<(Arc<RenderImage>, u32, u32)> {
+        self.entries.get(path).map(|d| {
+            (
+                Arc::clone(&d.render_image),
+                d.logical_width.max(1),
+                d.logical_height.max(1),
+            )
+        })
+    }
+
     pub fn get_thumb(&self, path: &Path) -> Option<Arc<RenderImage>> {
         self.thumbnails.get(path).cloned()
     }

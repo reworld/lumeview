@@ -103,7 +103,10 @@ pub fn render_root(
     if this.show_sort_menu && !show_sort_popover {
         this.show_sort_menu = false;
     }
-    let gallery_visible = enhanced && this.config.show_gallery && !this.entries.is_empty();
+    let gallery_visible = enhanced
+        && this.config.show_gallery
+        && !this.entries.is_empty()
+        && this.config.reading_mode != crate::reader_mode::ReadingMode::GridOverview;
     let filter_popup_bottom = 24.0 + if gallery_visible { 82.0 } else { 0.0 } + 30.0 + 4.0;
     let show_single_video_bar = !this.compare_active && is_video && this.active_video.is_some();
     let show_video_enhance_popover = show_single_video_bar
@@ -115,12 +118,15 @@ pub fn render_root(
     this.sync_active_mpv_bounds(compact_mode, show_single_video_bar);
     let show_inspector_panel =
         enhanced && !this.compare_active && this.config.show_inspector && has_media && !is_video;
-    let lazy_qnote =
-        if !this.compare_active && !is_video && (this.diag.is_any() || show_inspector_panel) {
-            this.active_quality_note()
-        } else {
-            None
-        };
+    let lazy_qnote = if !this.compare_active
+        && !is_video
+        && this.config.reading_mode == crate::reader_mode::ReadingMode::Single
+        && (this.diag.is_any() || show_inspector_panel)
+    {
+        this.active_quality_note()
+    } else {
+        None
+    };
     let show_single_anim_bar = !this.compare_active && is_anim_img && this.active_image.is_some();
     let is_reader_multi_mode = has_media
         && !this.compare_active
