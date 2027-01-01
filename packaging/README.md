@@ -10,6 +10,10 @@
   scoop install .\packaging\scoop\lumeview.json
   ```
 
-## WinGet（`winget/` 模板，计划于 `v0.6.5` 双语就绪后正式提交）
+## WinGet（`winget/`，含 `en-US` 与 `zh-CN` 双语清单）
 - 采用 `InstallerType: zip` + `NestedInstallerType: portable` 模式（无需管理员权限，自动注册 `lumeview` 便携命令别名）。
-- 待 `v0.6.5` 英文界面完成后，替换 `PackageVersion` 与 `InstallerSha256`，运行 `winget validate --manifest .\packaging\winget\` 通过后提交至 `microsoft/winget-pkgs`。
+- 发布 GitHub Release（例如 `v0.6.5`）后，运行配套脚本自动写入版本号与 `SHA256SUMS.txt` 中的哈希并执行 `winget validate`：
+  ```powershell
+  .\packaging\update-winget-manifest.ps1 -Version 0.6.5 -Sha256 <SHA256_FROM_RELEASE>
+  ```
+- 校验通过后将 `packaging\winget\` 下的 4 个 YAML 文件提交 PR 至 `microsoft/winget-pkgs` 的 `manifests/r/Reworld/LumeView/<version>/`。

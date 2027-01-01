@@ -1,5 +1,5 @@
 PackageIdentifier: Reworld.LumeView
-PackageVersion: 0.6.0
+PackageVersion: 0.6.5
 PackageLocale: en-US
 Publisher: reworld
 PublisherUrl: https://github.com/reworld
@@ -8,11 +8,17 @@ PackageName: LumeView
 PackageUrl: https://github.com/reworld/lumeview
 License: MIT
 LicenseUrl: https://github.com/reworld/lumeview/blob/main/LICENSE
-ShortDescription: Ultra-fast, lightweight GPU-accelerated image, camera RAW, and HDR video viewer built with Rust and GPUI.
+ShortDescription: Ultra-fast, lightweight GPU-accelerated image, camera RAW, manga/webtoon, and HDR video viewer.
+Description: |-
+  LumeView is a single-file portable Windows viewer built with Rust and GPUI (D3D11).
+  It supports standard images (JPEG, PNG, WebP, AVIF, HEIC, JPEG XL, SVG, EXR, HDR), camera RAW previews,
+  ICC color management, side-by-side comparison, smart burst/duplicate culling, manga/webtoon reading modes,
+  and optional libmpv/FFmpeg HDR video playback, with full English and Chinese UI localization.
 Tags:
   - image-viewer
   - photo-viewer
   - raw
+  - manga-reader
   - video-player
   - hdr
   - portable

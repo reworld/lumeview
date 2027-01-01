@@ -1,0 +1,26 @@
+PackageIdentifier: Reworld.LumeView
+PackageVersion: 0.6.5
+PackageLocale: zh-CN
+Publisher: reworld
+PublisherUrl: https://github.com/reworld
+PublisherSupportUrl: https://github.com/reworld/lumeview/issues
+PackageName: LumeView
+PackageUrl: https://github.com/reworld/lumeview
+License: MIT
+LicenseUrl: https://github.com/reworld/lumeview/blob/main/LICENSE
+ShortDescription: 极致轻快的单文件便携 GPU 图片、相机 RAW、漫画条漫与 HDR 视频浏览器。
+Description: |-
+  LumeView 是基于 Rust 与 GPUI (D3D11) 打造的 Windows 绿色单文件便携媒体浏览器，
+  支持主流图片（JPEG、PNG、WebP、AVIF、HEIC、JPEG XL、SVG、EXR、HDR）、相机 RAW 极速预览、
+  ICC 色彩管理、双图同步对比、连拍/重复图智能选片、双页漫画与条漫无极滚动阅读，
+  以及可选 libmpv / FFmpeg HDR 视频播放，完整支持中英双语界面实时切换。
+Tags:
+  - image-viewer
+  - photo-viewer
+  - raw
+  - manga-reader
+  - video-player
+  - hdr
+  - portable
+ManifestType: locale
+ManifestVersion: 1.6.0

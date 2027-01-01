@@ -57,7 +57,7 @@
 ### `v0.6.5` — 大文件治理、中英双语（i18n） & WinGet 官方源
 - [x] **E5. 大文件按需拆分（先拆再翻）**：已将 `src/ui/settings.rs`（2,839 行）+ `settings_shortcuts.rs` 拆分为 `src/ui/settings/`（`mod / components / general / shortcuts / file_assoc / video / about` 7 个模块），并将 `src/ui_compare.rs`（1,886 行）归位至 `src/ui/compare.rs`，大幅降低后续 i18n 与迭代回归面。
 - [x] **E2b. 全量中英双语（i18n）**：在结构拆稳后，新增零外部依赖的 `src/i18n.rs`（支持 `自动（跟随系统）` / `简体中文` / `English` 实时切换与 `config.json` 持久化，通过 Win32 `GetUserDefaultUILanguage` 自动识别系统语言），完成全部设置页、主界面、弹窗/帮助、对比视图、信息面板、交互 Toast 及底层模块文案的中英双语化。
-- [ ] **E1b. WinGet 官方便携源上架**：在英文界面与文档就绪后提交 `microsoft/winget-pkgs`（`InstallerType: zip` + `NestedInstallerType: portable`），承接国际用户安装与留存。
+- [ ] **E1b. WinGet 官方便携源上架**：已完成 `en-US` / `zh-CN` 双语 WinGet 清单、`update-winget-manifest.ps1` 自动更新脚本及本地 `winget validate` 校验通过（`InstallerType: zip` + `NestedInstallerType: portable`）；待正式发布 `v0.6.5` GitHub Release 后填入真实 `SHA256` 并向 `microsoft/winget-pkgs` 提 PR。
 
 ### `v0.7.0` — 轻量 3D LUT 滤镜预览与导出
 - [ ] **F1. 轻量 3D LUT 滤镜预览与导出（`.cube` / Hald CLUT PNG）**：
