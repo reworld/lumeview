@@ -68,31 +68,18 @@ fn render_double_page_view(
     canvas_w: f32,
     canvas_h: f32,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
-    let total = this.entries.len();
     let spread = this.reader_current_spread();
     let dir = this.config.reading_direction;
     let is_rtl = dir == ReadingDirection::Rtl;
     let zoom = this.reader_zoom.clamp(0.35, 3.0);
     let zoomed = zoom > 1.01;
-    let zoom_pct = (zoom * 100.0).round() as u32;
-
-    let page_label = match spread.as_slice() {
-        [] => format!("0 / {total}"),
-        [a] => format!("第 {} 页 / {total}", a + 1),
-        [a, b] => {
-            let lo = (*a).min(*b) + 1;
-            let hi = (*a).max(*b) + 1;
-            format!("第 {lo}–{hi} 页 / {total}")
-        }
-        _ => format!("第 {} 页 / {total}", this.current_index.unwrap_or(0) + 1),
-    };
 
     let single_page = spread.len() <= 1;
-    let avail_h = (canvas_h - 68.0).max(160.0);
-    let avail_w = (canvas_w - 28.0).max(200.0);
+    let avail_h = (canvas_h - 20.0).max(160.0);
+    let avail_w = (canvas_w - 24.0).max(200.0);
     let slot_max_w = if single_page {
         avail_w
     } else {
@@ -103,8 +90,7 @@ fn render_double_page_view(
         .min_w_full()
         .min_h_full()
         .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(56.0))
+        .py(px(10.0))
         .flex()
         .flex_row()
         .items_center()
@@ -223,7 +209,7 @@ fn render_double_page_view(
                     .id("reader-dp-zone-left")
                     .absolute()
                     .top_0()
-                    .bottom(px(52.0))
+                    .bottom_0()
                     .left_0()
                     .w(gpui::relative(0.28))
                     .cursor_pointer()
@@ -236,7 +222,7 @@ fn render_double_page_view(
                     .id("reader-dp-zone-right")
                     .absolute()
                     .top_0()
-                    .bottom(px(52.0))
+                    .bottom_0()
                     .right_0()
                     .w(gpui::relative(0.28))
                     .cursor_pointer()
@@ -245,151 +231,6 @@ fn render_double_page_view(
                     })),
             )
         })
-        // Bottom floating reading HUD
-        .child(
-            div()
-                .absolute()
-                .bottom(px(12.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    glass_bar_surface(div(), p, liquid_glass, 999.0, true, true)
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_xs()
-                        .child(glass_highlight_strip(p, liquid_glass))
-                        .child(
-                            div()
-                                .id("reader-dp-prev")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(p.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, w, cx| t.navigate(-1, w, cx)))
-                                .child("‹ 上一页"),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .child(page_label),
-                        )
-                        .child(
-                            div()
-                                .id("reader-dp-next")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(p.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, w, cx| t.navigate(1, w, cx)))
-                                .child("下一页 ›"),
-                        )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
-                        .child(
-                            div()
-                                .id("reader-dp-zout")
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(p.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.reader_zoom_by(1.0 / 1.2, cx);
-                                }))
-                                .child("−"),
-                        )
-                        .child(
-                            div()
-                                .id("reader-dp-zreset")
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(if zoomed { p.accent } else { p.text_muted })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.reader_reset_zoom(cx);
-                                }))
-                                .child(format!("{zoom_pct}%")),
-                        )
-                        .child(
-                            div()
-                                .id("reader-dp-zin")
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(p.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.reader_zoom_by(1.2, cx);
-                                }))
-                                .child("+"),
-                        )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
-                        .child(
-                            div()
-                                .id("reader-dp-dir")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(if is_rtl { p.accent } else { p.text_muted })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.toggle_reading_direction(cx);
-                                }))
-                                .child(dir.short_label()),
-                        )
-                        .child(
-                            div()
-                                .id("reader-dp-cover")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(if this.config.reader_cover_single {
-                                    p.accent
-                                } else {
-                                    p.text_dim
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.toggle_reader_cover_single(cx);
-                                }))
-                                .child(if this.config.reader_cover_single {
-                                    "封面单页 ✓"
-                                } else {
-                                    "封面单页"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("reader-dp-single")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(p.text_muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                                .on_click(cx.listener(|t, _, w, cx| {
-                                    t.set_reading_mode(ReadingMode::Single, w, cx);
-                                }))
-                                .child("单页"),
-                        ),
-                ),
-        )
 }
 
 fn render_vertical_flow_view(
@@ -397,7 +238,7 @@ fn render_vertical_flow_view(
     seamless: bool,
     canvas_w: f32,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let total = this.entries.len();
@@ -408,7 +249,6 @@ fn render_vertical_flow_view(
     let win_end = (cur + 8).min(total);
     let width_pct = this.config.reader_flow_width_pct.clamp(50, 100) as f32 / 100.0;
     let zoom = this.reader_zoom.clamp(0.35, 3.0);
-    let zoom_pct = (zoom * 100.0).round() as u32;
 
     // Compute exact column width in pixels so every image gets an exact aspect-matched height
     // (eliminating Taffy intrinsic-height letterboxing and ensuring 0px seamless stitching).
@@ -555,9 +395,6 @@ fn render_vertical_flow_view(
         );
     }
 
-    // Bottom breathing room so the last page isn't covered by the floating HUD pill
-    stack = stack.child(div().h(px(56.0)));
-
     let scroll_inner = div()
         .min_w_full()
         .flex()
@@ -589,121 +426,12 @@ fn render_vertical_flow_view(
                 .track_scroll(&this.reader_flow_scroll)
                 .child(scroll_inner),
         )
-        .child(
-            div().absolute().bottom(px(12.0)).right(px(16.0)).child(
-                glass_bar_surface(div(), p, liquid_glass, 999.0, true, true)
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_xs()
-                    .child(glass_highlight_strip(p, liquid_glass))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child(format!(
-                                "{} · 第 {}/{} 页",
-                                if seamless {
-                                    "条漫无缝"
-                                } else {
-                                    "连续卷轴"
-                                },
-                                cur + 1,
-                                total
-                            )),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
-                    .child(
-                        div()
-                            .id("reader-flow-zout")
-                            .px(px(5.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                            .on_click(cx.listener(|t, _, _, cx| {
-                                t.reader_zoom_by(1.0 / 1.2, cx);
-                            }))
-                            .child("−"),
-                    )
-                    .child(
-                        div()
-                            .id("reader-flow-zreset")
-                            .px(px(5.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(if (zoom - 1.0).abs() > 0.02 {
-                                p.accent
-                            } else {
-                                p.text_muted
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                            .on_click(cx.listener(|t, _, _, cx| {
-                                t.reader_reset_zoom(cx);
-                            }))
-                            .child(format!("{zoom_pct}%")),
-                    )
-                    .child(
-                        div()
-                            .id("reader-flow-zin")
-                            .px(px(5.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                            .on_click(cx.listener(|t, _, _, cx| {
-                                t.reader_zoom_by(1.2, cx);
-                            }))
-                            .child("+"),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(p.border))
-                    .child(
-                        div()
-                            .id("reader-flow-toggle-seamless")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(p.accent)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover))
-                            .on_click(cx.listener(move |t, _, w, cx| {
-                                let next = if seamless {
-                                    ReadingMode::VerticalFlow
-                                } else {
-                                    ReadingMode::WebtoonSeamless
-                                };
-                                t.set_reading_mode(next, w, cx);
-                            }))
-                            .child(if seamless { "切卷轴" } else { "切无缝" }),
-                    )
-                    .child(
-                        div()
-                            .id("reader-flow-single")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                            .on_click(cx.listener(|t, _, w, cx| {
-                                t.set_reading_mode(ReadingMode::Single, w, cx);
-                            }))
-                            .child("单页"),
-                    ),
-            ),
-        )
 }
 
 fn render_grid_overview_view(
     this: &LumeView,
     p: Palette,
-    liquid_glass: bool,
+    _liquid_glass: bool,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let total = this.entries.len();
@@ -718,7 +446,6 @@ fn render_grid_overview_view(
     let mut grid = div()
         .w_full()
         .p(px(16.0))
-        .pb(px(64.0))
         .flex()
         .flex_row()
         .flex_wrap()
@@ -916,39 +643,6 @@ fn render_grid_overview_view(
                 .size_full()
                 .overflow_y_scroll()
                 .child(grid),
-        )
-        .child(
-            div().absolute().bottom(px(12.0)).right(px(16.0)).child(
-                glass_bar_surface(div(), p, liquid_glass, 999.0, true, true)
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_xs()
-                    .child(glass_highlight_strip(p, liquid_glass))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .child(format!("网格总览 · 共 {total} 项")),
-                    )
-                    .child(
-                        div()
-                            .id("reader-grid-exit")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(p.accent)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.surface_hover))
-                            .on_click(cx.listener(|t, _, w, cx| {
-                                t.set_reading_mode(ReadingMode::Single, w, cx);
-                            }))
-                            .child("返回单页 (Esc)"),
-                    ),
-            ),
         )
 }
 

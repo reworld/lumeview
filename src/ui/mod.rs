@@ -562,6 +562,41 @@ fn render_status_bar(
             this.compare_view_mode.label(),
             zoom_pct
         )
+    } else if this.is_reader_multi_mode() && !this.entries.is_empty() {
+        let idx = this.current_index.unwrap_or(0) + 1;
+        let total = this.entries.len();
+        let zoom_pct = (this.reader_zoom * 100.0).round() as u32;
+        match this.config.reading_mode {
+            crate::reader_mode::ReadingMode::DoublePage => {
+                let spread = this.reader_current_spread();
+                let page_part = match spread.as_slice() {
+                    [a, b] => format!("第 {}–{} 页 / {total}", (*a).min(*b) + 1, (*a).max(*b) + 1),
+                    [a] => format!("第 {} 页 / {total}", a + 1),
+                    _ => format!("{idx}/{total}"),
+                };
+                format!(
+                    "漫画双页  ·  {page_part}  ·  {}  ·  {}  ·  {zoom_pct}%",
+                    this.config.reading_direction.short_label(),
+                    if this.config.reader_cover_single {
+                        "封面单页"
+                    } else {
+                        "封面双页"
+                    }
+                )
+            }
+            crate::reader_mode::ReadingMode::VerticalFlow => format!(
+                "连续卷轴  ·  {idx}/{total}  ·  宽 {}%  ·  缩放 {zoom_pct}%",
+                this.config.reader_flow_width_pct
+            ),
+            crate::reader_mode::ReadingMode::WebtoonSeamless => format!(
+                "条漫无缝  ·  {idx}/{total}  ·  宽 {}%  ·  缩放 {zoom_pct}%",
+                this.config.reader_flow_width_pct
+            ),
+            crate::reader_mode::ReadingMode::GridOverview => {
+                format!("网格总览  ·  共 {total} 项  ·  当前 #{idx}  ·  缩放 {zoom_pct}%")
+            }
+            crate::reader_mode::ReadingMode::Single => format!("{idx}/{total}"),
+        }
     } else if let Some(entry) = this.current_entry() {
         let idx = this.current_index.unwrap_or(0) + 1;
         let total = this.entries.len();

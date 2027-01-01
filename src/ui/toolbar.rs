@@ -66,12 +66,13 @@ pub(super) fn compute_toolbar_overflow(
             .as_ref()
             .is_some_and(|i| i.meta.is_animated);
     let cmp_count = this.compare_selection.len();
+    let single_pro = this.is_single_pro_mode();
 
     let mut items = vec![ToolbarOverflowItem {
         id: "tb-zlock",
         label: "锁缩放".into(),
-        active: this.config.lock_zoom,
-        enabled: true,
+        active: single_pro && this.config.lock_zoom,
+        enabled: single_pro,
         accent: None,
         sep_before: false,
         est_w: estimate_btn_width("锁缩放"),
@@ -79,7 +80,7 @@ pub(super) fn compute_toolbar_overflow(
     }];
 
     // Video already has its own bottom playback bar; only show play/pause here for animated images (GIF/WebP/APNG).
-    if !this.compare_active && is_anim {
+    if single_pro && is_anim {
         let playing = this.anim_playing;
         let label = if playing { "暂停" } else { "播放" };
         items.push(ToolbarOverflowItem {
@@ -99,7 +100,7 @@ pub(super) fn compute_toolbar_overflow(
             id: "tb-rotl",
             label: "左转".into(),
             active: false,
-            enabled: has_img && !this.compare_active,
+            enabled: has_img && single_pro,
             accent: None,
             sep_before: true,
             est_w: estimate_btn_width("左转"),
@@ -109,7 +110,7 @@ pub(super) fn compute_toolbar_overflow(
             id: "tb-rotr",
             label: "右转".into(),
             active: false,
-            enabled: has_img && !this.compare_active,
+            enabled: has_img && single_pro,
             accent: None,
             sep_before: false,
             est_w: estimate_btn_width("右转"),
@@ -118,8 +119,8 @@ pub(super) fn compute_toolbar_overflow(
         ToolbarOverflowItem {
             id: "tb-slide",
             label: "幻灯".into(),
-            active: this.slideshow_active,
-            enabled: this.entries.len() > 1 && !this.compare_active,
+            active: single_pro && this.slideshow_active,
+            enabled: this.entries.len() > 1 && single_pro,
             accent: None,
             sep_before: true,
             est_w: estimate_btn_width("幻灯"),
@@ -129,7 +130,7 @@ pub(super) fn compute_toolbar_overflow(
             id: "tb-copy",
             label: "复制".into(),
             active: false,
-            enabled: has_media && !this.compare_active,
+            enabled: has_media && single_pro,
             accent: None,
             sep_before: true,
             est_w: estimate_btn_width("复制"),
@@ -278,7 +279,12 @@ pub(super) fn render_toolbar(
                 .child(seg_pill_btn(
                     "tb-fit",
                     "适应",
-                    !this.compare_active && this.viewport.mode == ZoomMode::AutoFit,
+                    !this.compare_active
+                        && if this.is_reader_multi_mode() {
+                            (this.reader_zoom - 1.0).abs() < 0.02
+                        } else {
+                            this.viewport.mode == ZoomMode::AutoFit
+                        },
                     has_media && !this.compare_active,
                     p,
                     cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::AutoFit, cx)),
@@ -286,7 +292,12 @@ pub(super) fn render_toolbar(
                 .child(seg_pill_btn(
                     "tb-100",
                     "1:1",
-                    !this.compare_active && this.viewport.mode == ZoomMode::ActualSize,
+                    !this.compare_active
+                        && if this.is_reader_multi_mode() {
+                            this.reader_zoom >= 1.48
+                        } else {
+                            this.viewport.mode == ZoomMode::ActualSize
+                        },
                     has_media && !this.compare_active,
                     p,
                     cx.listener(|t, _, _, cx| t.set_zoom_mode(ZoomMode::ActualSize, cx)),
@@ -489,8 +500,9 @@ pub(super) fn render_toolbar(
             icons::IconMotion::NudgeUp,
             15.0,
             "缩略图条 (T)",
-            this.config.show_gallery,
-            true,
+            this.config.reading_mode != crate::reader_mode::ReadingMode::GridOverview
+                && this.config.show_gallery,
+            this.config.reading_mode != crate::reader_mode::ReadingMode::GridOverview,
             p,
             p.accent,
             this,

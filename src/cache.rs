@@ -704,6 +704,16 @@ impl ImageCacheManager {
             .collect()
     }
 
+    /// Drops all queued background thumbnail tasks so returning to single-image mode
+    /// gets 100% uncontended CPU/L3/disk bandwidth.
+    pub fn clear_pending_thumbs(&mut self) {
+        let mut q = self.thumb_queue.0.lock();
+        for task in q.paths.drain(..) {
+            self.in_flight_thumb.remove(&task.path);
+        }
+        q.dropped.clear();
+    }
+
     pub fn clear_pending_prefetch(&mut self) {
         let mut q = self.full_queue.0.lock();
         let active = q.active_target.clone();

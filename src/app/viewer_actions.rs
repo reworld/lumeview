@@ -217,6 +217,11 @@ impl LumeView {
             }
             self.reader_prefetch_active(Some(window), cx);
         } else {
+            // Immediately cancel any lingering multi-mode full/thumb background queue so
+            // single-image decoding regains 100% uncontended CPU and disk I/O bandwidth.
+            self.cache.bump_generation();
+            self.cache.clear_pending_prefetch();
+            self.cache.clear_pending_thumbs();
             // Restore single-image diagnostics if they were enabled.
             self.rebuild_diag_override(window, cx);
         }
