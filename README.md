@@ -5,7 +5,11 @@
 <h1 align="center">LumeView</h1>
 
 <p align="center">
-  <strong>极速、超轻量、原生 GPU 加速的 Windows 图片 / 相机真 RAW / 3D LUT 调色 / 漫画条漫 / HDR 视频浏览器与摄影选片工具</strong>
+  <strong>极速、超轻量、原生 GPU 加速的 Windows 图片 / 相机真 RAW / 3D LUT 调色 / 漫画条漫 / HDR 与在线流视频浏览器</strong>
+</p>
+
+<p align="center">
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a>
 </p>
 
 <p align="center">
@@ -38,7 +42,7 @@
 
 | 单文件绿色便携 | 原生 GPU 渲染 | 零依赖零打扰 | 全场景覆盖 |
 | :--- | :--- | :--- | :--- |
-| 约 **15.6 MiB**（CI 设 **19 MiB** 体积红线） | Direct3D 11 硬件管线，缩放拖动 `< 0.5 ms` | 零 Electron / WebView2 / .NET，启动零联网、零常驻 | 摄影选片、真 RAW 解码、3D LUT 与基础调色、条漫阅读、HDR 视频 |
+| 约 **15.6 MiB**（CI 设 **19 MiB** 体积红线） | Direct3D 11 硬件管线，缩放拖动 `< 0.5 ms` | 零 Electron / WebView2 / .NET，启动零联网、零常驻 | 摄影选片、真 RAW 调色导出、3D LUT、条漫阅读、HDR & 在线流视频 |
 
 ---
 
@@ -80,7 +84,7 @@
 2. 解压后直接运行 `lumeview.exe` 即可看图、阅读漫画/条漫与浏览相机 RAW（支持拖入文件/文件夹或直接命令行传参）。
 3. **可选增强**（均在软件右上角 **「设置」** 内一键完成）：
    - **默认看图软件与右键菜单**：「设置 → 文件关联」一键开启资源管理器右键菜单与三档格式预设（`极速核心 / 常用精简 / 全量`，纯当前用户 `HKCU` 无需管理员权限；支持 `--register` / `--unregister`）。
-   - **GPU 视频硬解、原声与 HDR**：「设置 → 视频与组件」一键下载并 SHA-256 校验官方 LGPL 构建的 `libmpv-2.dll` 和 `FFmpeg`。
+   - **GPU 视频硬解、HDR 与在线流播放**：「设置 → 视频与组件」一键下载并 SHA-256 校验官方 LGPL 构建的 `libmpv-2.dll`、`FFmpeg` 以及可选的 `yt-dlp`（用于直接打开 YouTube / Bilibili 等网页视频链接）。
    - **自定义快捷键与按需更新**：「设置 → 快捷键」可视化录制按键；「设置 → 关于与更新」手动按需检查新版本并校验后静默替换重启。
 
 ---
@@ -97,7 +101,8 @@
 - **独立 3D LUT 调色侧栏**：原生支持 `.cube` 与 Hald CLUT（PNG），内置 **27 款分类预设**（品牌胶片、电影色调、人像、黑白等），支持自定义 LUT 导入管理；视频播放时支持通过 `libmpv` 实时挂载 3D LUT。
 - **可量化基础调色、去雾与 5 段单调曲线**：内置曝光、对比度、高光、阴影、**暗通道去雾（Dehaze，正值去雾 / 负值柔雾）**、色温、色调、自然饱和度、饱和度、亮度锐化与 Fritsch-Carlson 5 段单调色调曲线（含实时曲线图与 5 套预设）。全部滑块支持直接拖动、色温/色调彩色轨道提示与双击单项归零。
 - **一键自动调色 & 白平衡吸管**：提供 **一键自动调色**（自动均衡曝光、白平衡、对比与黑白场，与 3D LUT 互斥防叠色冲突）、**自动白平衡**（中性加权 + Shades-of-Gray 融合估计）与 **点击白平衡吸管**（点击画面中性白/灰点采样 5×5 干净原图均值反算精准色温色调，可与 3D LUT 叠用）。
-- **无损管线与即时对比**：严格按 `去雾 → 基础调色 → 色调曲线 → 3D LUT → 亮度锐化` 串联渲染；支持 **`\` 键瞬间切换原图/调色后**、**50/50 分屏对比**，以及全分辨率 / 真 RAW 安全副本导出（绝不覆盖原文件）。
+- **多核流畅预览与吸顶快速导出**：拖动滑块时自动启用 1600px 多核交互代理保持顺滑跟手，松手后后台异步升级至全分辨率；调色栏底部常驻吸顶 **JPG / PNG 快速导出条**，无论调色 JPG 还是还原后的真 RAW 均可一键无损出片（绝不覆盖原文件）。
+- **无损管线与即时对比**：严格按 `去雾 → 基础调色 → 色调曲线 → 3D LUT → 亮度锐化` 串联渲染；支持 **`\` 键瞬间切换原图/调色后** 与 **50/50 分屏对比**。
 
 ### 📚 多模式画廊与漫画 / 条漫阅读（`Shift+M`）
 - **5 种阅读视图无缝切换**：**单页** / **双页对开** / **连续卷轴** / **条漫无缝** / **网格总览**，全模式支持 `+/-`、`0`、`Ctrl+滚轮` 自由缩放。
@@ -116,12 +121,13 @@
 - **4 种对比视图**（`Tab` 切换）：整图拼接（Collage）/ 同步视角（SyncedTile）/ 卷帘对比（SplitWipe，可拖动分割幕布）/ 叠图对比（Overlay，`0%–100%` 透明度与 `A↔B` 切换）。
 - 统一缩放、同步平移、统一视频播放/逐帧/倍速控制；每个槽位支持直接收藏（`★`）、换位与移出（`×`）。
 
-### 🎬 双引擎视频播放、HDR 与画质增强
-- **优先引擎 — 动态 `libmpv-2.dll`（推荐）**：仅播放视频时按需加载、停止即 `FreeLibrary` 卸载（纯看图零内存占用）；使用 `vo=gpu-next` + `d3d11` + `hwdec=auto-safe`，支持 WASAPI 原声、原生 HDR10/HLG 直通、**RTX VSR 2× 超分**、**RTX Video HDR**、**帧平滑/插帧**、多音轨/字幕加载（`.srt/.ass/.vtt`）、无损截帧（`Ctrl+Alt+S`）与 A-B 循环（`Ctrl+L`）。
+### 🎬 双引擎视频播放、HDR、补帧与在线流媒体（`Ctrl+U`）
+- **优先引擎 — 动态 `libmpv-2.dll`（推荐）**：仅播放视频时按需加载、停止即 `FreeLibrary` 卸载（纯看图零内存占用）；使用 `vo=gpu-next` + `d3d11` + `hwdec=auto-safe`，支持 WASAPI 原声、原生 HDR10/HLG 直通、**RTX VSR 2× 超分**、**RTX Video HDR**、**平滑插值 / `libplacebo` 运动补帧**、多音轨/字幕加载（`.srt/.ass/.vtt`）、无损截帧（`Ctrl+Alt+S`）与 A-B 循环（`Ctrl+L`）。
+- **在线网络视频直链与 `yt-dlp` 网页解析（`Ctrl+U`）**：顶部工具栏、极简模式底部悬浮胶囊、画布右键菜单与空画布均提供一键入口，自动识别剪贴板链接。支持 HTTP/HTTPS 直链、HLS (`.m3u8`)、DASH (`.mpd`)、RTSP/RTMP 与 NAS/WebDAV/Alist，安装可选组件 `yt-dlp` 后可直接打开 YouTube / Bilibili 等网页视频链接，且**完整支持补帧、RTX 超分、HDR 与 3D LUT 实时预览**。
 - **兜底与对比引擎 — 增强版 `FFmpeg / FFprobe`**：自动探测 D3D11VA 硬解（0 帧自动降级 CPU）、识别 HDR10/HLG/DoVi 并自动 `zscale + Hable` 色调映射、双段精准 Seek。
 
-### 📱 扁平极简 UI、双语切换、快捷键自定义与多屏适配
-- **深色 / 纯黑 (OLED) / 浅色三套主题 + 中英双语（i18n）**：零依赖原生简体中文 / English 实时切换；统一线性 SVG 矢量图标（悬停微动效可关闭）、微凹分段胶囊控件、顶部与底部双重 Priority+ 自动收束不截断。
+### 📱 暗房中性极简 UI、双语切换、快捷键自定义与多屏适配
+- **中性无色偏暗房美学 + 中英双语（i18n）**：深色 / 纯黑 (OLED) / 浅色三套中性色板避免干扰调色判断；去框化静谧控件、去嵌套扁平检视面板与更紧凑的 `40px` 工具栏；零依赖原生简体中文 / English 实时切换，统一线性 SVG 矢量图标（悬停微动效可关闭）与顶部/底部双重 Priority+ 自动收束。
 - **可视化快捷键编辑器**：在「设置 → 快捷键」内支持单源配置、实时按键录制、冲突检测与一键重置。
 - **原生右键集成与窄屏/手机 RDP 适配（`< 780px`，最小 `360×420`）**：集成 Windows 原生「打开方式…」（`Ctrl+Alt+O`）；窄屏下目录树与信息面板自动转为侧滑抽屉，适应模式支持左右滑动切图与底部单手触控栏。
 
@@ -134,7 +140,7 @@
 | **常规与专业图像** | `JPG / JPEG / JPE / JFIF / PNG / WebP / BMP / DIB / TIFF / ICO / TGA / PNM (PPM/PGM/PBM/PAM) / DDS / QOI / Farbfeld / HDR / EXR / JXL / AVIF / HEIC / HEIF / HIF` | 纯 Rust 原生解码（含 `moxcms` ICC→sRGB、透明白底导出、EXIF 方向）；`AVIF/HEIC/HEIF` 走 Windows 原生 WIC（零体积捆绑） |
 | **动图与矢量** | `GIF / APNG / 动图 WebP / SVG / SVGZ` | 逐帧播放控制 + 系统字体 SVG 渲染（`resvg`） |
 | **相机 RAW（19 种）** | `ARW / CR2 / CR3 / NEF / NRW / DNG / RAF / ORF / RW2 / PEF / SRW / ERF / MRW / 3FR / IIQ / SR2 / SRF / KDC / DCR` | 纯 Rust 机内高质量预览秒开 + 按需 `flashraw` 传感器真 RAW 解拜耳与全分辨率导出 |
-| **视频容器（20 种）** | `MP4 / M4V / MOV / MKV / WebM / AVI / WMV / FLV / MPG / MPEG / TS / MTS / M2TS / 3GP / OGV / MXF / F4V / ASF / VOB / RMVB` | 动态 `libmpv-2.dll` 优先 + 增强版 `FFmpeg` 兜底（含 HDR10 / HLG / DoVi 识别） |
+| **视频容器与网络流** | `MP4 / M4V / MOV / MKV / WebM / AVI / WMV / FLV / MPG / MPEG / TS / MTS / M2TS / 3GP / OGV / MXF / F4V / ASF / VOB / RMVB / M3U8 / MPD` 及 `HTTP(S) / RTSP / RTMP` 在线流 | 动态 `libmpv-2.dll` 优先 + 增强版 `FFmpeg` 兜底（含 HDR10 / HLG / DoVi 识别、补帧、RTX VSR/HDR 与可选 `yt-dlp` 网页解析） |
 
 ---
 
@@ -142,10 +148,11 @@
 
 无需手动配置环境变量，打开 **「设置 → 视频与组件」** 即可一键下载并校验官方 LGPL 构建至 `%LOCALAPPDATA%\LumeView\components\`（支持版本检查、更新与随时移除）：
 
-- **`libmpv-2.dll`**（单视频推荐，约 29 MB）：`zhongfly/mpv-winbuild` 官方 LGPL 构建 + `sha256.txt` 校验。
+- **`libmpv-2.dll`**（单视频与在线流推荐，约 29 MB）：`zhongfly/mpv-winbuild` 官方 LGPL 构建 + `sha256.txt` 校验。
 - **`FFmpeg / FFprobe`**（视频缩略图、对比模式与兜底播放，约 82 MB）：`BtbN/FFmpeg-Builds` 官方 LGPL 共享构建 + `checksums.sha256` 校验。
+- **`yt-dlp`**（可选网页视频解析，约 17 MB）：`yt-dlp/yt-dlp` 官方 Windows x64 单文件 `yt-dlp.exe` + `SHA2-256SUMS` 校验（播普通直链 / HLS / NAS 无需安装）。
 
-组件按优先级自动发现：`config.json` 自定义路径 → 环境变量（`LUMEVIEW_MPV`/`MPV_PATH`、`LUMEVIEW_FFMPEG`/`FFMPEG_PATH`）→ `%LOCALAPPDATA%\LumeView\components\` → `lumeview.exe` 同级目录 → 系统 `PATH`。
+组件按优先级自动发现：`config.json` 自定义路径 → 环境变量（`LUMEVIEW_MPV`/`MPV_PATH`、`LUMEVIEW_FFMPEG`/`FFMPEG_PATH`、`LUMEVIEW_YTDLP`/`YTDLP_PATH`）→ `%LOCALAPPDATA%\LumeView\components\` → `lumeview.exe` 同级目录 → 系统 `PATH`。
 
 > 纯看图、看 RAW 与漫画/条漫用户无需下载任何组件，100% 开箱即用。
 
@@ -175,7 +182,7 @@
 | `Ctrl+A` / `Ctrl+点击` / `Shift+点击` | 非对比模式全选 / 多选 / 区间选缩略图，拖动即可原生拖出到桌面或文件夹 |
 | `V / Ctrl+M`（面板内 `1–9` / `Tab`） | 快捷归档面板 / 一键复制或移动至预设槽位 / 切换复制与移动 |
 | `F2 / Delete / F5` | 重命名（联动同名 RAW）/ 移至回收站 / 刷新目录 |
-| `Ctrl+O / Ctrl+Shift+O / Ctrl+S` | 打开文件 / 打开文件夹 / 另存为 |
+| `Ctrl+O / Ctrl+Shift+O / Ctrl+U / Ctrl+S` | 打开文件 / 打开文件夹 / 打开网络视频链接 / 另存为 |
 | `Ctrl+Alt+O / Ctrl+C / Ctrl+Shift+C / Ctrl+E` | 系统「打开方式」 / 复制图片 / 复制路径 / 在资源管理器中定位 |
 
 ### 视频、对比模式与界面
