@@ -38,10 +38,10 @@ use crate::video::{
 };
 use crate::viewport::{Viewport, ZoomMode};
 use gpui::{
-    ClipboardItem, Context, ExternalPaths, FocusHandle, Image, ImageFormat, IntoElement,
-    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
-    UniformListScrollHandle, Window,
+    Bounds, ClipboardItem, Context, EntityInputHandler, ExternalPaths, FocusHandle, Image,
+    ImageFormat, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
+    UTF16Selection, UniformListScrollHandle, Window, point, px, size,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -75,8 +75,8 @@ pub enum SettingsTab {
 /// Unified single-viewport video player backed by either native `libmpv-2.dll` (D3D11VA + audio +
 /// HDR passthrough) or the built-in enhanced `FFmpeg` pipe fallback.
 pub enum ActiveVideoPlayer {
-    Mpv(MpvPlayer),
-    Ffmpeg(VideoPlayer),
+    Mpv(Box<MpvPlayer>),
+    Ffmpeg(Box<VideoPlayer>),
 }
 
 impl ActiveVideoPlayer {
@@ -303,6 +303,21 @@ pub enum LutSubTab {
     Adjust,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradingSliderKind {
+    Exposure,
+    Contrast,
+    Highlights,
+    Shadows,
+    Dehaze,
+    Temperature,
+    Tint,
+    Vibrance,
+    Saturation,
+    Sharpness,
+    Curve(usize),
+}
+
 #[derive(Clone, Debug)]
 pub struct SampledColor {
     pub x: u32,
@@ -334,6 +349,10 @@ pub struct LumeView {
     window_save_seq: u64,
     pub current_index: Option<usize>,
     pub active_image: Option<DecodedImage>,
+    /// Path that `active_image` corresponds to (guards export/copy against multi-mode scroll drift).
+    pub active_image_path: Option<PathBuf>,
+    /// True when `active_image` was loaded directly via True RAW toggle (outside `self.cache`).
+    pub active_image_true_raw_user: bool,
     /// Transformed GPU image when user rotates/flips.
     pub transformed_override: Option<(Arc<RenderImage>, u32, u32)>,
     pub transform: ViewTransform,
@@ -341,8 +360,15 @@ pub struct LumeView {
     pub diag: crate::color::DiagOptions,
     pub diag_override: Option<(Arc<RenderImage>, u32, u32)>,
     pub diag_gen: u64,
-    /// Cached downscaled BGRA proxy (`(src_ptr, w, h, bytes)`) for instant interactive slider grading.
-    pub grading_proxy_cache: Option<(usize, u32, u32, Arc<Vec<u8>>)>,
+    /// Shared atomic mirror of `diag_gen` so in-flight Stage-2 full-res grading aborts immediately on edit.
+    pub diag_gen_atomic: Arc<std::sync::atomic::AtomicU64>,
+    /// Single-flight gate for Stage-2 full-res grading jobs (prevents multi-GB thread/RAM pile-up).
+    pub stage2_grading_in_flight: bool,
+    pub stage2_grading_pending: bool,
+    /// Cached downscaled BGRA proxy (`(ImageId, w, h, bytes)`) for instant interactive slider grading.
+    pub grading_proxy_cache: Option<(gpui::ImageId, u32, u32, Arc<Vec<u8>>)>,
+    /// Captured inspector grading slider drag `(kind, track_origin_x, track_width)`.
+    pub active_grading_slider: Option<(GradingSliderKind, f32, f32)>,
     /// Active 3D LUT filter (`.cube`, Hald CLUT PNG, or built-in preset; non-destructive).
     pub active_lut: Option<Arc<crate::lut::Lut3D>>,
     pub custom_luts: Vec<Arc<crate::lut::Lut3D>>,
@@ -353,8 +379,8 @@ pub struct LumeView {
     pub color_grading: crate::lut::ColorGrading,
     pub lut_sub_tab: LutSubTab,
     pub inspector_tab: InspectorTab,
-    /// True while a background true-RAW sensor decode (`flashraw`) is in flight.
-    pub raw_sensor_decoding: bool,
+    /// Path currently undergoing a background true-RAW sensor decode (`flashraw`), if any.
+    pub raw_sensor_decoding_path: Option<PathBuf>,
     /// Lazily computed quality warning summary (only evaluated when Inspector or diagnostics open).
     active_quality_note: Option<(PathBuf, u32, u32, Option<String>)>,
     pub load_error: Option<String>,
@@ -409,12 +435,18 @@ pub struct LumeView {
     pub url_dialog_active: bool,
     pub url_dialog_input: String,
     pub url_dialog_error: Option<String>,
+    /// UTF-8 byte range of an in-progress CJK IME preedit composition inside the active dialog field.
+    pub ime_marked_range: Option<std::ops::Range<usize>>,
+    /// Asynchronously verified existing recent directories shown on the empty start page.
+    pub valid_recent_dirs: Vec<PathBuf>,
+    recent_dirs_probe_seq: u64,
     pub show_toolbar_overflow: bool,
     pub show_filter_overflow: bool,
     pub show_sort_menu: bool,
     pub show_reader_menu: bool,
     pub reader_zoom: f32,
     pub reader_flow_scroll: gpui::ScrollHandle,
+    pub reader_grid_scroll: gpui::ScrollHandle,
     /// Remembered height/width aspect ratio per path so virtualized vertical/webtoon scroll
     /// keeps stable spacer heights even after off-screen pages are unloaded.
     pub reader_aspect_cache: HashMap<PathBuf, f32>,
@@ -425,10 +457,9 @@ pub struct LumeView {
     pub context_menu_target: Option<PathBuf>,
     pub ctx_menu_expanded: bool,
     dir_watcher: Option<crate::dir_watch::DirWatcher>,
-    dir_watch_seen_seq: u64,
-    dir_watch_pending_since: Option<Instant>,
-    dir_watch_task_running: bool,
     dir_watch_gen: u64,
+    live_refresh_in_flight: bool,
+    live_refresh_dirty: bool,
     pub file_assoc_registered: bool,
     pub file_assoc_busy: bool,
     pub file_assoc_probing: bool,
@@ -480,6 +511,7 @@ pub struct LumeView {
     // On-demand Settings component detection & GitHub update state (zero startup network I/O).
     pub component_status: LocalComponentStatus,
     pub component_probing: bool,
+    pub component_probe_seq: u64,
     component_probed_once: bool,
     pub startup_tools_probed: bool,
     pub startup_assoc_probed: bool,
@@ -537,14 +569,20 @@ pub struct LumeView {
 }
 
 impl LumeView {
-    pub fn new(initial_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppConfig::load();
+    pub fn new(
+        config: AppConfig,
+        initial_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         crate::i18n::set_active_language(config.language);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
         let minimal_mode = config.start_minimal;
-        let has_initial_video = initial_paths.iter().any(|p| is_supported_video(p));
+        let has_initial_video = initial_paths
+            .iter()
+            .any(|p| is_supported_video(p) || is_stream_url(p));
         let derive_thumbs_init = !minimal_mode && config.show_gallery;
         let cache = if has_initial_video {
             let c = ImageCacheManager::new_with_video(
@@ -603,12 +641,18 @@ impl LumeView {
             window_save_seq: 0,
             current_index: None,
             active_image: None,
+            active_image_path: None,
+            active_image_true_raw_user: false,
             transformed_override: None,
             transform: ViewTransform::default(),
             diag: crate::color::DiagOptions::default(),
             diag_override: None,
             diag_gen: 0,
+            diag_gen_atomic: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stage2_grading_in_flight: false,
+            stage2_grading_pending: false,
             grading_proxy_cache: None,
+            active_grading_slider: None,
             active_lut: None,
             custom_luts: Vec::new(),
             lut_enabled: true,
@@ -618,7 +662,7 @@ impl LumeView {
             color_grading: crate::lut::ColorGrading::default(),
             lut_sub_tab: LutSubTab::Lut,
             inspector_tab: InspectorTab::Info,
-            raw_sensor_decoding: false,
+            raw_sensor_decoding_path: None,
             active_quality_note: None,
             load_error: None,
             loading_active: false,
@@ -672,12 +716,16 @@ impl LumeView {
             url_dialog_active: false,
             url_dialog_input: String::new(),
             url_dialog_error: None,
+            ime_marked_range: None,
+            valid_recent_dirs: Vec::new(),
+            recent_dirs_probe_seq: 0,
             show_toolbar_overflow: false,
             show_filter_overflow: false,
             show_sort_menu: false,
             show_reader_menu: false,
             reader_zoom: 1.0,
             reader_flow_scroll: gpui::ScrollHandle::new(),
+            reader_grid_scroll: gpui::ScrollHandle::new(),
             reader_aspect_cache: HashMap::new(),
             reader_last_canvas_w: 1000.0,
             show_video_enhance_menu: false,
@@ -685,10 +733,9 @@ impl LumeView {
             context_menu_target: None,
             ctx_menu_expanded: false,
             dir_watcher: None,
-            dir_watch_seen_seq: 0,
-            dir_watch_pending_since: None,
-            dir_watch_task_running: false,
             dir_watch_gen: 0,
+            live_refresh_in_flight: false,
+            live_refresh_dirty: false,
             file_assoc_registered: false,
             file_assoc_busy: false,
             file_assoc_probing: false,
@@ -738,6 +785,7 @@ impl LumeView {
 
             component_status: LocalComponentStatus::default(),
             component_probing: false,
+            component_probe_seq: 0,
             component_probed_once: false,
             startup_tools_probed: has_initial_video,
             startup_assoc_probed: false,
@@ -803,14 +851,16 @@ impl LumeView {
             this.open_paths(initial_paths, window, cx);
         }
 
-        // Defer secondary startup discovery (PATH scan for FFmpeg/libmpv + HKCU registry flags)
-        // off the UI thread so double-clicking a photo starts decoding at t=0ms with zero stalls.
+        // Defer secondary startup discovery (PATH scan for FFmpeg/libmpv + HKCU registry flags
+        // + recent-folder existence validation) off the UI thread so double-clicking a photo
+        // starts decoding at t=0ms with zero stalls and the start page never calls `is_dir()` on paint.
         let ff_ov = this.config.ffmpeg_path.clone();
         let mpv_ov = this.config.mpv_path.clone();
         let ytdlp_ov = this.config.ytdlp_path.clone();
+        let recent_snapshot = this.config.recent_dirs.clone();
         let need_tools = !has_initial_video;
         cx.spawn(async move |this, cx| {
-            let (tools, mpv_p, ytdlp_p, reg, ctx_reg) = cx
+            let (tools, mpv_p, ytdlp_p, reg, ctx_reg, valid_recents) = cx
                 .background_executor()
                 .spawn(async move {
                     let tools = if need_tools {
@@ -830,7 +880,13 @@ impl LumeView {
                     };
                     let reg = file_assoc::is_registered();
                     let ctx_reg = file_assoc::is_context_menu_registered();
-                    (tools, mpv_p, ytdlp_p, reg, ctx_reg)
+                    let valid_recents: Vec<PathBuf> = recent_snapshot
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .filter(|d| d.is_dir())
+                        .take(4)
+                        .collect();
+                    (tools, mpv_p, ytdlp_p, reg, ctx_reg, valid_recents)
                 })
                 .await;
             let _ = this.update(cx, |t, cx| {
@@ -844,6 +900,12 @@ impl LumeView {
                 t.file_assoc_registered = reg;
                 t.context_menu_registered = ctx_reg;
                 t.startup_assoc_probed = true;
+                if t.recent_dirs_probe_seq == 0 && t.valid_recent_dirs != valid_recents {
+                    t.valid_recent_dirs = valid_recents;
+                    if t.current_entry().is_none() {
+                        cx.notify();
+                    }
+                }
                 if t.show_settings {
                     cx.notify();
                 }
@@ -852,6 +914,36 @@ impl LumeView {
         .detach();
 
         this
+    }
+
+    /// Asynchronously refreshes `valid_recent_dirs` off the UI thread so the start page
+    /// never performs synchronous `GetFileAttributesW` / `stat` calls on every render frame.
+    pub(super) fn refresh_valid_recent_dirs_async(&mut self, cx: &mut Context<Self>) {
+        self.recent_dirs_probe_seq = self.recent_dirs_probe_seq.wrapping_add(1);
+        let seq = self.recent_dirs_probe_seq;
+        let snapshot = self.config.recent_dirs.clone();
+        cx.spawn(async move |this, cx| {
+            let valid: Vec<PathBuf> = cx
+                .background_executor()
+                .spawn(async move {
+                    snapshot
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .filter(|d| d.is_dir())
+                        .take(4)
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                if t.recent_dirs_probe_seq == seq && t.valid_recent_dirs != valid {
+                    t.valid_recent_dirs = valid;
+                    if t.current_entry().is_none() {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn palette(&self) -> Palette {
@@ -969,11 +1061,7 @@ impl LumeView {
         if !active.is_progressive_proxy {
             return;
         }
-        if !active.meta.raw_is_preview
-            && self
-                .current_entry()
-                .is_some_and(|e| crate::folder::is_supported_raw(&e.path))
-        {
+        if self.active_image_true_raw_user {
             return;
         }
         let drawn_phys_w = self.last_rect.2 * self.device_scale;
@@ -1109,8 +1197,11 @@ impl LumeView {
     /// Synchronizes the embedded `libmpv` Win32 child HWND bounds, zoom/pan, and overlay hiding.
     pub fn sync_active_mpv_bounds(&mut self, compact_mode: bool, show_video_controls: bool) {
         let overlay_blocking = self.compare_active
+            || self.video_error.is_some()
             || self.show_settings
             || self.show_help
+            || self.show_smart_cull
+            || self.show_reader_menu
             || self.show_quick_archive
             || self.rename_active
             || self.url_dialog_active
@@ -1264,8 +1355,10 @@ impl LumeView {
 
 impl Drop for LumeView {
     fn drop(&mut self) {
+        self.clear_smart_cull();
         self.dir_watcher = None;
         self.flush_window_bounds();
+        crate::config::flush_config_saver();
     }
 }
 

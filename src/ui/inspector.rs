@@ -928,7 +928,10 @@ fn render_lut_section(
         .active_image
         .as_ref()
         .is_none_or(|d| d.meta.raw_is_preview);
-    let raw_decoding = this.raw_sensor_decoding;
+    let raw_decoding = this
+        .raw_sensor_decoding_path
+        .as_deref()
+        .is_some_and(|p| this.current_entry().is_some_and(|e| e.path.as_path() == p));
 
     div()
         .flex()
@@ -1949,6 +1952,7 @@ fn render_grading_and_curve_section(
     #[allow(clippy::too_many_arguments)]
     fn adjust_row(
         id_prefix: &'static str,
+        slider_kind: crate::app::GradingSliderKind,
         label: &'static str,
         value_text: String,
         norm: f32,
@@ -1958,7 +1962,6 @@ fn render_grading_and_curve_section(
         p: Palette,
         on_minus: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
         on_plus: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
-        on_set_norm: impl Fn(&mut LumeView, f32, &mut Window, &mut Context<LumeView>) + 'static,
         on_reset: impl Fn(&mut LumeView, &mut Window, &mut Context<LumeView>) + 'static,
         cx: &mut Context<LumeView>,
     ) -> Div {
@@ -1989,21 +1992,10 @@ fn render_grading_and_curve_section(
 
         let track_geom = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
         let track_geom_down = track_geom.clone();
-        let track_geom_move = track_geom.clone();
-        let last_drag = std::rc::Rc::new(std::cell::Cell::new(f32::NAN));
-        let last_drag_move = last_drag.clone();
-        let on_set_rc = std::rc::Rc::new(on_set_norm);
-        let on_set_down = on_set_rc.clone();
-        let on_set_move = on_set_rc;
         let on_reset_rc = std::rc::Rc::new(on_reset);
         let on_reset_label = on_reset_rc.clone();
         let on_reset_track = on_reset_rc.clone();
         let on_reset_val = on_reset_rc;
-
-        let ratio_to_norm = move |r: f32| -> f32 {
-            let r = r.clamp(0.0, 1.0);
-            if bipolar { r * 2.0 - 1.0 } else { r }
-        };
 
         div()
             .flex()
@@ -2072,31 +2064,18 @@ fn render_grading_and_curve_section(
                         cx.listener(move |t, ev: &gpui::MouseDownEvent, w, cx| {
                             cx.stop_propagation();
                             if ev.click_count >= 2 {
+                                t.active_grading_slider = None;
                                 on_reset_track(t, w, cx);
                                 return;
                             }
                             let (ox, tw) = track_geom_down.get();
                             if tw > 1.0 {
+                                t.active_grading_slider = Some((slider_kind, ox, tw));
                                 let r = ((f32::from(ev.position.x) - ox) / tw).clamp(0.0, 1.0);
-                                last_drag.set(r);
-                                on_set_down(t, ratio_to_norm(r), w, cx);
+                                t.apply_grading_slider_ratio(slider_kind, r, w, cx);
                             }
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |t, ev: &gpui::MouseMoveEvent, w, cx| {
-                        if ev.pressed_button != Some(MouseButton::Left) {
-                            return;
-                        }
-                        let (ox, tw) = track_geom_move.get();
-                        if tw > 1.0 {
-                            let r = ((f32::from(ev.position.x) - ox) / tw).clamp(0.0, 1.0);
-                            let prev = last_drag_move.get();
-                            if prev.is_nan() || (r - prev).abs() >= 0.015 {
-                                last_drag_move.set(r);
-                                on_set_move(t, ratio_to_norm(r), w, cx);
-                            }
-                        }
-                    }))
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -2461,6 +2440,7 @@ fn render_grading_and_curve_section(
                         .gap(px(4.0))
                         .child(adjust_row(
                             "insp-adj-exp",
+                            crate::app::GradingSliderKind::Exposure,
                             tr("曝光", "Exposure"),
                             if grading.exposure.abs() < 0.05 {
                                 "0.0".to_string()
@@ -2494,15 +2474,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let ev = ((norm * 2.0).clamp(-2.0, 2.0) * 10.0).round() / 10.0;
-                                t.update_grading(|g| g.exposure = ev, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.exposure = 0.0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-con",
+                            crate::app::GradingSliderKind::Contrast,
                             tr("对比度", "Contrast"),
                             fmt_signed_i32(grading.contrast),
                             grading.contrast as f32 / 50.0,
@@ -2524,15 +2501,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.contrast = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.contrast = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-hi",
+                            crate::app::GradingSliderKind::Highlights,
                             tr("高光", "Highlights"),
                             fmt_signed_i32(grading.highlights),
                             grading.highlights as f32 / 50.0,
@@ -2554,15 +2528,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.highlights = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.highlights = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-sh",
+                            crate::app::GradingSliderKind::Shadows,
                             tr("阴影", "Shadows"),
                             fmt_signed_i32(grading.shadows),
                             grading.shadows as f32 / 50.0,
@@ -2584,15 +2555,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.shadows = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.shadows = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-dhz",
+                            crate::app::GradingSliderKind::Dehaze,
                             tr("去雾", "Dehaze"),
                             fmt_signed_i32(grading.dehaze),
                             grading.dehaze as f32 / 50.0,
@@ -2614,15 +2582,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.dehaze = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.dehaze = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-tmp",
+                            crate::app::GradingSliderKind::Temperature,
                             tr("色温", "Temp"),
                             fmt_signed_i32(grading.temperature),
                             grading.temperature as f32 / 50.0,
@@ -2644,15 +2609,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.temperature = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.temperature = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-tnt",
+                            crate::app::GradingSliderKind::Tint,
                             tr("色调", "Tint"),
                             fmt_signed_i32(grading.tint),
                             grading.tint as f32 / 50.0,
@@ -2674,15 +2636,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.tint = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.tint = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-vib",
+                            crate::app::GradingSliderKind::Vibrance,
                             tr("自然饱和", "Vibrance"),
                             fmt_signed_i32(grading.vibrance),
                             grading.vibrance as f32 / 50.0,
@@ -2704,15 +2663,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.vibrance = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.vibrance = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-sat",
+                            crate::app::GradingSliderKind::Saturation,
                             tr("饱和度", "Saturation"),
                             fmt_signed_i32(grading.saturation),
                             grading.saturation as f32 / 50.0,
@@ -2734,15 +2690,12 @@ fn render_grading_and_curve_section(
                                     cx,
                                 );
                             },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 50.0).round().clamp(-50.0, 50.0) as i32;
-                                t.update_grading(|g| g.saturation = nv, w, cx);
-                            },
                             |t, w, cx| t.update_grading(|g| g.saturation = 0, w, cx),
                             cx,
                         ))
                         .child(adjust_row(
                             "insp-adj-shp",
+                            crate::app::GradingSliderKind::Sharpness,
                             tr("锐度", "Sharpness"),
                             format!("{}", grading.sharpness),
                             grading.sharpness as f32 / 100.0,
@@ -2763,10 +2716,6 @@ fn render_grading_and_curve_section(
                                     w,
                                     cx,
                                 );
-                            },
-                            |t, norm, w, cx| {
-                                let nv = (norm * 100.0).round().clamp(0.0, 100.0) as i32;
-                                t.update_grading(|g| g.sharpness = nv, w, cx);
                             },
                             |t, w, cx| t.update_grading(|g| g.sharpness = 0, w, cx),
                             cx,
@@ -3015,6 +2964,7 @@ fn render_grading_and_curve_section(
                                     };
                                     adjust_row(
                                         id_prefix,
+                                        crate::app::GradingSliderKind::Curve(idx),
                                         curve_labels[idx],
                                         fmt_signed_i32(v),
                                         v as f32 / 30.0,
@@ -3041,10 +2991,6 @@ fn render_grading_and_curve_section(
                                                 w,
                                                 cx,
                                             );
-                                        },
-                                        move |t, norm, w, cx| {
-                                            let nv = (norm * 30.0).round().clamp(-30.0, 30.0) as i32;
-                                            t.update_grading(|g| g.curve[idx] = nv, w, cx);
                                         },
                                         move |t, w, cx| {
                                             t.update_grading(|g| g.curve[idx] = 0, w, cx);

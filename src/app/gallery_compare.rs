@@ -205,6 +205,8 @@ impl LumeView {
         if missing.is_empty() {
             return 0;
         }
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        self.clear_smart_cull();
 
         let old_idx = self.current_index.unwrap_or(0);
         let cur_path = self.current_entry().map(|e| e.path.clone());
@@ -215,6 +217,7 @@ impl LumeView {
             for img in dropped {
                 cx.drop_image(img, Some(window));
             }
+            self.reader_aspect_cache.remove(p);
             self.gallery_selection.remove(p);
             self.compare_selection.remove(p);
         }
@@ -557,7 +560,7 @@ impl LumeView {
                 if self.compare_selection.len() >= MAX_COMPARE_ITEMS {
                     break;
                 }
-                if self.gallery_selection.contains(&e.path) {
+                if !e.is_stream() && self.gallery_selection.contains(&e.path) {
                     self.compare_selection.add(e.path.clone());
                 }
             }
@@ -565,24 +568,29 @@ impl LumeView {
         }
         if self.compare_selection.is_empty() && !self.entries.is_empty() {
             let idx = self.current_index.unwrap_or(0).min(self.entries.len() - 1);
-            self.compare_selection.add(self.entries[idx].path.clone());
+            if !self.entries[idx].is_stream() {
+                self.compare_selection.add(self.entries[idx].path.clone());
+            }
             if self.entries.len() > 1 {
                 let next_idx = (idx + 1) % self.entries.len();
-                self.compare_selection
-                    .add(self.entries[next_idx].path.clone());
+                if !self.entries[next_idx].is_stream() {
+                    self.compare_selection
+                        .add(self.entries[next_idx].path.clone());
+                }
             }
         }
         if self.compare_selection.is_empty() {
             self.show_toast(
                 tr(
-                    "请先打开至少 1 个图片或视频",
-                    "Open at least 1 image or video first",
+                    "请先打开至少 1 个本地图片或视频（暂不支持对比网络流）",
+                    "Open at least 1 local image or video first (streams cannot be compared)",
                 ),
                 cx,
             );
             return;
         }
         self.promote_to_enhanced(window, cx);
+        self.clear_grading_override(window, cx);
         self.show_sort_menu = false;
         self.show_video_enhance_menu = false;
         self.show_filter_overflow = false;
@@ -617,7 +625,7 @@ impl LumeView {
         self.compare_selection.clear();
         let mut total_valid = 0usize;
         for p in paths {
-            if is_supported_media(&p) {
+            if !is_stream_url(&p) && is_supported_media(&p) {
                 total_valid += 1;
                 if self.compare_selection.len() < MAX_COMPARE_ITEMS {
                     self.compare_selection.add(p);
@@ -627,14 +635,15 @@ impl LumeView {
         if self.compare_selection.is_empty() {
             self.show_toast(
                 tr(
-                    "没有可用于对比的图片或视频",
-                    "No supported images or videos to compare",
+                    "没有可用于对比的本地图片或视频",
+                    "No supported local images or videos to compare",
                 ),
                 cx,
             );
             return;
         }
         self.selection_anchor = self.compare_selection.paths().first().cloned();
+        self.clear_grading_override(window, cx);
         self.show_sort_menu = false;
         self.show_video_enhance_menu = false;
         self.show_filter_overflow = false;
@@ -682,8 +691,11 @@ impl LumeView {
             let is_vid = self.entries.get(idx).is_some_and(ImageEntry::is_video);
             if is_vid {
                 if let Some(player) = self.active_video.as_mut() {
+                    let is_mpv = player.is_mpv();
                     player.play();
-                    self.video_awaiting_frame = true;
+                    if !is_mpv {
+                        self.video_awaiting_frame = true;
+                    }
                     self.ensure_video_poll_loop(window, cx);
                 } else if self.video_error.is_none() {
                     self.select_index(idx, window, cx);
@@ -713,7 +725,11 @@ impl LumeView {
             {
                 cx.drop_image(pimg, Some(window));
             }
-            drop(player);
+            cx.background_executor()
+                .spawn(async move {
+                    drop(player);
+                })
+                .detach();
         }
         if let Some(img) = frame {
             cx.drop_image(img, Some(window));
@@ -777,10 +793,32 @@ impl LumeView {
 
         let video_count = selected.iter().filter(|p| is_supported_video(p)).count();
         let max_dim = recommended_video_max_dim(video_count);
+        // Scale image tile decode cap by grid count so comparing 8-16 high-MP photos stays crisp
+        // without pinning 3-4+ GB of full 8K textures in RAM/VRAM simultaneously.
+        let image_tile_dim = if selected.len() <= 2 {
+            4096
+        } else if selected.len() <= 4 {
+            2560
+        } else if selected.len() <= 9 {
+            1920
+        } else {
+            1440
+        };
+        if video_count > 0 && !self.startup_tools_probed {
+            let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
+            self.video_tools = tools.clone();
+            self.cache.set_video_tools(tools);
+            self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
+            self.ytdlp_path = find_ytdlp(self.config.ytdlp_path.as_deref());
+            self.startup_tools_probed = true;
+        }
         let gen_id = self.cache.bump_generation();
         let mut need_img_poll = false;
 
         for path in &selected {
+            if is_stream_url(path) {
+                continue;
+            }
             if is_supported_video(path) {
                 if let Some(player) = self.compare_players.get_mut(path) {
                     player.set_max_dim(max_dim);
@@ -819,7 +857,11 @@ impl LumeView {
                                                 || !t.compare_selection.contains(&p)
                                                 || t.compare_players.contains_key(&p)
                                             {
-                                                drop(player);
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        drop(player);
+                                                    })
+                                                    .detach();
                                                 return;
                                             }
                                             player.set_speed(t.compare_speed);
@@ -853,7 +895,8 @@ impl LumeView {
                     self.compare_anim_frames.entry(path.clone()).or_insert(0);
                 }
             } else {
-                self.cache.request_full(path, 0, gen_id);
+                self.cache
+                    .request_full_with_dim(path, 0, gen_id, image_tile_dim);
                 need_img_poll = true;
             }
         }

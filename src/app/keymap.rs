@@ -85,21 +85,39 @@ impl KeyChord {
         out
     }
 
-    /// Parses a persisted shortcut string like `"Ctrl+Shift+O"`, `"F2"`, or `"["`.
+    /// Parses a persisted shortcut string like `"Ctrl+Shift+O"`, `"Ctrl++"`, `"+"`, `"F2"`, or `"["`.
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
+        if trimmed == "+" {
+            return Some(Self::plain("+"));
+        }
+
+        let (prefix, forced_plus) = if let Some(rest) = trimmed.strip_suffix("++") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return None;
+            }
+            (rest, true)
+        } else {
+            (trimmed, false)
+        };
+
         let mut ctrl = false;
         let mut shift = false;
         let mut alt = false;
-        let mut key_part: Option<String> = None;
+        let mut key_part: Option<String> = if forced_plus {
+            Some("+".to_string())
+        } else {
+            None
+        };
 
-        for token in trimmed.split('+') {
+        for token in prefix.split('+') {
             let t = token.trim();
             if t.is_empty() {
-                continue;
+                return None;
             }
             match t.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => ctrl = true,
@@ -676,11 +694,39 @@ pub fn find_conflict(
 
 /// Returns `Some(reason)` if `chord` is reserved for core window/navigation controls.
 pub fn reserved_chord_reason(chord: &KeyChord) -> Option<&'static str> {
+    use crate::i18n::tr;
+    if !chord.ctrl && !chord.alt && chord.key == "?" {
+        return Some(tr(
+            "? 保留用于打开快捷键帮助",
+            "? is reserved for opening shortcut help",
+        ));
+    }
     if !chord.ctrl && !chord.shift && !chord.alt {
         match chord.key.as_str() {
-            "escape" => return Some("Esc 保留用于关闭弹窗与退出模式"),
-            "f1" => return Some("F1 保留用于打开快捷键帮助"),
-            "f11" => return Some("F11 保留用于全屏切换"),
+            "escape" => {
+                return Some(tr(
+                    "Esc 保留用于关闭弹窗与退出模式",
+                    "Esc is reserved for closing dialogs and exiting modes",
+                ));
+            }
+            "f1" => {
+                return Some(tr(
+                    "F1 保留用于打开快捷键帮助",
+                    "F1 is reserved for opening shortcut help",
+                ));
+            }
+            "f11" => {
+                return Some(tr(
+                    "F11 保留用于全屏切换",
+                    "F11 is reserved for toggling fullscreen",
+                ));
+            }
+            "\\" => {
+                return Some(tr(
+                    "\\ 保留用于原图/调色对比切换",
+                    "\\ is reserved for toggling original/graded preview",
+                ));
+            }
             _ => {}
         }
     }
@@ -697,11 +743,19 @@ pub fn set_override(
         return Err(reason.to_string());
     }
     if let Some(conflict) = find_conflict(action, &new_chord, overrides) {
-        return Err(format!(
-            "按键 {} 已被「{}」占用",
-            new_chord.format_label(),
-            conflict.label()
-        ));
+        return Err(if crate::i18n::is_en() {
+            format!(
+                "Shortcut {} is already assigned to \"{}\"",
+                new_chord.format_label(),
+                conflict.label()
+            )
+        } else {
+            format!(
+                "按键 {} 已被「{}」占用",
+                new_chord.format_label(),
+                conflict.label()
+            )
+        });
     }
     if new_chord == action.default_chord() {
         overrides.remove(action.id());
@@ -852,6 +906,9 @@ mod tests {
             ("Delete", KeyChord::plain("delete")),
             ("Space", KeyChord::plain("space")),
             ("[", KeyChord::plain("[")),
+            ("+", KeyChord::plain("+")),
+            ("Ctrl++", KeyChord::ctrl("+")),
+            ("Ctrl+Shift++", KeyChord::ctrl_shift("+")),
         ];
         for (label, expected) in cases {
             let parsed = KeyChord::parse(label).expect("should parse");
@@ -860,7 +917,12 @@ mod tests {
         }
         assert!(KeyChord::parse("Escape").is_none());
         assert!(KeyChord::parse("Ctrl").is_none());
+        assert!(KeyChord::parse("Ctrl+").is_none());
+        assert!(KeyChord::parse("+++").is_none());
         assert!(KeyChord::from_keystroke("shift", false, true, false).is_none());
+        assert!(reserved_chord_reason(&KeyChord::plain("?")).is_some());
+        assert!(reserved_chord_reason(&KeyChord::shift("?")).is_some());
+        assert!(reserved_chord_reason(&KeyChord::plain("\\")).is_some());
     }
 
     #[test]

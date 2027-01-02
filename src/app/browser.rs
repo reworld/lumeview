@@ -39,6 +39,7 @@ impl LumeView {
 
     pub fn open_url_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.url_dialog_error = None;
+        self.ime_marked_range = None;
         if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
             && let Some(valid) = normalize_stream_url(&clip)
         {
@@ -48,6 +49,7 @@ impl LumeView {
         self.show_settings = false;
         self.show_help = false;
         self.show_quick_archive = false;
+        self.show_smart_cull = false;
         self.rename_active = false;
         self.context_menu_pos = None;
         self.show_video_enhance_menu = false;
@@ -60,12 +62,14 @@ impl LumeView {
     pub fn cancel_url_dialog(&mut self, cx: &mut Context<Self>) {
         self.url_dialog_active = false;
         self.url_dialog_error = None;
+        self.ime_marked_range = None;
         cx.notify();
     }
 
     pub fn clear_url_dialog(&mut self, cx: &mut Context<Self>) {
         self.url_dialog_input.clear();
         self.url_dialog_error = None;
+        self.ime_marked_range = None;
         cx.notify();
     }
 
@@ -78,10 +82,16 @@ impl LumeView {
                 .take(2048)
                 .collect();
             if !cleaned.is_empty() {
+                self.ime_marked_range = None;
                 if normalize_stream_url(&cleaned).is_some() || self.url_dialog_input.is_empty() {
                     self.url_dialog_input = cleaned;
                 } else {
-                    self.url_dialog_input.push_str(&cleaned);
+                    let cur_chars = self.url_dialog_input.chars().count();
+                    let remaining = 2048usize.saturating_sub(cur_chars);
+                    if remaining > 0 {
+                        self.url_dialog_input
+                            .extend(cleaned.chars().take(remaining));
+                    }
                 }
                 self.url_dialog_error = None;
                 cx.notify();
@@ -90,6 +100,7 @@ impl LumeView {
     }
 
     pub fn submit_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked_range = None;
         let Some(url) = normalize_stream_url(&self.url_dialog_input) else {
             self.url_dialog_error = Some(
                 tr(
@@ -119,6 +130,9 @@ impl LumeView {
         }
         self.clear_smart_cull();
         self.reader_aspect_cache.clear();
+        let _ = self.cache.bump_folder_epoch();
+        self.cache.clear_all_pending_full();
+        self.cache.clear_pending_thumbs();
         self.current_dir = None;
         self.dir_watcher = None;
         self.folder_empty_message = None;
@@ -342,9 +356,20 @@ impl LumeView {
     ) {
         self.clear_smart_cull();
         self.reader_aspect_cache.clear();
+        let _ = self.cache.bump_folder_epoch();
+        self.cache.clear_all_pending_full();
+        self.cache.clear_pending_thumbs();
+        self.cache.set_active_target(None);
         self.current_dir = Some(dir.clone());
         if self.config.record_recent_dir(&dir) {
             self.config.save();
+            self.valid_recent_dirs.retain(|d| {
+                !d.to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            });
+            self.valid_recent_dirs.insert(0, dir.clone());
+            self.valid_recent_dirs.truncate(4);
+            self.refresh_valid_recent_dirs_async(cx);
         }
         self.ext_filter = None;
         self.load_directory_async(dir, None, true, window, cx);
@@ -400,9 +425,16 @@ impl LumeView {
                             this.current_index = Some(idx);
                             this.request_visible_thumbs(idx);
                             this.center_gallery_on(idx);
-                            let gen_id = this.cache.bump_generation();
-                            this.schedule_prefetch(idx, gen_id);
-                            this.ensure_poll_loop(window, cx);
+                            if this.is_reader_multi_mode() {
+                                if this.config.reading_mode.is_vertical_flow() {
+                                    this.reader_scroll_to_index(idx);
+                                }
+                                this.reader_prefetch_active(Some(window), cx);
+                            } else {
+                                let gen_id = this.cache.bump_generation();
+                                this.schedule_prefetch(idx, gen_id);
+                                this.ensure_poll_loop(window, cx);
+                            }
                             this.update_window_title(window);
                             cx.notify();
                             return;
@@ -428,59 +460,67 @@ impl LumeView {
         if self
             .dir_watcher
             .as_ref()
-            .is_some_and(|w| w.dir() == dir.as_path())
+            .is_some_and(|w| w.dir() == dir.as_path() && w.is_alive())
         {
             return;
         }
-        self.dir_watcher = crate::dir_watch::DirWatcher::start(dir);
-        self.dir_watch_seen_seq = 0;
-        self.dir_watch_pending_since = None;
+        self.dir_watcher = crate::dir_watch::DirWatcher::start(dir.clone());
         self.dir_watch_gen = self.dir_watch_gen.wrapping_add(1);
+        let watch_gen = self.dir_watch_gen;
 
-        if self.dir_watcher.is_none() || self.dir_watch_task_running {
+        let Some(signal) = self.dir_watcher.as_ref().map(|w| w.signal()) else {
             return;
-        }
-        self.dir_watch_task_running = true;
+        };
         let weak_win = window.window_handle();
+        // Event-driven watcher loop: blocks in background thread with 0 Hz UI wakeups when idle,
+        // waking strictly on real media changes with 320ms quiet debounce and 1500ms max-wait cap.
         cx.spawn(async move |this, cx| {
+            let mut seen_seq = 0u64;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
+                let sig = signal.clone();
+                let next_seq = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let first_seq = sig.wait_for_change(seen_seq)?;
+                        let first_at = Instant::now();
+                        let mut latest = first_seq;
+                        while first_at.elapsed() < Duration::from_millis(1500) {
+                            let remain = Duration::from_millis(1500)
+                                .saturating_sub(first_at.elapsed())
+                                .min(Duration::from_millis(320));
+                            if remain.is_zero() {
+                                break;
+                            }
+                            match sig.wait_for_change_timeout(latest, remain) {
+                                Some(newer) => latest = newer,
+                                None => break,
+                            }
+                        }
+                        if sig.is_alive() { Some(latest) } else { None }
+                    })
                     .await;
-                let mut keep_going = false;
+                let Some(latest_seq) = next_seq else {
+                    break;
+                };
+                seen_seq = latest_seq;
+
+                let mut still_active = false;
+                let watch_dir = dir.clone();
                 let res = weak_win.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        let Some(watcher) = this.dir_watcher.as_ref() else {
-                            this.dir_watch_task_running = false;
-                            return;
-                        };
-                        keep_going = true;
-                        let watch_dir = watcher.dir().to_path_buf();
-                        let seq = watcher.change_seq();
-                        if this.current_dir.as_deref() != Some(watch_dir.as_path()) {
+                        if this.dir_watch_gen != watch_gen
+                            || this.current_dir.as_deref() != Some(watch_dir.as_path())
+                        {
                             return;
                         }
+                        still_active = true;
                         if this.ole_drag_in_progress || this.rename_active || this.scanning_dir {
                             return;
                         }
-                        if seq != this.dir_watch_seen_seq {
-                            this.dir_watch_seen_seq = seq;
-                            this.dir_watch_pending_since = Some(Instant::now());
-                            return;
-                        }
-                        if this
-                            .dir_watch_pending_since
-                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))
-                        {
-                            this.dir_watch_pending_since = None;
-                            this.refresh_directory_live_async(watch_dir, window, cx);
-                        }
+                        this.refresh_directory_live_async(watch_dir, window, cx);
                     });
                 });
-                if res.is_err() || !keep_going {
-                    let _ = this.update(cx, |this, _| {
-                        this.dir_watch_task_running = false;
-                    });
+                if res.is_err() || !still_active {
                     break;
                 }
             }
@@ -497,6 +537,12 @@ impl LumeView {
         if self.scanning_dir || self.current_dir.as_deref() != Some(dir.as_path()) {
             return;
         }
+        if self.live_refresh_in_flight {
+            self.live_refresh_dirty = true;
+            return;
+        }
+        self.live_refresh_in_flight = true;
+        self.live_refresh_dirty = false;
         let expected_scan_seq = self.scan_seq;
         let sort_by = self.config.sort_by;
         let sort_desc = self.config.sort_desc;
@@ -510,22 +556,68 @@ impl LumeView {
                 .await;
             let _ = weak_win.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
+                    this.live_refresh_in_flight = false;
+                    let need_retrigger = this.live_refresh_dirty;
+                    this.live_refresh_dirty = false;
                     if this.scan_seq != expected_scan_seq
                         || this.scanning_dir
                         || this.current_dir.as_deref() != Some(dir.as_path())
                     {
+                        if need_retrigger && this.current_dir.as_deref() == Some(dir.as_path()) {
+                            this.refresh_directory_live_async(dir, window, cx);
+                        }
                         return;
                     }
                     if entries_signature_eq(&this.all_entries, &scanned) {
+                        if need_retrigger {
+                            this.refresh_directory_live_async(dir, window, cx);
+                        }
                         return;
                     }
+
+                    // Diff old vs new entries so externally modified or removed files are evicted
+                    // from RAM/GPU caches and aspect caches (fixes Photoshop/Lightroom overwrite staleness).
+                    let old_stamps: HashMap<&Path, (u64, Option<std::time::SystemTime>)> = this
+                        .all_entries
+                        .iter()
+                        .map(|e| (e.path.as_path(), (e.size_bytes, e.modified)))
+                        .collect();
+                    let new_stamps: HashMap<&Path, (u64, Option<std::time::SystemTime>)> = scanned
+                        .iter()
+                        .map(|e| (e.path.as_path(), (e.size_bytes, e.modified)))
+                        .collect();
+                    let mut changed_paths: Vec<PathBuf> = Vec::new();
+                    for (old_p, old_sig) in &old_stamps {
+                        match new_stamps.get(old_p) {
+                            None => changed_paths.push((*old_p).to_path_buf()),
+                            Some(new_sig) if new_sig != old_sig => {
+                                changed_paths.push((*old_p).to_path_buf());
+                            }
+                            _ => {}
+                        }
+                    }
                     let keep_path = this.current_entry().map(|e| e.path.clone());
-                    let already_loaded_same = keep_path.as_deref().is_some_and(|p| {
-                        this.current_entry().is_some_and(|e| e.path.as_path() == p)
-                            && (this.active_image.is_some()
-                                || this.active_video.is_some()
-                                || this.loading_active)
-                    });
+                    let active_modified = keep_path
+                        .as_ref()
+                        .is_some_and(|kp| changed_paths.iter().any(|cp| cp == kp));
+                    for p in &changed_paths {
+                        let dropped = this.cache.remove_path(p);
+                        for img in dropped {
+                            cx.drop_image(img, Some(window));
+                        }
+                        this.reader_aspect_cache.remove(p);
+                    }
+                    if !changed_paths.is_empty() {
+                        this.clear_smart_cull();
+                    }
+
+                    let already_loaded_same = !active_modified
+                        && keep_path.as_deref().is_some_and(|p| {
+                            this.current_entry().is_some_and(|e| e.path.as_path() == p)
+                                && (this.active_image.is_some()
+                                    || this.active_video.is_some()
+                                    || this.loading_active)
+                        });
                     let compare_missing = this.compare_active
                         && this
                             .compare_selection
@@ -537,6 +629,7 @@ impl LumeView {
                     this.refresh_fav_count();
                     if already_loaded_same && !this.compare_active {
                         this.entries = this.compute_filtered_entries();
+                        this.clamp_gallery_scroll();
                         if !this.gallery_selection.is_empty() {
                             let visible_set: HashSet<&Path> =
                                 this.entries.iter().map(|e| e.path.as_path()).collect();
@@ -547,7 +640,9 @@ impl LumeView {
                             && let Some(idx) = this.entries.iter().position(|e| &e.path == kp)
                         {
                             this.current_index = Some(idx);
-                            if !this.minimal_mode {
+                            if this.is_reader_multi_mode() {
+                                this.reader_prefetch_active(Some(window), cx);
+                            } else if !this.minimal_mode {
                                 this.request_visible_thumbs(idx);
                                 this.center_gallery_on(idx);
                                 let gen_id = this.cache.bump_generation();
@@ -556,17 +651,38 @@ impl LumeView {
                             }
                             this.update_window_title(window);
                             cx.notify();
+                            if need_retrigger {
+                                this.refresh_directory_live_async(dir, window, cx);
+                            }
                             return;
                         }
                     }
-                    this.apply_entries_filter(keep_path, window, cx);
+                    this.apply_entries_filter(keep_path.clone(), window, cx);
+                    if active_modified
+                        && let Some(kp) = keep_path
+                        && let Some(idx) = this.entries.iter().position(|e| e.path == kp)
+                    {
+                        this.select_index(idx, window, cx);
+                    }
                     if compare_missing {
                         this.compare_sync_resources(window, cx);
+                    }
+                    if need_retrigger {
+                        this.refresh_directory_live_async(dir, window, cx);
                     }
                 });
             });
         })
         .detach();
+    }
+
+    pub(super) fn clamp_gallery_scroll(&mut self) {
+        let max_scroll = (self.entries.len() as f32 * crate::ui::GALLERY_ITEM_PITCH
+            - self.last_window_width.max(320.0))
+        .max(0.0);
+        if self.gallery_scroll_offset > max_scroll {
+            self.gallery_scroll_offset = max_scroll;
+        }
     }
 
     pub fn effective_show_raw(&self) -> bool {
@@ -840,6 +956,7 @@ impl LumeView {
         }
 
         self.folder_empty_message = None;
+        self.clamp_gallery_scroll();
         if self.compare_active {
             self.current_index = preserve_path
                 .and_then(|p| self.entries.iter().position(|e| e.path == p))
@@ -853,11 +970,25 @@ impl LumeView {
             self.current_index = Some(idx);
             self.request_visible_thumbs(idx);
             self.center_gallery_on(idx);
+            if self.is_reader_multi_mode() {
+                if self.config.reading_mode.is_vertical_flow() {
+                    self.reader_scroll_to_index(idx);
+                }
+                self.reader_prefetch_active(Some(window), cx);
+            } else {
+                self.ensure_poll_loop(window, cx);
+            }
             self.update_window_title(window);
             cx.notify();
             return;
         }
         self.select_index(0, window, cx);
+        if self.is_reader_multi_mode() {
+            if self.config.reading_mode.is_vertical_flow() {
+                self.reader_scroll_to_index(0);
+            }
+            self.reader_prefetch_active(Some(window), cx);
+        }
     }
 
     pub fn set_media_filter(
@@ -915,6 +1046,12 @@ impl LumeView {
         {
             self.current_index = Some(idx);
             self.center_gallery_on(idx);
+            if self.is_reader_multi_mode() {
+                if self.config.reading_mode.is_vertical_flow() {
+                    self.reader_scroll_to_index(idx);
+                }
+                self.reader_prefetch_active(Some(window), cx);
+            }
         }
         self.update_window_title(window);
         self.show_toast(

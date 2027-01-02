@@ -57,6 +57,8 @@ pub struct FolderTreeState {
     /// Cached visible rows wrapped in `Arc` for O(1) virtualized list sharing across drag frames.
     cached_rows: Arc<Vec<FlatFolderRow>>,
     rows_dirty: bool,
+    /// True whenever expanded nodes may require background directory enumeration.
+    pub pending_loads_dirty: bool,
 }
 
 impl Default for FolderTreeState {
@@ -80,6 +82,7 @@ impl FolderTreeState {
             generation: 0,
             cached_rows: Arc::new(Vec::new()),
             rows_dirty: true,
+            pending_loads_dirty: true,
         }
     }
 
@@ -103,11 +106,13 @@ impl FolderTreeState {
         let changed = self.root.as_deref() != Some(dir.as_path());
         self.root = Some(dir.clone());
         if changed {
+            self.generation = self.generation.wrapping_add(1);
             self.children_cache.remove(&dir);
-            self.loading_dirs.remove(&dir);
+            self.loading_dirs.clear();
         }
         self.expanded.insert(dir);
         self.rows_dirty = true;
+        self.pending_loads_dirty = true;
     }
 
     /// Moves the tree root up one level, or to the drives list when already at a drive root.
@@ -116,11 +121,12 @@ impl FolderTreeState {
         let Some(root) = self.root.clone() else {
             return;
         };
+        self.generation = self.generation.wrapping_add(1);
+        self.loading_dirs.clear();
         if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
             let parent_buf = parent.to_path_buf();
             self.root = Some(parent_buf.clone());
             self.children_cache.remove(&parent_buf);
-            self.loading_dirs.remove(&parent_buf);
             self.expanded.insert(parent_buf);
             self.expanded.insert(root);
         } else {
@@ -128,6 +134,7 @@ impl FolderTreeState {
             self.drives = list_available_drives();
         }
         self.rows_dirty = true;
+        self.pending_loads_dirty = true;
     }
 
     /// Keeps the current root when `dir` is already inside it, expanding all ancestors
@@ -165,6 +172,7 @@ impl FolderTreeState {
         }
         if changed {
             self.rows_dirty = true;
+            self.pending_loads_dirty = true;
         }
     }
 
@@ -176,28 +184,26 @@ impl FolderTreeState {
             false
         } else {
             self.expanded.insert(path.to_path_buf());
+            self.pending_loads_dirty = true;
             true
         };
         self.rows_dirty = true;
         now_expanded
     }
 
-    /// Clears cached listings and marks expanded nodes for fresh background enumeration.
+    /// Clears cached listings and marks expanded nodes for fresh background enumeration
+    /// (performs zero blocking `is_dir()` disk I/O on the UI thread).
     pub fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.drives = list_available_drives();
         self.children_cache.clear();
         self.has_subdirs_cache.clear();
         self.loading_dirs.clear();
-        self.expanded.retain(|p| p.is_dir());
         if let Some(root) = self.root.clone() {
-            if !root.is_dir() {
-                self.root = None;
-            } else {
-                self.expanded.insert(root);
-            }
+            self.expanded.insert(root);
         }
         self.rows_dirty = true;
+        self.pending_loads_dirty = true;
     }
 
     /// Display label for the current tree root header.
@@ -215,34 +221,44 @@ impl FolderTreeState {
 
     /// Collects expanded visible directories whose children are not cached or already loading,
     /// marking them in-flight and returning `(generation, dirs)` for background enumeration.
+    /// Uses zero-clone reference traversal and short-circuits in O(1) when `!pending_loads_dirty`.
     pub fn take_pending_loads(&mut self) -> (u64, Vec<PathBuf>) {
+        if !self.pending_loads_dirty {
+            return (self.generation, Vec::new());
+        }
+        self.pending_loads_dirty = false;
         let mut pending = Vec::new();
-        let top_paths: Vec<PathBuf> = match &self.root {
-            Some(root) => vec![root.clone()],
-            None => self.drives.clone(),
-        };
-        for path in top_paths {
-            self.collect_pending_under(&path, 0, &mut pending);
+        match &self.root {
+            Some(root) => self.collect_pending_ref(root, 0, &mut pending),
+            None => {
+                for drive in &self.drives {
+                    self.collect_pending_ref(drive, 0, &mut pending);
+                }
+            }
+        }
+        for p in &pending {
+            self.loading_dirs.insert(p.clone());
         }
         (self.generation, pending)
     }
 
-    fn collect_pending_under(&mut self, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    fn collect_pending_ref(&self, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if depth > MAX_TREE_DEPTH || !self.expanded.contains(dir) {
             return;
         }
-        if let Some(children) = self.children_cache.get(dir).cloned() {
+        if let Some(children) = self.children_cache.get(dir) {
             for child in children {
                 if self.expanded.contains(&child.path) {
-                    self.collect_pending_under(&child.path, depth + 1, out);
+                    self.collect_pending_ref(&child.path, depth + 1, out);
                 }
             }
-        } else if self.loading_dirs.insert(dir.to_path_buf()) {
+        } else if !self.loading_dirs.contains(dir) {
             out.push(dir.to_path_buf());
         }
     }
 
-    /// Applies asynchronously enumerated children for `dir`, discarding stale generations.
+    /// Applies asynchronously enumerated children for `dir`, discarding stale generations
+    /// and pruning any deleted descendants from `self.expanded` without blocking the UI thread.
     pub fn apply_loaded_children(
         &mut self,
         gen_id: u64,
@@ -254,10 +270,27 @@ impl FolderTreeState {
         }
         self.loading_dirs.remove(&dir);
         sort_folder_nodes(&mut children, self.sort_by, self.sort_desc);
+        let live_children: HashSet<&Path> = children.iter().map(|c| c.path.as_path()).collect();
+        self.expanded.retain(|p| {
+            if p.as_path() == dir.as_path() {
+                return true;
+            }
+            if let Ok(rel) = p.strip_prefix(&dir)
+                && let Some(first) = rel.components().next()
+            {
+                let immediate = dir.join(first.as_os_str());
+                return live_children.contains(immediate.as_path());
+            }
+            true
+        });
         self.has_subdirs_cache
             .insert(dir.clone(), !children.is_empty());
+        let has_expanded_child = children.iter().any(|c| self.expanded.contains(&c.path));
         self.children_cache.insert(dir, children);
         self.rows_dirty = true;
+        if has_expanded_child {
+            self.pending_loads_dirty = true;
+        }
         true
     }
 
@@ -440,6 +473,11 @@ fn dir_has_subdirs(dir: &Path) -> bool {
     false
 }
 
+/// Maximum direct subdirectories listed per expanded node (guards against WinSxS/huge NAS freezes).
+const MAX_SUBDIR_LIST_ENTRIES: usize = 4096;
+/// Maximum children eagerly probed with `dir_has_subdirs` per parent (prevents 5,000+ nested `read_dir` I/O storms).
+const MAX_EAGER_SUBDIR_PROBES: usize = 32;
+
 /// Lists direct subdirectories of `dir`, naturally sorted by name.
 pub fn list_subdirectories(dir: &Path) -> Vec<FolderNode> {
     let Ok(read_dir) = fs::read_dir(dir) else {
@@ -447,6 +485,9 @@ pub fn list_subdirectories(dir: &Path) -> Vec<FolderNode> {
     };
     let mut nodes = Vec::new();
     for entry in read_dir.flatten() {
+        if nodes.len() >= MAX_SUBDIR_LIST_ENTRIES {
+            break;
+        }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -464,7 +505,13 @@ pub fn list_subdirectories(dir: &Path) -> Vec<FolderNode> {
             continue;
         }
         let path = entry.path();
-        let has_subdirs = dir_has_subdirs(&path);
+        // Eagerly probe only for compact folders; for large directories optimistically show the
+        // disclosure chevron and resolve lazily on expand (avoids thousands of nested opens).
+        let has_subdirs = if nodes.len() < MAX_EAGER_SUBDIR_PROBES {
+            dir_has_subdirs(&path)
+        } else {
+            true
+        };
         let name_lower = name.to_lowercase();
         let modified = meta.modified().ok();
         nodes.push(FolderNode {
@@ -593,8 +640,8 @@ mod tests {
 
         let _ = fs::remove_dir_all(&child);
         tree.refresh();
-        assert!(!tree.expanded.contains(&child));
         assert_eq!(tree.visible_rows().len(), 4);
+        assert!(!tree.expanded.contains(&child));
 
         let _ = fs::remove_dir_all(&root);
     }

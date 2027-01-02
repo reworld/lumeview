@@ -276,6 +276,26 @@ pub(super) fn render_quick_archive_overlay(
         )
 }
 
+fn split_ime_text<'a>(
+    text: &'a str,
+    marked: Option<&std::ops::Range<usize>>,
+) -> (&'a str, Option<&'a str>, &'a str) {
+    if let Some(r) = marked
+        && r.start < r.end
+        && r.end <= text.len()
+        && text.is_char_boundary(r.start)
+        && text.is_char_boundary(r.end)
+    {
+        (
+            &text[..r.start],
+            Some(&text[r.start..r.end]),
+            &text[r.end..],
+        )
+    } else {
+        (text, None, "")
+    }
+}
+
 pub(super) fn render_rename_overlay(
     this: &LumeView,
     p: Palette,
@@ -290,6 +310,12 @@ pub(super) fn render_rename_overlay(
         && this
             .current_entry()
             .is_some_and(|e| e.companion_raw.is_some());
+    let (pre, marked, post) = split_ime_text(&this.rename_stem, this.ime_marked_range.as_ref());
+    let pre = pre.to_string();
+    let marked = marked.map(str::to_string);
+    let post = post.to_string();
+    let ime_focus = this.focus_handle.clone();
+    let ime_entity = cx.entity().clone();
 
     div()
         .id("rename-backdrop")
@@ -329,6 +355,7 @@ pub(super) fn render_rename_overlay(
                 )
                 .child(
                     div()
+                        .relative()
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(6.0))
@@ -340,10 +367,31 @@ pub(super) fn render_rename_overlay(
                         .items_center()
                         .gap(px(2.0))
                         .child(
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, cx| {
+                                    window.handle_input(
+                                        &ime_focus,
+                                        gpui::ElementInputHandler::new(bounds, ime_entity),
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
                                 .text_sm()
                                 .text_color(p.text)
-                                .child(format!("{}|", this.rename_stem)),
+                                .when(!pre.is_empty(), |el| el.child(pre))
+                                .when_some(marked, |el, m| {
+                                    el.child(div().underline().text_color(p.accent).child(m))
+                                })
+                                .child(format!("{post}|")),
                         )
                         .child(div().text_sm().text_color(p.text_dim).child(ext_suffix)),
                 )
@@ -406,11 +454,14 @@ pub(super) fn render_url_dialog_overlay(
     let ytdlp_ok = cs.ytdlp_path.is_some() || this.ytdlp_path.is_some();
     let busy = this.active_transfer_label.is_some();
     let has_input = !this.url_dialog_input.trim().is_empty();
-    let input_display = if this.url_dialog_input.is_empty() {
-        None
-    } else {
-        Some(format!("{}|", this.url_dialog_input))
-    };
+    let url_empty = this.url_dialog_input.is_empty();
+    let (url_pre, url_marked, url_post) =
+        split_ime_text(&this.url_dialog_input, this.ime_marked_range.as_ref());
+    let url_pre = url_pre.to_string();
+    let url_marked = url_marked.map(str::to_string);
+    let url_post = url_post.to_string();
+    let ime_focus = this.focus_handle.clone();
+    let ime_entity = cx.entity().clone();
 
     div()
         .id("url-dialog-backdrop")
@@ -474,6 +525,7 @@ pub(super) fn render_url_dialog_overlay(
                 )
                 .child(
                     div()
+                        .relative()
                         .px(px(10.0))
                         .py(px(9.0))
                         .rounded(px(6.0))
@@ -488,14 +540,35 @@ pub(super) fn render_url_dialog_overlay(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .child(if let Some(val) = input_display {
+                        .child(
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, cx| {
+                                    window.handle_input(
+                                        &ime_focus,
+                                        gpui::ElementInputHandler::new(bounds, ime_entity),
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(if !url_empty {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
                                 .text_xs()
                                 .text_color(p.text)
                                 .overflow_hidden()
-                                .child(val)
+                                .when(!url_pre.is_empty(), |el| el.child(url_pre))
+                                .when_some(url_marked, |el, m| {
+                                    el.child(div().underline().text_color(p.accent).child(m))
+                                })
+                                .child(format!("{url_post}|"))
                         } else {
                             div()
                                 .flex_1()

@@ -109,7 +109,7 @@ fn main() {
         };
 
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| LumeView::new(initial_paths.clone(), window, cx))
+            cx.new(|cx| LumeView::new(cfg.clone(), initial_paths.clone(), window, cx))
         })
         .detach_and_log_err(cx);
 

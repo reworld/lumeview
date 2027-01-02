@@ -58,11 +58,14 @@ pub fn is_loopback_stream_url_str(raw: &str) -> bool {
         host_port.split(':').next().unwrap_or("")
     };
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower == "::1" {
+    if lower == "localhost" || lower == "localhost." || lower.ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = lower.parse::<std::net::Ipv4Addr>() {
         return ip.is_loopback();
+    }
+    if let Ok(ip) = lower.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
     }
     false
 }
@@ -72,19 +75,21 @@ pub fn is_loopback_stream_url(path: &Path) -> bool {
     path.to_str().is_some_and(is_loopback_stream_url_str)
 }
 
-/// Normalizes a user-pasted network stream URL, returning `None` if it is empty or not a valid stream scheme.
+/// Normalizes a user-pasted network stream URL, returning `None` if it is empty, contains control
+/// characters / raw whitespace, or does not start with a supported stream scheme.
 pub fn normalize_stream_url(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>')
         .trim();
-    if !is_stream_url_str(trimmed) || trimmed.contains('\n') || trimmed.contains('\r') {
+    if !is_stream_url_str(trimmed) || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     Some(trimmed.to_string())
 }
 
-/// Derives a concise, human-readable display name and inferred extension from a stream URL.
+/// Derives a concise, human-readable display name and inferred extension from a stream URL,
+/// stripping any `user:pass@` authority credentials so secrets never appear in UI chrome.
 pub fn stream_url_display_name(url: &str) -> (String, String) {
     let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let without_query = without_scheme
@@ -92,11 +97,12 @@ pub fn stream_url_display_name(url: &str) -> (String, String) {
         .next()
         .unwrap_or(without_scheme);
     let trimmed = without_query.trim_end_matches('/');
-    let host = trimmed.split('/').next().unwrap_or(trimmed);
+    let raw_authority = trimmed.split('/').next().unwrap_or(trimmed);
+    let host = raw_authority.rsplit('@').next().unwrap_or(raw_authority);
     let last_seg = trimmed
         .rsplit('/')
         .next()
-        .filter(|s| !s.is_empty() && *s != host);
+        .filter(|s| !s.is_empty() && *s != raw_authority);
 
     let ext = last_seg
         .and_then(|seg| seg.rsplit_once('.'))
@@ -740,6 +746,22 @@ mod tests {
             "://[::1]:8080/hls/master"
         )));
         assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://[0:0:0:0:0:0:0:1]:8080/hls/master"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://[::ffff:127.0.0.1]:8080/hls/master"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://localhost.:3000/video.m3u8"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
+            "http",
+            "://sub.localhost:3000/video.m3u8"
+        )));
+        assert!(is_loopback_stream_url_str(concat!(
             "https",
             "://user:pass@127.0.0.1:8443/live"
         )));
@@ -756,5 +778,23 @@ mod tests {
             "://cdn.test/127.0.0.1/a.m3u8"
         )));
         assert!(!is_loopback_stream_url_str(r"C:\Videos\localhost.mp4"));
+    }
+
+    #[test]
+    fn stream_url_sanitization_and_credential_stripping() {
+        assert!(normalize_stream_url("https://example.com/a b.mp4").is_none());
+        assert!(normalize_stream_url("https://example.com/a\0b.mp4").is_none());
+        let (disp, ext) = stream_url_display_name(concat!(
+            "https",
+            "://alice:s3cr3t@nas.local:8443/movies/demo.mp4"
+        ));
+        assert!(
+            !disp.contains("s3cr3t"),
+            "display name leaked password: {disp}"
+        );
+        assert!(!disp.contains("alice"), "display name leaked user: {disp}");
+        assert!(disp.contains("demo.mp4"));
+        assert!(disp.contains("nas.local"));
+        assert_eq!(ext, "mp4");
     }
 }

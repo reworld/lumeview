@@ -134,7 +134,7 @@ pub fn render_root(
     let show_single_anim_bar = !this.compare_active && is_anim_img && this.active_image.is_some();
     let is_reader_multi_mode = has_media
         && !this.compare_active
-        && !is_video
+        && this.active_video.is_none()
         && this.config.reading_mode != crate::reader_mode::ReadingMode::Single;
     let show_minimal_image_bar = show_chrome
         && this.minimal_mode
@@ -288,19 +288,13 @@ pub fn render_root(
                             let reader_w = (win_w - left_tree_w - right_insp_w).max(240.0);
                             let reader_h = (win_h - top_chrome - bottom_chrome).max(200.0);
                             this.reader_last_canvas_w = reader_w;
-                            if matches!(
-                                this.config.reading_mode,
-                                crate::reader_mode::ReadingMode::VerticalFlow
-                                    | crate::reader_mode::ReadingMode::WebtoonSeamless
-                            ) {
-                                this.reader_sync_scroll_focus(reader_w, reader_h, window, cx);
-                            }
                             reader_view::render_reader_view(
                                 this,
                                 reader_w,
                                 reader_h,
                                 p,
                                 liquid_glass,
+                                window,
                                 cx,
                             )
                         } else if has_media {
@@ -465,6 +459,7 @@ pub fn render_root(
                 compact_mode,
                 p,
                 liquid_glass,
+                window,
                 cx,
             ))
         })

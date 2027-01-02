@@ -5,7 +5,15 @@ impl LumeView {
         if let Some((ov, _, _)) = self.transformed_override.take() {
             cx.drop_image(ov, Some(window));
         }
-        self.active_image = None;
+        if let Some(old) = self.active_image.take()
+            && self.active_image_true_raw_user
+        {
+            cx.drop_image(old.render_image, Some(window));
+        }
+        self.active_image_path = None;
+        self.active_image_true_raw_user = false;
+        self.loading_active = false;
+        self.clear_grading_override(window, cx);
         self.transform.reset();
         self.current_frame = 0;
         self.sampled_color = None;
@@ -19,7 +27,19 @@ impl LumeView {
             {
                 cx.drop_image(pimg, Some(window));
             }
-            drop(player);
+            match player {
+                ActiveVideoPlayer::Ffmpeg(ff) => {
+                    // Offload blocking `child.kill()/wait()/worker.join()` off the GPUI UI thread.
+                    cx.background_executor()
+                        .spawn(async move {
+                            drop(ff);
+                        })
+                        .detach();
+                }
+                ActiveVideoPlayer::Mpv(mpv) => {
+                    drop(mpv);
+                }
+            }
         }
         if let Some(img) = frame {
             cx.drop_image(img, Some(window));
@@ -62,11 +82,7 @@ impl LumeView {
         if let Some((ov, _, _)) = self.transformed_override.take() {
             cx.drop_image(ov, Some(window));
         }
-        self.diag_gen = self.diag_gen.wrapping_add(1);
-        self.grading_proxy_cache = None;
-        if let Some((dov, _, _)) = self.diag_override.take() {
-            cx.drop_image(dov, Some(window));
-        }
+        self.clear_grading_override(window, cx);
         self.transform.reset();
 
         if !self.config.lock_zoom {
@@ -92,7 +108,13 @@ impl LumeView {
             let is_stream = is_stream_url(&target_path);
             let is_loopback_stream = is_loopback_stream_url(&target_path);
             self.cache.set_active_target(None);
-            self.active_image = None;
+            if let Some(old) = self.active_image.take()
+                && self.active_image_true_raw_user
+            {
+                cx.drop_image(old.render_image, Some(window));
+            }
+            self.active_image_path = None;
+            self.active_image_true_raw_user = false;
             self.clear_active_video(window, cx);
             self.video_open_seq = self.video_open_seq.wrapping_add(1);
             let open_seq = self.video_open_seq;
@@ -136,7 +158,7 @@ impl LumeView {
                     Ok(mut mpv) => {
                         let open_notice = mpv.take_pending_notice();
                         self.loading_active = false;
-                        self.active_video = Some(ActiveVideoPlayer::Mpv(mpv));
+                        self.active_video = Some(ActiveVideoPlayer::Mpv(Box::new(mpv)));
                         let compact = self.last_window_width < 780.0;
                         let show_bar = !self.show_clean_mode;
                         self.sync_active_mpv_bounds(compact, show_bar);
@@ -214,7 +236,8 @@ impl LumeView {
                                         } else {
                                             t.video_awaiting_frame = true;
                                         }
-                                        t.active_video = Some(ActiveVideoPlayer::Ffmpeg(player));
+                                        t.active_video =
+                                            Some(ActiveVideoPlayer::Ffmpeg(Box::new(player)));
                                         t.update_window_title(window);
                                         if !t.compare_active {
                                             t.ensure_video_poll_loop(window, cx);
@@ -252,11 +275,24 @@ impl LumeView {
                 self.loading_active = false;
                 self.loading_badge_visible = false;
                 self.loading_started_at = None;
+                if let Some(old) = self.active_image.take()
+                    && self.active_image_true_raw_user
+                {
+                    cx.drop_image(old.render_image, Some(window));
+                }
                 self.active_image = Some(cached);
+                self.active_image_path = Some(target_path.clone());
+                self.active_image_true_raw_user = false;
                 self.rebuild_diag_override(window, cx);
                 self.ensure_animation_loop(window, cx);
             } else {
-                self.active_image = None;
+                if let Some(old) = self.active_image.take()
+                    && self.active_image_true_raw_user
+                {
+                    cx.drop_image(old.render_image, Some(window));
+                }
+                self.active_image_path = None;
+                self.active_image_true_raw_user = false;
                 self.loading_active = true;
                 self.loading_badge_visible = false;
                 self.loading_started_at = Some(now);
@@ -391,7 +427,7 @@ impl LumeView {
         indices.sort_by_key(|&i| std::cmp::Reverse(i.abs_diff(center_index)));
         for i in indices {
             let p = self.entries[i].path.clone();
-            if i == center_index {
+            if i.abs_diff(center_index) <= 8 {
                 self.cache.request_thumb_priority(&p);
             } else {
                 self.cache.request_thumb(&p);
@@ -435,7 +471,7 @@ impl LumeView {
         }
     }
 
-    pub(super) fn ensure_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.poll_task_running
             || (!self.cache.has_in_flight()
                 && !self.cache.has_pending_done()
@@ -487,7 +523,7 @@ impl LumeView {
                                     let len = this.entries.len();
                                     let cur =
                                         this.current_index.unwrap_or(0).min(len.saturating_sub(1));
-                                    let start = cur.saturating_sub(2);
+                                    let start = cur.saturating_sub(3);
                                     let end = (cur + 6).min(len);
                                     for ent in &this.entries[start..end] {
                                         if !ent.is_video() && !pinned_owned.contains(&ent.path) {
@@ -550,12 +586,23 @@ impl LumeView {
                                     this.loading_started_at = None;
                                     this.pending_active_decode = None;
                                     this.load_error = None;
+                                    if let Some(old) = this.active_image.take()
+                                        && this.active_image_true_raw_user
+                                    {
+                                        cx.drop_image(old.render_image, Some(window));
+                                    }
                                     this.active_image = Some(img);
+                                    this.active_image_path = Some(p.clone());
+                                    this.active_image_true_raw_user = false;
                                     this.current_frame = 0;
                                     this.rebuild_diag_override(window, cx);
                                     if let Some(cur_idx) = this.current_index {
-                                        let g = this.cache.current_generation();
-                                        this.schedule_prefetch(cur_idx, g);
+                                        if this.is_reader_multi_mode() {
+                                            this.reader_prefetch_active(Some(window), cx);
+                                        } else {
+                                            let g = this.cache.current_generation();
+                                            this.schedule_prefetch(cur_idx, g);
+                                        }
                                         this.request_visible_thumbs(cur_idx);
                                     }
                                     this.update_window_title(window);
@@ -596,6 +643,9 @@ impl LumeView {
                                 && !(active_is_true_raw && upgraded.meta.raw_is_preview)
                             {
                                 this.active_image = Some(upgraded);
+                                this.active_image_path = Some(p.clone());
+                                this.active_image_true_raw_user = false;
+                                this.grading_proxy_cache = None;
                                 if !this.transform.is_identity() {
                                     this.apply_transform_update(window, cx);
                                 } else {
@@ -656,6 +706,9 @@ impl LumeView {
 
         match player {
             ActiveVideoPlayer::Mpv(mpv) => {
+                // `video_awaiting_frame` is only for FFmpeg pipe frame delivery; never pin a
+                // 60 Hz spin loop while paused in `libmpv` after seek/step/replay.
+                self.video_awaiting_frame = false;
                 let prev_dims = (mpv.meta().display_width, mpv.meta().display_height);
                 let upd = mpv.poll();
                 let new_dims = (mpv.meta().display_width, mpv.meta().display_height);
@@ -663,14 +716,14 @@ impl LumeView {
                 if new_dims != prev_dims && new_dims.0 > 0 {
                     self.update_window_title(window);
                 }
-                if upd.eof {
-                    self.video_awaiting_frame = false;
-                }
                 if let Some(note) = pending_notice {
                     self.show_toast(note, cx);
                 }
                 if let Some(err) = upd.error {
-                    self.video_awaiting_frame = false;
+                    // Tear down the dead native Win32 child HWND immediately so GPUI's error card
+                    // and action buttons are visible instead of hidden behind a black rectangle.
+                    self.active_video = None;
+                    self.show_video_enhance_menu = false;
                     self.video_error = Some(err);
                     return true;
                 }
@@ -732,13 +785,23 @@ impl LumeView {
         }
         self.video_poll_running = true;
         let weak_win = window.window_handle();
+        let mut tick_ms: u64 = if self
+            .active_video
+            .as_ref()
+            .is_some_and(|p| p.is_mpv() && !p.needs_initial_poll())
+        {
+            100
+        } else {
+            16
+        };
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(tick_ms))
                     .await;
 
                 let mut keep_going = false;
+                let mut next_tick_ms = 16u64;
                 let res = weak_win.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
                         if this.compare_active {
@@ -753,11 +816,19 @@ impl LumeView {
                                 || this.video_awaiting_frame
                                 || p.needs_initial_poll()
                         });
+                        if this
+                            .active_video
+                            .as_ref()
+                            .is_some_and(|p| p.is_mpv() && !p.needs_initial_poll())
+                        {
+                            next_tick_ms = 100;
+                        }
                         if !keep_going {
                             this.video_poll_running = false;
                         }
                     });
                 });
+                tick_ms = next_tick_ms;
                 if res.is_err() || !keep_going {
                     let _ = this.update(cx, |this, _| {
                         this.video_poll_running = false;
@@ -773,10 +844,11 @@ impl LumeView {
         let Some(player) = self.active_video.as_mut() else {
             return;
         };
+        let is_mpv = player.is_mpv();
         let was_ended = player.is_ended();
         let playing = player.toggle_play();
         if playing {
-            if was_ended {
+            if was_ended && !is_mpv {
                 self.video_awaiting_frame = true;
             }
             self.ensure_video_poll_loop(window, cx);
@@ -791,8 +863,9 @@ impl LumeView {
         let Some(player) = self.active_video.as_mut() else {
             return;
         };
+        let is_mpv = player.is_mpv();
         player.step_frame(delta);
-        if !player.is_ended() {
+        if !player.is_ended() && !is_mpv {
             self.video_awaiting_frame = true;
         }
         let _ = self.poll_active_video_once(window, cx);
@@ -806,8 +879,11 @@ impl LumeView {
         let Some(player) = self.active_video.as_mut() else {
             return;
         };
+        let is_mpv = player.is_mpv();
         player.seek(pos);
-        self.video_awaiting_frame = true;
+        if !is_mpv {
+            self.video_awaiting_frame = true;
+        }
         self.video_error = None;
         self.ensure_video_poll_loop(window, cx);
         cx.notify();

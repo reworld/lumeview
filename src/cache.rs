@@ -1,8 +1,8 @@
 use crate::decoder::{
     DecodedImage, MAX_DISPLAY_DIM, decode_full_with_max_dim, decode_thumbnail,
-    thumbnail_from_decoded,
+    decode_thumbnail_fast_only, thumbnail_from_decoded,
 };
-use crate::folder::is_supported_video;
+use crate::folder::{is_stream_url, is_supported_video};
 use crate::thumb_cache::{has_cached_thumb, load_cached_thumb, store_cached_thumb};
 use crate::video::{VideoTools, decode_video_thumbnail, find_video_tools};
 use gpui::RenderImage;
@@ -18,6 +18,7 @@ struct FullTask {
     path: PathBuf,
     priority: u8, // 0 = active image, 1+ = prefetch
     generation: u64,
+    folder_epoch: u64,
     max_dim: u32,
 }
 
@@ -25,7 +26,7 @@ struct FullTask {
 pub struct FullLoadResult {
     pub path: PathBuf,
     pub result: Result<DecodedImage, String>,
-    pub thumb: Option<Arc<RenderImage>>,
+    pub folder_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -92,7 +93,13 @@ struct ThumbTask {
 }
 
 struct ThumbQueue {
+    /// Fresh / unprobed thumbnail requests (LIFO: pop_back = most recently visible).
+    /// Checked for instant disk `.qoi` cache (<0.2ms) and embedded EXIF thumb (<1ms).
     paths: VecDeque<ThumbTask>,
+    /// Requests that had neither `.qoi` cache nor fast embedded EXIF thumb and require a heavy
+    /// full-image decode fallback. Strictly drained LIFO when `any_full_count == 0` so heavy
+    /// thumbnail decodes NEVER contend with active or prefetched 33-60MP full-res photos!
+    heavy_paths: VecDeque<PathBuf>,
     dropped: Vec<PathBuf>,
     shutdown: bool,
 }
@@ -113,8 +120,10 @@ pub struct ImageCacheManager {
     max_thumbs: usize,
 
     generation: Arc<AtomicU64>,
+    folder_epoch: Arc<AtomicU64>,
     derive_thumbs: Arc<AtomicBool>,
     active_full_count: Arc<AtomicUsize>,
+    any_full_count: Arc<AtomicUsize>,
     thumb_workers_started: bool,
     full_queue: Arc<(Mutex<FullQueue>, Condvar, Condvar)>,
     thumb_queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
@@ -142,8 +151,10 @@ impl ImageCacheManager {
     ) -> Self {
         let video_tools = Arc::new(Mutex::new(initial_video_tools));
         let generation = Arc::new(AtomicU64::new(0));
+        let folder_epoch = Arc::new(AtomicU64::new(0));
         let derive_thumbs = Arc::new(AtomicBool::new(derive_thumbs_init));
         let active_full_count = Arc::new(AtomicUsize::new(0));
+        let any_full_count = Arc::new(AtomicUsize::new(0));
         let full_queue = Arc::new((
             Mutex::new(FullQueue {
                 tasks: Vec::new(),
@@ -159,6 +170,7 @@ impl ImageCacheManager {
         let thumb_queue = Arc::new((
             Mutex::new(ThumbQueue {
                 paths: VecDeque::new(),
+                heavy_paths: VecDeque::new(),
                 dropped: Vec::new(),
                 shutdown: false,
             }),
@@ -178,8 +190,10 @@ impl ImageCacheManager {
             let fq = full_queue.clone();
             let tq_wake = thumb_queue.clone();
             let gen_ctr = generation.clone();
+            let folder_ctr = folder_epoch.clone();
             let derive_flag = derive_thumbs.clone();
             let active_full = active_full_count.clone();
+            let any_full = any_full_count.clone();
             let df = done_full.clone();
             let dt = done_thumb.clone();
             let is_express = idx < express_workers;
@@ -228,6 +242,7 @@ impl ImageCacheManager {
                                     } else {
                                         guard.executing_prefetch += 1;
                                     }
+                                    any_full.fetch_add(1, Ordering::Release);
                                     push_executing(&mut guard, task.path.clone(), task.max_dim);
                                     break (task, is_cur, counted_active);
                                 }
@@ -246,7 +261,7 @@ impl ImageCacheManager {
                             {
                                 let (lock, cv_express, cv_normal) = &*fq;
                                 let mut guard = lock.lock();
-                                let wake_thumbs = if counted_as_active {
+                                let wake_active = if counted_as_active {
                                     guard.executing_active =
                                         guard.executing_active.saturating_sub(1);
                                     active_full.fetch_sub(1, Ordering::AcqRel) == 1
@@ -255,7 +270,16 @@ impl ImageCacheManager {
                                         guard.executing_prefetch.saturating_sub(1);
                                     false
                                 };
+                                let wake_all_idle = any_full.fetch_sub(1, Ordering::AcqRel) == 1;
+                                let wake_thumbs = wake_active || wake_all_idle;
                                 remove_executing(&mut guard, &task.path, task.max_dim);
+                                // Push to `done_full` while holding `fq` lock so `clear_all_pending_full`
+                                // cannot observe `in_flight_full` empty before `done_full` receives the item.
+                                df.lock().push(FullLoadResult {
+                                    path: task.path.clone(),
+                                    result: Err("__stale__".to_string()),
+                                    folder_epoch: task.folder_epoch,
+                                });
                                 if !guard.tasks.is_empty() {
                                     let active_path = guard.active_target.as_deref();
                                     if guard.tasks.iter().any(|t| {
@@ -275,27 +299,33 @@ impl ImageCacheManager {
                                     tq_wake.1.notify_all();
                                 }
                             }
-                            df.lock().push(FullLoadResult {
-                                path: task.path.clone(),
-                                result: Err("__stale__".to_string()),
-                                thumb: None,
-                            });
                             continue;
                         }
 
-                        let res = decode_full_with_max_dim(&task.path, task.max_dim)
+                        let raw_res = decode_full_with_max_dim(&task.path, task.max_dim)
                             .map_err(|e| format!("{e:#}"));
-                        // Deliver decoded full image to the UI thread IMMEDIATELY before any
-                        // optional thumbnail resize/disk write (cuts 15-40ms latency on 33-60MP photos).
-                        let decoded_for_thumb = if derive_flag.load(Ordering::Relaxed) {
-                            res.as_ref().ok().cloned()
-                        } else {
-                            None
-                        };
-                        {
+                        // Only discard already-decoded work when the user switched to a DIFFERENT
+                        // folder (`folder_epoch` advanced). Never throw away valid same-folder
+                        // neighbor prefetches whose per-image `generation` advanced while decoding!
+                        let cur_folder = folder_ctr.load(Ordering::Relaxed);
+                        let decoded_for_thumb = {
                             let (lock, cv_express, cv_normal) = &*fq;
                             let mut guard = lock.lock();
-                            let wake_thumbs = if counted_as_active {
+                            let is_cur_now =
+                                guard.active_target.as_deref() == Some(task.path.as_path());
+                            let wrong_folder = !is_cur_now && task.folder_epoch < cur_folder;
+                            let final_res = if wrong_folder {
+                                Err("__stale__".to_string())
+                            } else {
+                                raw_res
+                            };
+                            let thumb_src = if !wrong_folder && derive_flag.load(Ordering::Relaxed)
+                            {
+                                final_res.as_ref().ok().cloned()
+                            } else {
+                                None
+                            };
+                            let wake_active = if counted_as_active {
                                 guard.executing_active = guard.executing_active.saturating_sub(1);
                                 active_full.fetch_sub(1, Ordering::AcqRel) == 1
                             } else {
@@ -303,7 +333,14 @@ impl ImageCacheManager {
                                     guard.executing_prefetch.saturating_sub(1);
                                 false
                             };
+                            let wake_all_idle = any_full.fetch_sub(1, Ordering::AcqRel) == 1;
+                            let wake_thumbs = wake_active || wake_all_idle;
                             remove_executing(&mut guard, &task.path, task.max_dim);
+                            df.lock().push(FullLoadResult {
+                                path: task.path.clone(),
+                                result: final_res,
+                                folder_epoch: task.folder_epoch,
+                            });
                             if !guard.tasks.is_empty() {
                                 let active_path = guard.active_target.as_deref();
                                 if guard.tasks.iter().any(|t| {
@@ -322,28 +359,30 @@ impl ImageCacheManager {
                                 let _tguard = tq_wake.0.lock();
                                 tq_wake.1.notify_all();
                             }
-                        }
-                        df.lock().push(FullLoadResult {
-                            path: task.path.clone(),
-                            result: res,
-                            thumb: None,
-                        });
+                            thumb_src
+                        };
 
-                        // Only derive thumbnails on decode workers when no further full-image decode is queued,
-                        // so rapid browsing never blocks full-res workers on 33–60MP thumbnail downscaling.
-                        if let Some(decoded) = decoded_for_thumb {
+                        // Derive the 128px filmstrip thumbnail directly from the already-decoded
+                        // BGRA frame (~0.1ms via 4-tap sampling, zero disk re-read!) so viewed and
+                        // prefetched photos populate the bottom strip immediately without needing a
+                        // heavy full-res re-decode on thumb workers. Only write `.qoi` to disk when
+                        // the full-decode queue is idle.
+                        if let Some(decoded) = decoded_for_thumb
+                            && let Some(timg) = thumbnail_from_decoded(&decoded, 128)
+                        {
                             let queue_idle = fq.0.lock().tasks.is_empty();
-                            if queue_idle
-                                && !has_cached_thumb(&task.path, 128)
-                                && let Some(timg) = thumbnail_from_decoded(&decoded, 128)
-                            {
+                            if queue_idle && !has_cached_thumb(&task.path, 128) {
                                 store_cached_thumb(&task.path, 128, &timg);
-                                dt.lock().push(ThumbLoadResult {
-                                    path: task.path,
-                                    image: Some(timg),
-                                    cache_only: false,
-                                });
                             }
+                            {
+                                let mut tq_guard = tq_wake.0.lock();
+                                tq_guard.heavy_paths.retain(|p| p != &task.path);
+                            }
+                            dt.lock().push(ThumbLoadResult {
+                                path: task.path,
+                                image: Some(timg),
+                                cache_only: false,
+                            });
                         }
                     }
                 })
@@ -363,8 +402,10 @@ impl ImageCacheManager {
             in_flight_thumb: HashSet::new(),
             max_thumbs: 320,
             generation,
+            folder_epoch,
             derive_thumbs,
             active_full_count,
+            any_full_count,
             thumb_workers_started: false,
             full_queue,
             thumb_queue,
@@ -394,56 +435,124 @@ impl ImageCacheManager {
             let dt = self.done_thumb.clone();
             let vt = self.video_tools.clone();
             let active_full = self.active_full_count.clone();
+            let any_full = self.any_full_count.clone();
             thread::Builder::new()
                 .name(format!("lumeview-thumb-{idx}"))
                 .spawn(move || {
                     loop {
-                        let task = {
+                        // `(task, is_heavy_retry)`
+                        let (task, is_heavy_retry) = {
                             let (lock, cv) = &*tq;
                             let mut guard = lock.lock();
                             loop {
                                 if guard.shutdown {
                                     return;
                                 }
-                                // Keep worker 0 always responsive so the filmstrip never stalls during
-                                // rapid switching; secondary thumb workers yield while a full-res active
-                                // photo is decoding so it gets uncontended CPU/I/O bandwidth.
-                                let active_busy =
-                                    idx > 0 && active_full.load(Ordering::Acquire) > 0;
-                                let can_pop = !active_busy
+                                let active_busy = active_full.load(Ordering::Acquire) > 0;
+                                let any_busy = any_full.load(Ordering::Acquire) > 0;
+
+                                // Tier 1 (fast lane `paths`): worker 0 is ALWAYS awake to serve
+                                // `<0.2ms` `.qoi` disk cache hits and `<1ms` embedded EXIF thumbs;
+                                // secondary workers join once `active_full == 0`.
+                                let can_pop_fast = idx == 0
+                                    || !active_busy
                                     || guard.paths.back().is_some_and(|t| t.cache_only);
-                                // LIFO so the most recently scrolled-to visible thumbnails render first.
-                                if can_pop && let Some(t) = guard.paths.pop_back() {
-                                    break t;
+                                if can_pop_fast && let Some(t) = guard.paths.pop_back() {
+                                    break (t, false);
+                                }
+
+                                // Tier 2 (heavy lane `heavy_paths`): full-image decode fallback
+                                // runs strictly when NO active or prefetch full decode is running
+                                // (`any_full == 0`), keeping 33-60MP decode_ms uncontended (<200ms)
+                                // while bursting across all thumb workers as soon as full workers idle.
+                                if !any_busy && let Some(p) = guard.heavy_paths.pop_back() {
+                                    break (
+                                        ThumbTask {
+                                            path: p,
+                                            cache_only: false,
+                                        },
+                                        true,
+                                    );
                                 }
                                 cv.wait(&mut guard);
                             }
                         };
-                        let img = if let Some(hit) = load_cached_thumb(&task.path, 128) {
-                            Some(hit)
-                        } else if task.cache_only {
-                            None
-                        } else {
-                            let decoded = if is_supported_video(&task.path) {
-                                let tools = vt.lock().clone();
-                                match tools {
-                                    Some(tools) => {
-                                        decode_video_thumbnail(&task.path, 128, &tools).ok()
-                                    }
-                                    None => None,
-                                }
-                            } else {
-                                decode_thumbnail(&task.path, 128).ok()
-                            };
-                            if let Some(ref ri) = decoded {
-                                store_cached_thumb(&task.path, 128, ri);
+
+                        if !is_heavy_retry {
+                            if let Some(hit) = load_cached_thumb(&task.path, 128) {
+                                dt.lock().push(ThumbLoadResult {
+                                    path: task.path,
+                                    image: Some(hit),
+                                    cache_only: task.cache_only,
+                                });
+                                continue;
                             }
-                            decoded
+                            if task.cache_only {
+                                dt.lock().push(ThumbLoadResult {
+                                    path: task.path,
+                                    image: None,
+                                    cache_only: true,
+                                });
+                                continue;
+                            }
+                            if !is_supported_video(&task.path)
+                                && let Some(fast_img) = decode_thumbnail_fast_only(&task.path, 128)
+                            {
+                                store_cached_thumb(&task.path, 128, &fast_img);
+                                dt.lock().push(ThumbLoadResult {
+                                    path: task.path,
+                                    image: Some(fast_img),
+                                    cache_only: false,
+                                });
+                                continue;
+                            }
+                            // No `.qoi` cache and no fast embedded EXIF thumbnail -> requires a
+                            // heavy full-image decode. Defer while any full-res decode is running!
+                            if any_full.load(Ordering::Acquire) > 0 {
+                                let (lock, _) = &*tq;
+                                let mut guard = lock.lock();
+                                if !guard.shutdown {
+                                    guard.heavy_paths.push_back(task.path);
+                                    while guard.heavy_paths.len() > MAX_THUMB_QUEUE {
+                                        if let Some(stale) = guard.heavy_paths.pop_front() {
+                                            guard.dropped.push(stale);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if any_full.load(Ordering::Acquire) > 0 {
+                            // A new active/prefetch full-res decode started right after popping
+                            // from `heavy_paths`; put it back at the LIFO top immediately.
+                            let (lock, _) = &*tq;
+                            let mut guard = lock.lock();
+                            if !guard.shutdown {
+                                guard.heavy_paths.push_back(task.path);
+                            }
+                            continue;
+                        }
+
+                        // Heavy fallback decode (runs only when `any_full == 0`, so zero contention).
+                        let decoded = if let Some(hit) = load_cached_thumb(&task.path, 128) {
+                            Some(hit)
+                        } else if is_supported_video(&task.path) {
+                            let tools = vt.lock().clone();
+                            match tools {
+                                Some(tools) => decode_video_thumbnail(&task.path, 128, &tools).ok(),
+                                None => None,
+                            }
+                        } else {
+                            decode_thumbnail(&task.path, 128).ok()
                         };
+                        if let Some(ref ri) = decoded
+                            && !has_cached_thumb(&task.path, 128)
+                        {
+                            store_cached_thumb(&task.path, 128, ri);
+                        }
                         dt.lock().push(ThumbLoadResult {
                             path: task.path,
-                            image: img,
-                            cache_only: task.cache_only,
+                            image: decoded,
+                            cache_only: false,
                         });
                     }
                 })
@@ -467,12 +576,48 @@ impl ImageCacheManager {
         self.max_bytes = max_cache_mb.max(64) * 1024 * 1024;
     }
 
+    /// Immediately evicts LRU entries exceeding `self.max_bytes` (preserving `pinned`)
+    /// and returns unretained `RenderImage`s so callers can drop GPU textures immediately.
+    pub fn evict_to_budget(&mut self, pinned: &[&Path]) -> Vec<Arc<RenderImage>> {
+        let mut evicted_candidates = Vec::new();
+        while self.current_bytes > self.max_bytes && self.lru_stamps.len() > 1 {
+            let candidate = self
+                .lru_stamps
+                .iter()
+                .filter(|(p, _)| !pinned.contains(&p.as_path()))
+                .min_by_key(|(_, stamp)| **stamp)
+                .map(|(p, _)| p.clone());
+            let Some(victim) = candidate else {
+                break;
+            };
+            self.lru_stamps.remove(&victim);
+            if let Some(old) = self.entries.remove(&victim) {
+                self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
+                evicted_candidates.push(old.render_image);
+            }
+        }
+        evicted_candidates
+            .into_iter()
+            .filter(|img| {
+                Arc::strong_count(img) == 1
+                    || !Self::is_still_retained(&self.entries, &self.thumbnails, img)
+            })
+            .collect()
+    }
+
     pub fn is_cached_animated(&self, path: &Path) -> bool {
         self.entries.get(path).is_some_and(|d| d.meta.is_animated)
     }
 
     pub fn bump_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Advances the folder epoch (on directory / stream switch) so late background decodes from
+    /// a previously closed folder are discarded, while same-folder image switches keep prefetches.
+    pub fn bump_folder_epoch(&self) -> u64 {
+        self.folder_epoch.fetch_add(1, Ordering::Relaxed);
+        self.bump_generation()
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -523,6 +668,23 @@ impl ImageCacheManager {
         })
     }
 
+    /// Lightweight per-frame lookup for Compare Mode avoiding EXIF/metadata deep clones.
+    /// Returns `(render_image, display_width, display_height, is_animated, has_alpha)`.
+    pub fn peek_compare_meta(
+        &self,
+        path: &Path,
+    ) -> Option<(Arc<RenderImage>, u32, u32, bool, bool)> {
+        self.entries.get(path).map(|d| {
+            (
+                Arc::clone(&d.render_image),
+                d.width.max(1),
+                d.height.max(1),
+                d.meta.is_animated,
+                d.meta.has_alpha,
+            )
+        })
+    }
+
     pub fn get_thumb(&self, path: &Path) -> Option<Arc<RenderImage>> {
         self.thumbnails.get(path).cloned()
     }
@@ -535,10 +697,6 @@ impl ImageCacheManager {
         self.entries.len()
     }
 
-    pub fn request_full(&mut self, path: &Path, priority: u8, generation: u64) {
-        self.request_full_with_dim(path, priority, generation, MAX_DISPLAY_DIM);
-    }
-
     pub fn request_full_with_dim(
         &mut self,
         path: &Path,
@@ -546,7 +704,7 @@ impl ImageCacheManager {
         generation: u64,
         max_dim: u32,
     ) {
-        if is_supported_video(path) {
+        if is_supported_video(path) || is_stream_url(path) {
             return;
         }
         let target_dim = max_dim.clamp(256, MAX_DISPLAY_DIM);
@@ -556,6 +714,7 @@ impl ImageCacheManager {
             self.touch_lru(path);
             return;
         }
+        let cur_folder = self.folder_epoch.load(Ordering::Relaxed);
         if let Some(&cur_dim) = self.in_flight_full.get(path) {
             let (lock, cv_express, cv_normal) = &*self.full_queue;
             let mut q = lock.lock();
@@ -564,6 +723,7 @@ impl ImageCacheManager {
                 let prev_dim = t.max_dim;
                 t.priority = t.priority.min(priority);
                 t.generation = generation;
+                t.folder_epoch = cur_folder;
                 if target_dim > t.max_dim {
                     t.max_dim = target_dim;
                 }
@@ -587,6 +747,7 @@ impl ImageCacheManager {
                 path: path.to_path_buf(),
                 priority,
                 generation,
+                folder_epoch: cur_folder,
                 max_dim: target_dim,
             });
             if priority == 0 {
@@ -604,6 +765,7 @@ impl ImageCacheManager {
             path: path.to_path_buf(),
             priority,
             generation,
+            folder_epoch: cur_folder,
             max_dim: target_dim,
         });
         if priority == 0 {
@@ -628,6 +790,7 @@ impl ImageCacheManager {
     /// thumb worker pool so the UI thread never calls `fs::metadata` / `.is_file()`.
     pub fn request_cached_thumb_only(&mut self, path: &Path) {
         if is_supported_video(path)
+            || is_stream_url(path)
             || self.thumbnails.contains_key(path)
             || self.failed_thumbs.contains(path)
             || self.in_flight_thumb.contains(path)
@@ -643,7 +806,10 @@ impl ImageCacheManager {
     }
 
     fn request_thumb_inner(&mut self, path: &Path, high_priority: bool, cache_only: bool) {
-        if self.thumbnails.contains_key(path) || self.failed_thumbs.contains(path) {
+        if is_stream_url(path)
+            || self.thumbnails.contains_key(path)
+            || self.failed_thumbs.contains(path)
+        {
             return;
         }
         if self.in_flight_thumb.contains(path) {
@@ -660,8 +826,14 @@ impl ImageCacheManager {
                     need_notify = true;
                 }
                 if need_notify {
-                    cv.notify_one();
+                    cv.notify_all();
                 }
+            } else if high_priority
+                && let Some(pos) = q.heavy_paths.iter().position(|p| p.as_path() == path)
+                && let Some(p) = q.heavy_paths.remove(pos)
+            {
+                q.heavy_paths.push_back(p);
+                cv.notify_all();
             }
             return;
         }
@@ -677,13 +849,16 @@ impl ImageCacheManager {
             path: path.to_path_buf(),
             cache_only,
         });
-        // Bound stale backlog during fast scrolling over thousands of photos.
+        // Bound stale backlog during fast scrolling over thousands of photos, removing evicted
+        // paths from `in_flight_thumb` immediately so they can never ghost-lock re-requests.
         while q.paths.len() > MAX_THUMB_QUEUE {
             if let Some(stale) = q.paths.pop_front() {
-                q.dropped.push(stale.path);
+                self.in_flight_thumb.remove(&stale.path);
             }
         }
-        cv.notify_one();
+        // Wake all thumb workers so yielded secondary workers (`idx > 0`) cannot steal a
+        // `notify_one` wakeup from always-responsive worker 0 while `active_full > 0`.
+        cv.notify_all();
     }
 
     pub fn remove_path(&mut self, path: &Path) -> Vec<Arc<RenderImage>> {
@@ -712,7 +887,12 @@ impl ImageCacheManager {
         for task in q.paths.drain(..) {
             self.in_flight_thumb.remove(&task.path);
         }
-        q.dropped.clear();
+        for p in q.heavy_paths.drain(..) {
+            self.in_flight_thumb.remove(&p);
+        }
+        for p in q.dropped.drain(..) {
+            self.in_flight_thumb.remove(&p);
+        }
     }
 
     /// Drops ALL queued (not yet executing) full-image decode tasks, including stale
@@ -781,14 +961,15 @@ impl ImageCacheManager {
             let mut q = self.thumb_queue.0.lock();
             std::mem::take(&mut q.dropped)
         };
+        let mut updated = !dropped_thumbs.is_empty();
         for p in dropped_thumbs {
             self.in_flight_thumb.remove(&p);
         }
 
-        let mut updated = false;
         let mut evicted_candidates = Vec::new();
         let mut error: Option<(PathBuf, String)> = None;
 
+        let cur_folder = self.folder_epoch.load(Ordering::Relaxed);
         for item in full_batch {
             let remaining_dim = {
                 let q = self.full_queue.0.lock();
@@ -804,6 +985,13 @@ impl ImageCacheManager {
             }
             match item.result {
                 Ok(decoded) => {
+                    // Only discard decodes from a previously closed folder (`folder_epoch`).
+                    // Never discard completed same-folder prefetches across image switches!
+                    let is_pinned = pinned.contains(&item.path.as_path());
+                    if !is_pinned && item.folder_epoch < cur_folder {
+                        evicted_candidates.push(decoded.render_image);
+                        continue;
+                    }
                     // Never downgrade an already-cached full-res entry or larger proxy with a smaller one.
                     let keep_existing_full = self.entries.get(&item.path).is_some_and(|prev| {
                         (!prev.is_progressive_proxy && decoded.is_progressive_proxy)
@@ -817,14 +1005,6 @@ impl ImageCacheManager {
                     }
                     updated = true;
                     let sz = decoded.byte_size;
-                    // Reuse worker-derived thumbnail with zero UI-thread resize or disk I/O.
-                    if !self.thumbnails.contains_key(&item.path)
-                        && let Some(timg) = item.thumb
-                    {
-                        self.thumbnails.insert(item.path.clone(), timg);
-                        self.thumb_order.retain(|p| p != &item.path);
-                        self.thumb_order.push_back(item.path.clone());
-                    }
                     if let Some(prev) = self.entries.insert(item.path.clone(), decoded) {
                         self.current_bytes = self.current_bytes.saturating_sub(prev.byte_size);
                         evicted_candidates.push(prev.render_image);
@@ -959,18 +1139,21 @@ mod tests {
                 path: stale_active.clone(),
                 priority: 0,
                 generation: 1,
+                folder_epoch: 0,
                 max_dim: MAX_DISPLAY_DIM,
             });
             q.tasks.push(FullTask {
                 path: active.clone(),
                 priority: 0,
                 generation: 2,
+                folder_epoch: 0,
                 max_dim: MAX_DISPLAY_DIM,
             });
             q.tasks.push(FullTask {
                 path: prefetch.clone(),
                 priority: 1,
                 generation: 2,
+                folder_epoch: 0,
                 max_dim: MAX_DISPLAY_DIM,
             });
         }
@@ -1018,6 +1201,7 @@ mod tests {
                 path: p.clone(),
                 priority: 1,
                 generation: 1,
+                folder_epoch: 0,
                 max_dim: MAX_DISPLAY_DIM,
             });
         }
@@ -1079,5 +1263,121 @@ mod tests {
         let _ = cache.drain_completed_pinned(&[]);
         assert!(!cache.failed_thumbs.contains(&p));
         assert!(!cache.in_flight_thumb.contains(&p));
+    }
+
+    #[test]
+    fn clear_pending_thumbs_drains_dropped_and_clears_in_flight() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        cache.thumb_workers_started = true;
+        let queued = PathBuf::from("queued_thumb.jpg");
+        let overflowed = PathBuf::from("overflowed_thumb.jpg");
+        {
+            let mut q = cache.thumb_queue.0.lock();
+            q.paths.push_back(ThumbTask {
+                path: queued.clone(),
+                cache_only: false,
+            });
+            q.dropped.push(overflowed.clone());
+        }
+        cache.in_flight_thumb.insert(queued);
+        cache.in_flight_thumb.insert(overflowed);
+        assert!(cache.has_in_flight());
+
+        cache.clear_pending_thumbs();
+        assert!(!cache.has_in_flight());
+        assert!(cache.thumb_queue.0.lock().dropped.is_empty());
+    }
+
+    #[test]
+    fn same_folder_prefetch_survives_image_generation_bump_while_old_folder_is_dropped() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        let dir = std::env::temp_dir().join(format!("lumeview-cache-ep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_a = dir.join("a.png");
+        let img_b = dir.join("b.png");
+        let sample = image::RgbaImage::new(8, 8);
+        sample.save(&img_a).unwrap();
+        sample.save(&img_b).unwrap();
+        let dec_a = decode_full_with_max_dim(&img_a, 256).unwrap();
+        let dec_b = decode_full_with_max_dim(&img_b, 256).unwrap();
+
+        // Simulate switching images inside the same folder (`bump_generation()` only):
+        // completed prefetch from earlier image generation MUST still be cached.
+        let _ = cache.bump_generation();
+        let _ = cache.bump_generation();
+        cache.done_full.lock().push(FullLoadResult {
+            path: img_a.clone(),
+            result: Ok(dec_a),
+            folder_epoch: 0,
+        });
+        let _ = cache.drain_completed_pinned(&[]);
+        assert!(
+            cache.peek(&img_a).is_some(),
+            "same-folder prefetch must be kept across image switches"
+        );
+
+        // Simulate switching to a different folder (`bump_folder_epoch()`):
+        // late decode from the old folder epoch MUST be discarded.
+        let _ = cache.bump_folder_epoch();
+        cache.done_full.lock().push(FullLoadResult {
+            path: img_b.clone(),
+            result: Ok(dec_b),
+            folder_epoch: 0,
+        });
+        let _ = cache.drain_completed_pinned(&[]);
+        assert!(
+            cache.peek(&img_b).is_none(),
+            "stale decode from old folder epoch should be discarded"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumb_queue_overflow_clears_evicted_from_in_flight_immediately() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        cache.thumb_workers_started = true; // Keep queue frozen for deterministic inspection.
+        let first = PathBuf::from("overflow_0.jpg");
+        for i in 0..(MAX_THUMB_QUEUE + 10) {
+            cache.request_thumb(&PathBuf::from(format!("overflow_{i}.jpg")));
+        }
+        assert!(
+            !cache.in_flight_thumb.contains(&first),
+            "evicted front thumbnail must be removed from in_flight_thumb synchronously"
+        );
+        // Re-requesting the evicted path must immediately enqueue it at the LIFO top.
+        cache.request_thumb(&first);
+        assert!(cache.in_flight_thumb.contains(&first));
+        assert_eq!(
+            cache.thumb_queue.0.lock().paths.back().map(|t| &t.path),
+            Some(&first)
+        );
+    }
+
+    #[test]
+    fn heavy_thumb_priority_promotes_and_clear_pending_drains_heavy_queue() {
+        let mut cache = ImageCacheManager::new_with_video(64, None);
+        cache.thumb_workers_started = true;
+        let a = PathBuf::from("heavy_a.jpg");
+        let b = PathBuf::from("heavy_b.jpg");
+        {
+            let mut q = cache.thumb_queue.0.lock();
+            q.heavy_paths.push_back(a.clone());
+            q.heavy_paths.push_back(b.clone());
+        }
+        cache.in_flight_thumb.insert(a.clone());
+        cache.in_flight_thumb.insert(b.clone());
+
+        cache.request_thumb_priority(&a);
+        assert_eq!(
+            cache.thumb_queue.0.lock().heavy_paths.back(),
+            Some(&a),
+            "priority request must move deferred heavy thumb to LIFO top"
+        );
+
+        cache.clear_pending_thumbs();
+        assert!(!cache.has_in_flight());
+        assert!(cache.thumb_queue.0.lock().heavy_paths.is_empty());
     }
 }

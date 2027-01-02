@@ -53,11 +53,12 @@ fn scroll_wheel_dy(ev: &gpui::ScrollEvent) -> f32 {
 
 /// Renders the active multi-mode gallery/reading viewport (all non-`Single` modes).
 pub(super) fn render_reader_view(
-    this: &LumeView,
+    this: &mut LumeView,
     canvas_w: f32,
     canvas_h: f32,
     p: Palette,
     liquid_glass: bool,
+    window: &mut Window,
     cx: &mut Context<LumeView>,
 ) -> gpui::AnyElement {
     match this.config.reading_mode {
@@ -66,11 +67,11 @@ pub(super) fn render_reader_view(
                 .into_any_element()
         }
         ReadingMode::VerticalFlow => {
-            render_vertical_flow_view(this, false, canvas_w, canvas_h, p, liquid_glass, cx)
+            render_vertical_flow_view(this, false, canvas_w, canvas_h, p, window, cx)
                 .into_any_element()
         }
         ReadingMode::WebtoonSeamless => {
-            render_vertical_flow_view(this, true, canvas_w, canvas_h, p, liquid_glass, cx)
+            render_vertical_flow_view(this, true, canvas_w, canvas_h, p, window, cx)
                 .into_any_element()
         }
         ReadingMode::GridOverview => {
@@ -118,9 +119,65 @@ fn render_double_page_view(
         if let Some(entry) = this.entries.get(idx) {
             let name = entry.name.clone();
             let is_fav = this.is_favorite(&entry.path);
+            let is_video_entry = entry.is_video();
             let cached = cached_image_with_dims(this, &entry.path);
 
-            let content = if let Some((render_img, nat_w, nat_h)) = cached {
+            let content = if is_video_entry {
+                let thumb = this.cache.get_thumb(&entry.path);
+                let card_w = (slot_max_w * 0.78).clamp(240.0, 520.0);
+                let card_h = (card_w * 0.62).clamp(180.0, avail_h * 0.85);
+                div()
+                    .id(("reader-dp-page", idx))
+                    .relative()
+                    .w(px(card_w))
+                    .h(px(card_h))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(p.accent))
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        cx.stop_propagation();
+                        t.current_index = Some(idx);
+                        t.set_reading_mode(ReadingMode::Single, w, cx);
+                    }))
+                    .when_some(thumb, |el, timg| {
+                        el.child(img(timg).size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x00000066))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .px(px(12.0))
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(999.0))
+                                    .bg(p.accent)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent_text)
+                                    .child(tr("▶ 点击在单页播放视频", "▶ Click to Play Video")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xf8fafc))
+                                    .truncate()
+                                    .child(name),
+                            ),
+                    )
+                    .into_any_element()
+            } else if let Some((render_img, nat_w, nat_h)) = cached {
                 let fit_scale = (slot_max_w / nat_w).min(avail_h / nat_h);
                 let draw_w = (nat_w * fit_scale * zoom).round().max(1.0);
                 let draw_h = (nat_h * fit_scale * zoom).round().max(1.0);
@@ -255,12 +312,12 @@ fn render_double_page_view(
 }
 
 fn render_vertical_flow_view(
-    this: &LumeView,
+    this: &mut LumeView,
     seamless: bool,
     canvas_w: f32,
     canvas_h: f32,
     p: Palette,
-    _liquid_glass: bool,
+    window: &mut Window,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let total = this.entries.len();
@@ -268,9 +325,8 @@ fn render_vertical_flow_view(
     let gap = if seamless { 0.0 } else { 16.0 };
     let pad_y = if seamless { 0.0 } else { 16.0 };
 
-    // Virtualized infinite scroll: determine the visible page directly from live ScrollHandle
-    // offset so scrolling continuously advances the 9-page live window and automatically unloads
-    // already-read pages above into a single zero-cost top spacer.
+    // Single-pass virtualized layout: compute heights and focus ONCE per frame (eliminating
+    // the previous duplicate O(N) pass and `cx.notify()` churn inside `render()`).
     let scroll_y = (-f32::from(this.reader_flow_scroll.offset().y)).max(0.0);
     let probe_y = scroll_y + canvas_h * 0.35;
 
@@ -289,6 +345,9 @@ fn render_vertical_flow_view(
     }
 
     let focus = if total == 0 { 0 } else { vis_idx };
+    if total > 0 {
+        this.reader_sync_focus_from_render(focus, window, cx);
+    }
     let win_start = focus.saturating_sub(3);
     let win_end = (focus + 6).min(total);
 
@@ -317,12 +376,58 @@ fn render_vertical_flow_view(
 
     for (pos, idx) in (win_start..win_end).enumerate() {
         let entry = &this.entries[idx];
-        let cached = cached_image_with_dims(this, &entry.path);
+        let is_video_entry = entry.is_video();
+        let cached = if is_video_entry {
+            None
+        } else {
+            cached_image_with_dims(this, &entry.path)
+        };
         let is_cur = idx == focus;
         let name = entry.name.clone();
         let item_h = heights[idx];
 
-        let body = if let Some((render_img, _, _)) = cached {
+        let body = if is_video_entry {
+            let thumb = this.cache.get_thumb(&entry.path);
+            div()
+                .id(ElementId::named_usize("reader-flow-vid", idx))
+                .w(px(col_w))
+                .h(px(item_h))
+                .relative()
+                .bg(p.surface)
+                .cursor_pointer()
+                .on_click(cx.listener(move |t, _, w, cx| {
+                    cx.stop_propagation();
+                    t.current_index = Some(idx);
+                    t.set_reading_mode(ReadingMode::Single, w, cx);
+                }))
+                .when_some(thumb, |el, timg| {
+                    el.child(img(timg).size_full().object_fit(ObjectFit::Cover))
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000066))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(999.0))
+                                .bg(p.accent)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_text)
+                                .child(tr("▶ 视频项 · 点击在单页播放", "▶ Video · Click to Play")),
+                        )
+                        .child(div().text_xs().text_color(rgb(0xf8fafc)).child(name)),
+                )
+                .into_any_element()
+        } else if let Some((render_img, _, _)) = cached {
             img(render_img)
                 .w(px(col_w))
                 .h(px(item_h))
@@ -478,7 +583,7 @@ fn render_grid_overview_view(
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.surface_hover))
                 .on_click(cx.listener(move |t, _, w, cx| {
-                    t.select_index(jump_prev, w, cx);
+                    t.reader_grid_jump(jump_prev, w, cx);
                 }))
                 .child(if is_en() {
                     format!("↑ {win_start} earlier items — click to load previous batch")
@@ -626,7 +731,7 @@ fn render_grid_overview_view(
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.surface_hover))
                 .on_click(cx.listener(move |t, _, w, cx| {
-                    t.select_index(jump_next, w, cx);
+                    t.reader_grid_jump(jump_next, w, cx);
                 }))
                 .child(if is_en() {
                     format!("↓ {remaining} more items — click to load next batch")
@@ -657,6 +762,7 @@ fn render_grid_overview_view(
                 .id("reader-grid-scroll")
                 .size_full()
                 .overflow_y_scroll()
+                .track_scroll(&this.reader_grid_scroll)
                 .child(grid),
         )
 }
@@ -863,8 +969,8 @@ pub(super) fn render_reader_mode_menu(
                                 .text_color(if cover_single { p.accent } else { p.text_muted })
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.surface_hover))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.toggle_reader_cover_single(cx);
+                                .on_click(cx.listener(|t, _, w, cx| {
+                                    t.toggle_reader_cover_single(w, cx);
                                 }))
                                 .child(if cover_single {
                                     tr("封面单页 ✓", "Cover Solo ✓")
@@ -892,8 +998,8 @@ pub(super) fn render_reader_mode_menu(
                                 .text_color(if wide_solo { p.accent } else { p.text_muted })
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.surface_hover))
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.toggle_reader_wide_solo(cx);
+                                .on_click(cx.listener(|t, _, w, cx| {
+                                    t.toggle_reader_wide_solo(w, cx);
                                 }))
                                 .child(if wide_solo {
                                     tr("宽图独占 ✓", "Wide Solo ✓")

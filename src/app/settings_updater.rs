@@ -52,8 +52,9 @@ impl LumeView {
         let check_app = self.app_release.is_none() && !self.app_update_checking;
         let check_mpv = self.mpv_release.is_none() && !self.mpv_checking;
         let check_ff = self.ffmpeg_release.is_none() && !self.ffmpeg_checking;
+        let check_yt = self.ytdlp_release.is_none() && !self.ytdlp_checking;
         cx.spawn(async move |this, cx| {
-            let (app_res, mpv_m, mpv_r, ff_m, ff_r) = cx
+            let (app_res, mpv_m, mpv_r, ff_m, ff_r, yt_m, yt_r) = cx
                 .background_executor()
                 .spawn(async move {
                     let app_res = if check_app {
@@ -73,7 +74,13 @@ impl LumeView {
                     } else {
                         None
                     };
-                    (app_res, mpv_m, mpv_r, ff_m, ff_r)
+                    let yt_m = read_component_manifest(ComponentKind::YtDlp);
+                    let yt_r = if check_yt && yt_m.is_some() {
+                        check_ytdlp_release().ok()
+                    } else {
+                        None
+                    };
+                    (app_res, mpv_m, mpv_r, ff_m, ff_r, yt_m, yt_r)
                 })
                 .await;
             let _ = this.update(cx, |t, cx| {
@@ -104,6 +111,16 @@ impl LumeView {
                     t.ffmpeg_release = Some(rel);
                     changed = true;
                 }
+                if t.component_status.ytdlp_managed.is_none() && yt_m.is_some() {
+                    t.component_status.ytdlp_managed = yt_m;
+                    changed = true;
+                }
+                if let Some(rel) = yt_r
+                    && t.ytdlp_release.is_none()
+                {
+                    t.ytdlp_release = Some(rel);
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
@@ -126,9 +143,8 @@ impl LumeView {
     }
 
     pub fn refresh_local_component_status(&mut self, cx: &mut Context<Self>) {
-        if self.component_probing {
-            return;
-        }
+        self.component_probe_seq = self.component_probe_seq.wrapping_add(1);
+        let seq = self.component_probe_seq;
         self.component_probing = true;
         let ff_ov = self.config.ffmpeg_path.clone();
         let mpv_ov = self.config.mpv_path.clone();
@@ -141,6 +157,9 @@ impl LumeView {
                 })
                 .await;
             let _ = this.update(cx, |t, cx| {
+                if t.component_probe_seq != seq {
+                    return;
+                }
                 t.component_probing = false;
                 t.component_probed_once = true;
                 t.startup_tools_probed = true;
@@ -826,27 +845,32 @@ impl LumeView {
     ) {
         self.clear_active_video(window, cx);
         self.release_all_compare_resources(window, cx);
-        match remove_managed_component(kind) {
-            Ok(()) => {
-                self.mpv_dll_path = find_libmpv(self.config.mpv_path.as_deref());
-                self.ytdlp_path = find_ytdlp(self.config.ytdlp_path.as_deref());
-                let tools = find_video_tools(self.config.ffmpeg_path.as_deref());
-                self.video_tools = tools.clone();
-                self.cache.set_video_tools(tools);
-                self.refresh_local_component_status(cx);
-                self.show_toast(
-                    if is_en() {
-                        format!("Removed managed {}", kind.display_name())
-                    } else {
-                        format!("已清理托管的 {}", kind.display_name())
-                    },
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.show_toast(format!("{e:#}"), cx);
-            }
-        }
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { remove_managed_component(kind).map_err(|e| format!("{e:#}")) })
+                .await;
+            let _ = this.update(cx, |t, cx| {
+                match res {
+                    Ok(()) => {
+                        t.refresh_local_component_status(cx);
+                        t.show_toast(
+                            if is_en() {
+                                format!("Removed managed {}", kind.display_name())
+                            } else {
+                                format!("已清理托管的 {}", kind.display_name())
+                            },
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        t.show_toast(e, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

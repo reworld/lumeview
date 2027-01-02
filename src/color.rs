@@ -29,10 +29,11 @@ struct CachedIccEntry {
     profile: Option<Arc<ColorProfile>>,
     rgb_xform: Option<Arc<Transform8BitExecutor>>,
     rgba_in_place: Option<Arc<dyn InPlaceTransformExecutor<u8> + Send + Sync>>,
+    last_used: u64,
 }
 
-static ICC_CACHE: LazyLock<Mutex<HashMap<u64, CachedIccEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ICC_CACHE: LazyLock<Mutex<(u64, HashMap<u64, CachedIccEntry>)>> =
+    LazyLock::new(|| Mutex::new((0, HashMap::new())));
 
 fn icc_hash64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -43,23 +44,46 @@ fn icc_hash64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Fast cached classification of an embedded ICC profile so standard sRGB photos stay on the
-/// zero-overhead single-pass fused decode path without reparsing profiles on every switch.
-pub fn classify_icc_profile(icc_bytes: &[u8]) -> IccKind {
+struct ResolvedIcc {
+    key: u64,
+    kind: IccKind,
+    profile: Option<Arc<ColorProfile>>,
+    rgb_xform: Option<Arc<Transform8BitExecutor>>,
+    rgba_in_place: Option<Arc<dyn InPlaceTransformExecutor<u8> + Send + Sync>>,
+}
+
+/// Atomically classifies and returns the cached ICC profile/executors in a single lookup so
+/// concurrent cache eviction can never cause a caller to lose a valid profile and skip conversion.
+fn resolve_icc_entry(icc_bytes: &[u8]) -> ResolvedIcc {
     if icc_bytes.is_empty() {
-        return IccKind::None;
+        return ResolvedIcc {
+            key: 0,
+            kind: IccKind::None,
+            profile: None,
+            rgb_xform: None,
+            rgba_in_place: None,
+        };
     }
     let key = icc_hash64(icc_bytes);
     {
-        let cache = ICC_CACHE.lock();
-        if let Some(entry) = cache.get(&key)
+        let mut guard = ICC_CACHE.lock();
+        guard.0 = guard.0.wrapping_add(1);
+        let stamp = guard.0;
+        if let Some(entry) = guard.1.get_mut(&key)
             && entry.len == icc_bytes.len()
         {
-            return entry.kind.clone();
+            entry.last_used = stamp;
+            return ResolvedIcc {
+                key,
+                kind: entry.kind.clone(),
+                profile: entry.profile.clone(),
+                rgb_xform: entry.rgb_xform.clone(),
+                rgba_in_place: entry.rgba_in_place.clone(),
+            };
         }
     }
 
-    let entry = match ColorProfile::new_from_slice(icc_bytes) {
+    let (kind, profile) = match ColorProfile::new_from_slice(icc_bytes) {
         Ok(src) if src.color_space == DataColorSpace::Rgb => {
             let desc = src
                 .description
@@ -68,56 +92,74 @@ pub fn classify_icc_profile(icc_bytes: &[u8]) -> IccKind {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| crate::i18n::tr("嵌入 ICC", "Embedded ICC").to_string());
             if is_srgb_profile_name(&desc) {
-                CachedIccEntry {
-                    len: icc_bytes.len(),
-                    kind: IccKind::Srgb,
-                    profile: None,
-                    rgb_xform: None,
-                    rgba_in_place: None,
-                }
+                (IccKind::Srgb, None)
             } else {
-                CachedIccEntry {
-                    len: icc_bytes.len(),
-                    kind: IccKind::Convert(format!("{desc} → sRGB")),
-                    profile: Some(Arc::new(src)),
-                    rgb_xform: None,
-                    rgba_in_place: None,
-                }
+                (
+                    IccKind::Convert(format!("{desc} → sRGB")),
+                    Some(Arc::new(src)),
+                )
             }
         }
-        _ => CachedIccEntry {
+        _ => (IccKind::None, None),
+    };
+
+    let mut guard = ICC_CACHE.lock();
+    guard.0 = guard.0.wrapping_add(1);
+    let stamp = guard.0;
+    if guard.1.len() >= MAX_CACHED_ICC
+        && !guard.1.contains_key(&key)
+        && let Some(victim) = guard
+            .1
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| *k)
+    {
+        guard.1.remove(&victim);
+    }
+    let entry = guard.1.entry(key).or_insert_with(|| CachedIccEntry {
+        len: icc_bytes.len(),
+        kind: kind.clone(),
+        profile: profile.clone(),
+        rgb_xform: None,
+        rgba_in_place: None,
+        last_used: stamp,
+    });
+    if entry.len != icc_bytes.len() {
+        *entry = CachedIccEntry {
             len: icc_bytes.len(),
-            kind: IccKind::None,
-            profile: None,
+            kind: kind.clone(),
+            profile: profile.clone(),
             rgb_xform: None,
             rgba_in_place: None,
-        },
-    };
-    let kind = entry.kind.clone();
-    let mut cache = ICC_CACHE.lock();
-    if cache.len() >= MAX_CACHED_ICC {
-        cache.clear();
+            last_used: stamp,
+        };
+    } else {
+        entry.last_used = stamp;
     }
-    cache.insert(key, entry);
-    kind
+    ResolvedIcc {
+        key,
+        kind: entry.kind.clone(),
+        profile: entry.profile.clone(),
+        rgb_xform: entry.rgb_xform.clone(),
+        rgba_in_place: entry.rgba_in_place.clone(),
+    }
+}
+
+/// Fast cached classification of an embedded ICC profile so standard sRGB photos stay on the
+/// zero-overhead single-pass fused decode path without reparsing profiles on every switch.
+pub fn classify_icc_profile(icc_bytes: &[u8]) -> IccKind {
+    resolve_icc_entry(icc_bytes).kind
 }
 
 fn cached_rgb_transform(icc_bytes: &[u8]) -> Option<(String, Arc<Transform8BitExecutor>)> {
-    let key = icc_hash64(icc_bytes);
-    let IccKind::Convert(label) = classify_icc_profile(icc_bytes) else {
+    let resolved = resolve_icc_entry(icc_bytes);
+    let IccKind::Convert(label) = resolved.kind else {
         return None;
     };
-    let (profile, existing) = {
-        let cache = ICC_CACHE.lock();
-        let entry = cache.get(&key)?;
-        if entry.len != icc_bytes.len() {
-            return None;
-        }
-        (entry.profile.clone()?, entry.rgb_xform.clone())
-    };
-    if let Some(xform) = existing {
+    if let Some(xform) = resolved.rgb_xform {
         return Some((label, xform));
     }
+    let profile = resolved.profile?;
     let built = profile
         .create_transform_8bit(
             Layout::Rgb,
@@ -126,8 +168,8 @@ fn cached_rgb_transform(icc_bytes: &[u8]) -> Option<(String, Arc<Transform8BitEx
             TransformOptions::default(),
         )
         .ok()?;
-    let mut cache = ICC_CACHE.lock();
-    if let Some(entry) = cache.get_mut(&key)
+    let mut guard = ICC_CACHE.lock();
+    if let Some(entry) = guard.1.get_mut(&resolved.key)
         && entry.len == icc_bytes.len()
     {
         entry.rgb_xform = Some(Arc::clone(&built));
@@ -138,26 +180,19 @@ fn cached_rgb_transform(icc_bytes: &[u8]) -> Option<(String, Arc<Transform8BitEx
 fn cached_rgba_in_place_transform(
     icc_bytes: &[u8],
 ) -> Option<(String, Arc<dyn InPlaceTransformExecutor<u8> + Send + Sync>)> {
-    let key = icc_hash64(icc_bytes);
-    let IccKind::Convert(label) = classify_icc_profile(icc_bytes) else {
+    let resolved = resolve_icc_entry(icc_bytes);
+    let IccKind::Convert(label) = resolved.kind else {
         return None;
     };
-    let (profile, existing) = {
-        let cache = ICC_CACHE.lock();
-        let entry = cache.get(&key)?;
-        if entry.len != icc_bytes.len() {
-            return None;
-        }
-        (entry.profile.clone()?, entry.rgba_in_place.clone())
-    };
-    if let Some(xform) = existing {
+    if let Some(xform) = resolved.rgba_in_place {
         return Some((label, xform));
     }
+    let profile = resolved.profile?;
     let built = profile
         .create_in_place_transform_8bit(Layout::Rgba, &SRGB_PROFILE, TransformOptions::default())
         .ok()?;
-    let mut cache = ICC_CACHE.lock();
-    if let Some(entry) = cache.get_mut(&key)
+    let mut guard = ICC_CACHE.lock();
+    if let Some(entry) = guard.1.get_mut(&resolved.key)
         && entry.len == icc_bytes.len()
     {
         entry.rgba_in_place = Some(Arc::clone(&built));
@@ -174,18 +209,12 @@ pub fn apply_icc_to_srgb_bgra(bgra: &mut [u8], icc_bytes: &[u8]) -> Option<Strin
     for chunk in bgra.chunks_mut(STRIP_BYTES) {
         let valid_len = (chunk.len() / 4) * 4;
         let strip = &mut chunk[..valid_len];
-        for px in strip.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
+        crate::decoder::rgba_to_bgra_in_place(strip);
         if xform.transform(strip).is_err() {
-            for px in strip.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
+            crate::decoder::rgba_to_bgra_in_place(strip);
             return None;
         }
-        for px in strip.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
+        crate::decoder::rgba_to_bgra_in_place(strip);
     }
     Some(label)
 }
@@ -226,9 +255,21 @@ fn profile_text_string(text: &ProfileText) -> String {
     }
 }
 
-/// Fast check for standard sRGB profiles where skipping conversion preserves decode speed.
+/// Fast check for standard gamma-2.2 sRGB profiles where skipping conversion preserves decode speed.
+/// Explicitly rejects linear / scene-referred / custom-gamma sRGB profiles so they are properly converted.
 pub fn is_srgb_profile_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("linear")
+        || lower.contains("g10")
+        || lower.contains("gamma 1")
+        || lower.contains("gamma1")
+        || lower.contains("scrgb")
+        || lower.contains("hdr")
+        || lower.contains("pq")
+        || lower.contains("hlg")
+    {
+        return false;
+    }
     lower == "srgb"
         || lower.starts_with("srgb ")
         || lower.starts_with("srgb2")
@@ -349,36 +390,38 @@ pub fn analyze_quality_note(bgra: &[u8], w: u32, h: u32, is_raw_preview: bool) -
     // so solid-color graphics/wallpapers are never mislabeled as blurry).
     if w >= 64 && h >= 64 && variance >= 250.0 {
         let step = (w.max(h) / 256).max(1) as usize;
-        let gw = (w as usize / step).max(3);
-        let gh = (h as usize / step).max(3);
-        let luma_at = |gx: usize, gy: usize| -> i32 {
-            let off = ((gy * step) * w as usize + (gx * step)) * 4;
-            let b = bgra[off] as i32;
-            let g = bgra[off + 1] as i32;
-            let r = bgra[off + 2] as i32;
-            (r * 54 + g * 183 + b * 19) >> 8
-        };
-        let mut lap_sum = 0.0f64;
-        let mut lap_sq = 0.0f64;
-        let mut count = 0u64;
-        for gy in 1..(gh - 1) {
-            for gx in 1..(gw - 1) {
-                let c = luma_at(gx, gy);
-                let lap = (luma_at(gx - 1, gy)
-                    + luma_at(gx + 1, gy)
-                    + luma_at(gx, gy - 1)
-                    + luma_at(gx, gy + 1)
-                    - 4 * c) as f64;
-                lap_sum += lap;
-                lap_sq += lap * lap;
-                count += 1;
+        let gw = w as usize / step;
+        let gh = h as usize / step;
+        if gw >= 3 && gh >= 3 {
+            let luma_at = |gx: usize, gy: usize| -> i32 {
+                let off = ((gy * step) * w as usize + (gx * step)) * 4;
+                let b = bgra[off] as i32;
+                let g = bgra[off + 1] as i32;
+                let r = bgra[off + 2] as i32;
+                (r * 54 + g * 183 + b * 19) >> 8
+            };
+            let mut lap_sum = 0.0f64;
+            let mut lap_sq = 0.0f64;
+            let mut count = 0u64;
+            for gy in 1..(gh - 1) {
+                for gx in 1..(gw - 1) {
+                    let c = luma_at(gx, gy);
+                    let lap = (luma_at(gx - 1, gy)
+                        + luma_at(gx + 1, gy)
+                        + luma_at(gx, gy - 1)
+                        + luma_at(gx, gy + 1)
+                        - 4 * c) as f64;
+                    lap_sum += lap;
+                    lap_sq += lap * lap;
+                    count += 1;
+                }
             }
-        }
-        if count > 0 {
-            let lmean = lap_sum / count as f64;
-            let lvar = (lap_sq / count as f64 - lmean * lmean).max(0.0);
-            if lvar < 45.0 {
-                parts.push(crate::i18n::tr("疑似偏糊", "Possibly soft").to_string());
+            if count > 0 {
+                let lmean = lap_sum / count as f64;
+                let lvar = (lap_sq / count as f64 - lmean * lmean).max(0.0);
+                if lvar < 45.0 {
+                    parts.push(crate::i18n::tr("疑似偏糊", "Possibly soft").to_string());
+                }
             }
         }
     }
@@ -402,6 +445,77 @@ static SHADOW_LUT: LazyLock<[u8; 256]> = LazyLock::new(|| {
     lut
 });
 
+/// Applies diagnostic overlays in-place onto an owned BGRA8 buffer (zero extra full-frame clone).
+pub fn apply_diagnostic_in_place(buf: &mut [u8], w: u32, h: u32, opts: DiagOptions) {
+    let wu = w as usize;
+    let hu = h as usize;
+    let Some(expected) = wu.checked_mul(hu).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if expected == 0 || buf.len() < expected || !opts.is_any() {
+        return;
+    }
+    let buf = &mut buf[..expected];
+    let shadow_lut = &*SHADOW_LUT;
+
+    // Precompute edge flags against pre-shadow-boost luminance when focus peaking is active.
+    let edge_mask: Vec<u8> = if opts.focus_peaking && wu >= 3 && hu >= 3 {
+        let mut mask = vec![0u8; wu * hu];
+        let stride = wu * 4;
+        for y in 1..(hu - 1) {
+            let row = y * stride;
+            let row_u = row - stride;
+            let row_d = row + stride;
+            for x in 1..(wu - 1) {
+                let i = row + x * 4;
+                if buf[i + 3] < 16 {
+                    continue;
+                }
+                let lum = |idx: usize| -> i32 {
+                    (buf[idx + 2] as i32 * 54 + buf[idx + 1] as i32 * 183 + buf[idx] as i32 * 19)
+                        >> 8
+                };
+                let gx = (lum(i + 4) - lum(i - 4)).abs();
+                let gy = (lum(row_d + x * 4) - lum(row_u + x * 4)).abs();
+                if gx + gy >= 72 {
+                    mask[y * wu + x] = 1;
+                }
+            }
+        }
+        mask
+    } else {
+        Vec::new()
+    };
+
+    for (idx, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let orig_b = px[0];
+        let orig_g = px[1];
+        let orig_r = px[2];
+        let a = px[3];
+        if opts.shadow_boost {
+            px[0] = shadow_lut[orig_b as usize];
+            px[1] = shadow_lut[orig_g as usize];
+            px[2] = shadow_lut[orig_r as usize];
+        }
+        if !edge_mask.is_empty() && edge_mask[idx] != 0 {
+            px[0] = ((px[0] as u16 + 94 * 3) / 4) as u8;
+            px[1] = ((px[1] as u16 + 197 * 3) / 4) as u8;
+            px[2] = ((px[2] as u16 + 34 * 3) / 4) as u8;
+        }
+        if opts.exposure_warning && a >= 16 {
+            if orig_r >= 252 && orig_g >= 252 && orig_b >= 252 {
+                px[0] = ((px[0] as u16 + 68 * 3) / 4) as u8;
+                px[1] = ((px[1] as u16 + 68 * 3) / 4) as u8;
+                px[2] = ((px[2] as u16 + 239 * 3) / 4) as u8;
+            } else if orig_r <= 5 && orig_g <= 5 && orig_b <= 5 {
+                px[0] = ((px[0] as u16 + 248 * 3) / 4) as u8;
+                px[1] = ((px[1] as u16 + 189 * 3) / 4) as u8;
+                px[2] = ((px[2] as u16 + 56 * 3) / 4) as u8;
+            }
+        }
+    }
+}
+
 /// Renders a non-destructive diagnostic overlay copy of a BGRA8 frame (`shadow_boost`,
 /// `exposure_warning`, `focus_peaking`). Never mutates the source buffer or disk file.
 pub fn render_diagnostic_frame(
@@ -418,75 +532,7 @@ pub fn render_diagnostic_frame(
     }
 
     let mut out = src_bgra[..expected].to_vec();
-    let shadow_lut = &*SHADOW_LUT;
-
-    // 1. Temporary shadow boost (gamma lift) on base image.
-    if opts.shadow_boost {
-        for px in out.as_chunks_mut::<4>().0 {
-            px[0] = shadow_lut[px[0] as usize];
-            px[1] = shadow_lut[px[1] as usize];
-            px[2] = shadow_lut[px[2] as usize];
-        }
-    }
-
-    // 2. Focus peaking (emerald edge highlight computed against original luminance).
-    if opts.focus_peaking && wu >= 3 && hu >= 3 {
-        let stride = wu * 4;
-        for y in 1..(hu - 1) {
-            let row = y * stride;
-            let row_u = row - stride;
-            let row_d = row + stride;
-            for x in 1..(wu - 1) {
-                let i = row + x * 4;
-                if src_bgra[i + 3] < 16 {
-                    continue;
-                }
-                let lum = |idx: usize| -> i32 {
-                    (src_bgra[idx + 2] as i32 * 54
-                        + src_bgra[idx + 1] as i32 * 183
-                        + src_bgra[idx] as i32 * 19)
-                        >> 8
-                };
-                let gx = (lum(i + 4) - lum(i - 4)).abs();
-                let gy = (lum(row_d + x * 4) - lum(row_u + x * 4)).abs();
-                let mag = gx + gy;
-                if mag >= 72 {
-                    // Blend crisp emerald green (#22c55e) in BGRA order.
-                    out[i] = ((out[i] as u16 + 94 * 3) / 4) as u8;
-                    out[i + 1] = ((out[i + 1] as u16 + 197 * 3) / 4) as u8;
-                    out[i + 2] = ((out[i + 2] as u16 + 34 * 3) / 4) as u8;
-                }
-            }
-        }
-    }
-
-    // 3. Exposure warnings: blown highlights (red tint) & crushed blacks (blue tint).
-    if opts.exposure_warning {
-        for (src_px, dst_px) in src_bgra[..expected]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<4>().0.iter_mut())
-        {
-            if src_px[3] < 16 {
-                continue;
-            }
-            let b = src_px[0];
-            let g = src_px[1];
-            let r = src_px[2];
-            if r >= 252 && g >= 252 && b >= 252 {
-                // Red highlight clipping marker (#ef4444) in BGRA.
-                dst_px[0] = ((dst_px[0] as u16 + 68 * 3) / 4) as u8;
-                dst_px[1] = ((dst_px[1] as u16 + 68 * 3) / 4) as u8;
-                dst_px[2] = ((dst_px[2] as u16 + 239 * 3) / 4) as u8;
-            } else if r <= 5 && g <= 5 && b <= 5 {
-                // Blue crushed-shadow marker (#38bdf8) in BGRA.
-                dst_px[0] = ((dst_px[0] as u16 + 248 * 3) / 4) as u8;
-                dst_px[1] = ((dst_px[1] as u16 + 189 * 3) / 4) as u8;
-                dst_px[2] = ((dst_px[2] as u16 + 56 * 3) / 4) as u8;
-            }
-        }
-    }
+    apply_diagnostic_in_place(&mut out, w, h, opts);
 
     let img = RgbaImage::from_raw(w, h, out)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
@@ -500,8 +546,25 @@ mod tests {
     fn recognizes_standard_srgb_names() {
         assert!(is_srgb_profile_name("sRGB IEC61966-2.1"));
         assert!(is_srgb_profile_name("sRGB"));
+        assert!(!is_srgb_profile_name("sRGB Linear"));
+        assert!(!is_srgb_profile_name("sRGB-elle-V4-g10.icc"));
         assert!(!is_srgb_profile_name("Display P3"));
         assert!(!is_srgb_profile_name("Adobe RGB (1998)"));
+    }
+
+    #[test]
+    fn quality_note_handles_extreme_aspect_ratio_without_panic() {
+        let (w, h) = (8192u32, 64u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = if i % 2 == 0 { 220 } else { 30 };
+            px[0] = v;
+            px[1] = v;
+            px[2] = v;
+            px[3] = 255;
+        }
+        let _ = analyze_quality_note(&bgra, w, h, false);
+        let _ = analyze_quality_note(&bgra, h, w, false);
     }
 
     #[test]

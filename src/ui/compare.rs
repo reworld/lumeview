@@ -88,8 +88,9 @@ pub fn render_compare_view(
                 image,
                 error: err,
             });
-        } else if let Some(decoded) = this.cache.peek(&path) {
-            let is_anim = decoded.meta.is_animated;
+        } else if let Some((render_img, width, height, is_anim, has_alpha)) =
+            this.cache.peek_compare_meta(&path)
+        {
             let is_gif = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
@@ -107,11 +108,11 @@ pub fn render_compare_view(
                 is_video: false,
                 is_animated: is_anim,
                 tag,
-                width: decoded.width,
-                height: decoded.height,
-                has_alpha: decoded.meta.has_alpha,
+                width,
+                height,
+                has_alpha,
                 frame_idx,
-                image: Some(decoded.render_image),
+                image: Some(render_img),
                 error: None,
             });
         } else {
@@ -723,10 +724,17 @@ fn render_compare_canvas(
         } else {
             tr("正在解码…", "Decoding…")
         };
-        let is_missing_ffmpeg = item
-            .error
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("ffmpeg"));
+        let is_missing_ffmpeg = item.error.as_deref().is_some_and(|m| {
+            let lower = m.to_ascii_lowercase();
+            m.contains("未找到视频引擎")
+                || m.contains("未找到 ffmpeg")
+                || m.contains("缺少 ffmpeg")
+                || m.contains("需要 ffmpeg")
+                || lower.contains("no video engine found")
+                || lower.contains("ffmpeg not found")
+                || lower.contains("missing ffmpeg")
+                || lower.contains("requires ffmpeg")
+        });
         let err_title = if is_missing_ffmpeg {
             tr("缺少 FFmpeg", "FFmpeg Missing")
         } else if item.is_video {
@@ -1539,38 +1547,63 @@ fn render_compare_canvas(
             view_mode == CompareViewMode::Overlay && items.len() >= 2,
             |el| {
                 let b = &items[1];
-                if let Some(b_img) = &b.image {
-                    let (ix, iy, irw, irh) = compute_synced_image_rect(
-                        (0.0, 0.0, inner_vw, inner_vh),
-                        b.width,
-                        b.height,
-                        synced_zoom,
-                        synced_pan.0,
-                        synced_pan.1,
-                    );
+                if let Some(b_img) = b.image.clone() {
+                    let bw = b.width;
+                    let bh = b.height;
+                    let b_frame = b.frame_idx;
+                    let b_corner_radii = Corners::all(px(CELL_RADIUS));
                     el.child(
-                        div()
-                            .absolute()
-                            .left(px(CANVAS_PAD))
-                            .top(px(CANVAS_PAD))
-                            .w(px(inner_vw))
-                            .h(px(inner_vh))
-                            .rounded(px(CELL_RADIUS))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(ix))
-                                    .top(px(iy))
-                                    .w(px(irw))
-                                    .h(px(irh))
-                                    .opacity(overlay_alpha)
-                                    .child(
-                                        img(Arc::clone(b_img))
-                                            .size_full()
-                                            .object_fit(gpui::ObjectFit::Fill),
-                                    ),
-                            ),
+                        div().absolute().inset_0().opacity(overlay_alpha).child(
+                            canvas(
+                                move |bounds, _, _| bounds,
+                                move |bounds, _, window, _| {
+                                    let vw_b = f32::from(bounds.size.width).max(1.0);
+                                    let vh_b = f32::from(bounds.size.height).max(1.0);
+                                    let iw_b = (vw_b - CANVAS_PAD * 2.0).max(1.0);
+                                    let ih_b = (vh_b - CANVAS_PAD * 2.0).max(1.0);
+                                    let pad_origin_b = point(
+                                        bounds.origin.x + px(CANVAS_PAD),
+                                        bounds.origin.y + px(CANVAS_PAD),
+                                    );
+                                    let slot_bounds_b = Bounds {
+                                        origin: pad_origin_b,
+                                        size: size(px(iw_b), px(ih_b)),
+                                    };
+                                    let clip_all_b = bounds.intersect(&slot_bounds_b);
+                                    if clip_all_b.size.width <= Pixels::ZERO
+                                        || clip_all_b.size.height <= Pixels::ZERO
+                                    {
+                                        return;
+                                    }
+                                    let (ix, iy, irw, irh) = compute_synced_image_rect(
+                                        (0.0, 0.0, iw_b, ih_b),
+                                        bw,
+                                        bh,
+                                        synced_zoom,
+                                        synced_pan.0,
+                                        synced_pan.1,
+                                    );
+                                    let img_bounds = Bounds {
+                                        origin: point(
+                                            pad_origin_b.x + px(ix),
+                                            pad_origin_b.y + px(iy),
+                                        ),
+                                        size: size(px(irw), px(irh)),
+                                    };
+                                    let safe_frame =
+                                        b_frame.min(b_img.frame_count().saturating_sub(1));
+                                    let _ = window.paint_image(
+                                        clip_all_b,
+                                        img_bounds,
+                                        b_corner_radii,
+                                        Arc::clone(&b_img),
+                                        safe_frame,
+                                        grayscale,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        ),
                     )
                 } else {
                     el

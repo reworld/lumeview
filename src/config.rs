@@ -14,21 +14,65 @@ use std::sync::{LazyLock, mpsc};
 
 static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-static CONFIG_SAVER: LazyLock<mpsc::Sender<(PathBuf, Vec<u8>)>> = LazyLock::new(|| {
-    let (tx, rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
+enum SaverMsg {
+    Write(PathBuf, Vec<u8>),
+    Flush(mpsc::Sender<()>),
+}
+
+static CONFIG_SAVER: LazyLock<mpsc::Sender<SaverMsg>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<SaverMsg>();
     let _ = std::thread::Builder::new()
         .name("lumeview-cfg-save".into())
         .spawn(move || {
-            while let Ok(mut pending) = rx.recv() {
-                // Coalesce bursty UI toggle saves into a single atomic write.
-                while let Ok(newer) = rx.try_recv() {
-                    pending = newer;
+            let mut batch: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            let mut flushes: Vec<mpsc::Sender<()>> = Vec::new();
+            let push_write =
+                |batch: &mut Vec<(PathBuf, Vec<u8>)>, path: PathBuf, bytes: Vec<u8>| {
+                    if let Some(slot) = batch.iter_mut().find(|(p, _)| *p == path) {
+                        slot.1 = bytes;
+                    } else {
+                        batch.push((path, bytes));
+                    }
+                };
+            while let Ok(first) = rx.recv() {
+                match first {
+                    SaverMsg::Write(p, b) => push_write(&mut batch, p, b),
+                    SaverMsg::Flush(ack) => flushes.push(ack),
                 }
-                let _ = write_file_atomic(&pending.0, &pending.1);
+                // Coalesce bursty UI toggle saves per path while preserving Flush barriers.
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        SaverMsg::Write(p, b) => push_write(&mut batch, p, b),
+                        SaverMsg::Flush(ack) => flushes.push(ack),
+                    }
+                }
+                for (path, bytes) in batch.drain(..) {
+                    let _ = write_file_atomic(&path, &bytes);
+                }
+                for ack in flushes.drain(..) {
+                    let _ = ack.send(());
+                }
             }
         });
     tx
 });
+
+/// Blocks briefly until all queued asynchronous config/favorites writes are safely flushed to disk.
+pub fn flush_config_saver() {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if CONFIG_SAVER.send(SaverMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+fn backup_corrupt_json_file(path: &Path) {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() > 0
+    {
+        let bak = path.with_extension("json.corrupt.bak");
+        let _ = fs::copy(path, bak);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VideoEnginePreference {
@@ -294,7 +338,13 @@ impl AppConfig {
         let Ok(content) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&content).unwrap_or_default();
+        let mut cfg: Self = match serde_json::from_str(&content) {
+            Ok(c) => c,
+            Err(_) => {
+                backup_corrupt_json_file(&path);
+                Self::default()
+            }
+        };
         cfg.sanitize();
         cfg
     }
@@ -306,18 +356,15 @@ impl AppConfig {
             return;
         };
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = CONFIG_SAVER.send((path, json.into_bytes()));
+            let _ = CONFIG_SAVER.send(SaverMsg::Write(path, json.into_bytes()));
         }
     }
 
-    /// Writes config synchronously to disk (used on window close / Drop).
+    /// Writes config synchronously via the ordered saver barrier (used on window close / Drop)
+    /// so it never races an earlier queued background snapshot on NTFS rename.
     pub fn save_sync(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
-        };
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = write_file_atomic(&path, json.as_bytes());
-        }
+        self.save();
+        flush_config_saver();
     }
 }
 
@@ -332,7 +379,13 @@ pub fn load_favorites() -> HashSet<String> {
     let Ok(content) = fs::read_to_string(&path) else {
         return HashSet::new();
     };
-    let list: Vec<String> = serde_json::from_str(&content).unwrap_or_default();
+    let list: Vec<String> = match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(_) => {
+            backup_corrupt_json_file(&path);
+            Vec::new()
+        }
+    };
     list.into_iter().collect()
 }
 
@@ -343,7 +396,7 @@ pub fn save_favorites(favs: &HashSet<String>) {
     let mut list: Vec<&str> = favs.iter().map(String::as_str).collect();
     list.sort_unstable();
     if let Ok(json) = serde_json::to_string_pretty(&list) {
-        let _ = write_file_atomic(&path, json.as_bytes());
+        let _ = CONFIG_SAVER.send(SaverMsg::Write(path, json.into_bytes()));
     }
 }
 

@@ -10,14 +10,17 @@ use smallvec::smallvec;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_CACHE_FILES: usize = 4000;
 const PRUNE_TARGET_FILES: usize = 3000;
+const PRUNE_EVERY_N_STORES: u64 = 500;
 
-static PRUNE_STARTED: AtomicBool = AtomicBool::new(false);
+static PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static CACHE_DIR_READY: AtomicBool = AtomicBool::new(false);
 static CACHE_DIR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -150,7 +153,8 @@ pub fn store_cached_thumb_in(
     }
     let key = thumb_cache_key(path, size, mtime, max_dim);
     let dest = cache_entry_path(dir, key);
-    let tmp = dir.join(format!("{key:016x}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{key:016x}.{}.{seq}.tmp", std::process::id()));
     if fs::write(&tmp, &encoded).is_ok() && fs::rename(&tmp, &dest).is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -158,24 +162,35 @@ pub fn store_cached_thumb_in(
 }
 
 fn maybe_schedule_prune(dir: PathBuf) {
-    if PRUNE_STARTED
+    let n = STORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    if !n.is_multiple_of(PRUNE_EVERY_N_STORES) {
+        return;
+    }
+    if PRUNE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
         .is_err()
     {
         return;
     }
-    let _ = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("lumeview-thumb-prune".to_string())
         .spawn(move || {
             prune_dir(&dir, MAX_CACHE_FILES, PRUNE_TARGET_FILES);
-        });
+            PRUNE_RUNNING.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        PRUNE_RUNNING.store(false, Ordering::Release);
+    }
 }
 
-/// Removes oldest cached `.qoi` thumbnails when total count exceeds `max_files`.
+/// Removes oldest cached `.qoi` thumbnails when total count exceeds `max_files`,
+/// and sweeps stale orphaned `.tmp` files older than 5 minutes.
 pub fn prune_dir(dir: &Path, max_files: usize, target_files: usize) -> usize {
     let Ok(rd) = fs::read_dir(dir) else {
         return 0;
     };
+    let now = SystemTime::now();
     let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
@@ -186,6 +201,16 @@ pub fn prune_dir(dir: &Path, max_files: usize, target_files: usize) -> usize {
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(UNIX_EPOCH);
             files.push((p, ts));
+        } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tmp")) {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_none_or(|age| age > Duration::from_secs(300));
+            if stale {
+                let _ = fs::remove_file(&p);
+            }
         }
     }
     if files.len() <= max_files {

@@ -324,9 +324,19 @@ pub fn check_app_release() -> Result<AppReleaseInfo> {
         lower.ends_with(".zip") && lower.contains("windows")
     });
     let notes_raw = rel.body.as_deref().unwrap_or("");
-    let expected_sha256 = zip_asset
+    let checksum_asset = rel.assets.iter().find(|a| {
+        let n = a.name.to_ascii_lowercase();
+        n == "sha256sums.txt" || n == "sha256sums" || n.ends_with(".sha256")
+    });
+    let mut expected_sha256 = zip_asset
         .and_then(|a| extract_sha256_from_text(notes_raw, Some(&a.name)))
         .or_else(|| extract_sha256_from_text(notes_raw, None));
+    if expected_sha256.is_none()
+        && let (Some(zip), Some(cs)) = (zip_asset, checksum_asset)
+        && let Ok(cs_text) = http_get_text(&cs.browser_download_url)
+    {
+        expected_sha256 = extract_sha256_from_text(&cs_text, Some(&zip.name));
+    }
 
     let notes_blocks = parse_release_notes_markdown(notes_raw);
 
@@ -523,7 +533,8 @@ pub fn install_component(
     fs::create_dir_all(&staging)?;
 
     let res = (|| -> Result<PathBuf> {
-        let archive_path = staging.join(&release.asset_name);
+        let safe_asset_name = sanitize_filename(&release.asset_name);
+        let archive_path = staging.join(&safe_asset_name);
         set_stage(
             progress,
             TransferPhase::Downloading,
@@ -614,13 +625,13 @@ pub fn install_component(
         let dest_dir = component_dir(release.kind)?;
         let staged_install_dir = dest_dir.with_extension("new");
         let _ = fs::remove_dir_all(&staged_install_dir);
+        let _staged_install_guard = DirCleanupGuard::new(staged_install_dir.clone());
         let installed_target = match release.kind {
             ComponentKind::YtDlp => {
                 fs::create_dir_all(&staged_install_dir)?;
                 let target_exe = staged_install_dir.join("yt-dlp.exe");
                 fs::copy(&archive_path, &target_exe)?;
                 if !target_exe.is_file() {
-                    let _ = fs::remove_dir_all(&staged_install_dir);
                     return Err(anyhow!("安装 yt-dlp.exe 失败"));
                 }
                 swap_dir_atomically(
@@ -631,14 +642,15 @@ pub fn install_component(
                 dest_dir.join("yt-dlp.exe")
             }
             ComponentKind::Mpv => {
+                let extract_canon = fs::canonicalize(&extract_dir)?;
                 let dll_src = find_file_recursive(&extract_dir, &["libmpv-2.dll", "mpv-2.dll"])
                     .ok_or_else(|| anyhow!("压缩包中未找到 libmpv-2.dll"))?;
                 let src_parent = dll_src.parent().unwrap_or(&extract_dir);
                 fs::create_dir_all(&staged_install_dir)?;
-                // Copy libmpv-2.dll plus any companion runtime DLLs in the same directory.
+                // Copy libmpv-2.dll plus any regular (non-symlink) companion runtime DLLs inside extract_dir.
                 for entry in fs::read_dir(src_parent)?.flatten() {
                     let p = entry.path();
-                    if p.is_file()
+                    if is_safe_extracted_file(&p, &extract_canon)
                         && p.extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
@@ -651,7 +663,6 @@ pub fn install_component(
                     .file_name()
                     .unwrap_or_else(|| std::ffi::OsStr::new("libmpv-2.dll"));
                 if !staged_install_dir.join(dll_name).is_file() {
-                    let _ = fs::remove_dir_all(&staged_install_dir);
                     return Err(anyhow!("安装 libmpv-2.dll 失败"));
                 }
                 swap_dir_atomically(
@@ -659,21 +670,23 @@ pub fn install_component(
                     &dest_dir,
                     "无法覆盖旧版 libmpv（请先停止当前视频播放再重试）",
                 )?;
+                invalidate_libmpv_api_cache();
                 dest_dir.join(dll_name)
             }
             ComponentKind::Ffmpeg => {
+                let extract_canon = fs::canonicalize(&extract_dir)?;
                 let ff_src = find_file_recursive(&extract_dir, &["ffmpeg.exe"])
                     .ok_or_else(|| anyhow!("压缩包中未找到 ffmpeg.exe"))?;
                 let src_bin = ff_src.parent().unwrap_or(&extract_dir);
                 let fp_src = src_bin.join("ffprobe.exe");
-                if !fp_src.is_file() {
+                if !is_safe_extracted_file(&fp_src, &extract_canon) {
                     return Err(anyhow!("压缩包中未找到同级 ffprobe.exe"));
                 }
                 let staged_bin = staged_install_dir.join("bin");
                 fs::create_dir_all(&staged_bin)?;
                 for entry in fs::read_dir(src_bin)?.flatten() {
                     let p = entry.path();
-                    if p.is_file() {
+                    if is_safe_extracted_file(&p, &extract_canon) {
                         let keep = p
                             .extension()
                             .and_then(|e| e.to_str())
@@ -690,7 +703,6 @@ pub fn install_component(
                 if !staged_bin.join("ffmpeg.exe").is_file()
                     || !staged_bin.join("ffprobe.exe").is_file()
                 {
-                    let _ = fs::remove_dir_all(&staged_install_dir);
                     return Err(anyhow!("安装 FFmpeg 可执行文件失败"));
                 }
                 swap_dir_atomically(
@@ -748,6 +760,29 @@ fn swap_dir_atomically(staged_dir: &Path, dest_dir: &Path, busy_msg: &str) -> Re
     Ok(())
 }
 
+/// RAII guard that cleans up a temporary staging directory on error/early return unless disarmed.
+struct DirCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl DirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
 /// Downloads, verifies, and stages a LumeView portable update for safe swap-and-restart.
 pub fn download_and_stage_app_update(
     release: &AppReleaseInfo,
@@ -758,10 +793,12 @@ pub fn download_and_stage_app_update(
         .asset_url
         .as_deref()
         .ok_or_else(|| anyhow!("该版本未提供 Windows x64 ZIP 资产，请前往 GitHub 发布页下载"))?;
-    let asset_name = release
-        .asset_name
-        .as_deref()
-        .unwrap_or("lumeview-windows-x64.zip");
+    let asset_name = sanitize_filename(
+        release
+            .asset_name
+            .as_deref()
+            .unwrap_or("lumeview-windows-x64.zip"),
+    );
 
     let base = managed_components_dir()
         .and_then(|d| d.parent().map(|p| p.join("updates")))
@@ -769,8 +806,9 @@ pub fn download_and_stage_app_update(
     let stage_dir = base.join(sanitize_filename(&release.tag_name));
     let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir)?;
+    let mut stage_guard = DirCleanupGuard::new(stage_dir.clone());
 
-    let archive_path = stage_dir.join(asset_name);
+    let archive_path = stage_dir.join(&asset_name);
     set_stage(
         progress,
         TransferPhase::Downloading,
@@ -790,7 +828,6 @@ pub fn download_and_stage_app_update(
         cancel,
     )?;
     if cancel.load(AtomicOrdering::Relaxed) {
-        let _ = fs::remove_dir_all(&stage_dir);
         return Err(anyhow!(
             "{}",
             crate::i18n::tr("下载已取消", "Download cancelled")
@@ -805,10 +842,16 @@ pub fn download_and_stage_app_update(
         0,
     );
     let actual_sha = sha256_file(&archive_path)?;
-    if let Some(expected) = &release.expected_sha256
-        && !actual_sha.eq_ignore_ascii_case(expected)
-    {
-        let _ = fs::remove_dir_all(&stage_dir);
+    let expected = release.expected_sha256.as_deref().ok_or_else(|| {
+        anyhow!(
+            "{}",
+            crate::i18n::tr(
+                "未获取到官方 SHA-256 校验值，为保障安全已中止自动更新（请前往 GitHub 发布页核对下载）",
+                "Official SHA-256 checksum unavailable; automatic update aborted for safety (verify manually on GitHub Releases)",
+            )
+        )
+    })?;
+    if !actual_sha.eq_ignore_ascii_case(expected) {
         let exp_short = &expected[..12.min(expected.len())];
         let act_short = &actual_sha[..12.min(actual_sha.len())];
         return Err(if crate::i18n::is_en() {
@@ -858,6 +901,7 @@ pub fn download_and_stage_app_update(
     let _ = fs::remove_file(&probe_path);
 
     if !writable {
+        stage_guard.disarm();
         return Ok(StagedAppUpdate::ManualFolder {
             folder_path: extract_dir,
         });
@@ -865,7 +909,6 @@ pub fn download_and_stage_app_update(
 
     let staged_exe = exe_dir.join("lumeview.update.exe");
     fs::copy(&new_exe, &staged_exe).context("写入临时更新程序失败")?;
-    let _ = fs::remove_dir_all(&stage_dir);
 
     Ok(StagedAppUpdate::ReadyToRestart {
         staged_exe,
@@ -924,14 +967,27 @@ pub fn handle_internal_update_args() -> Option<i32> {
     if args.first().and_then(|s| s.to_str()) == Some(ARG_INTERNAL_CLEANUP_UPDATE)
         && let Some(staged_exe) = args.get(1).map(PathBuf::from)
     {
-        std::thread::spawn(move || {
-            for _ in 0..30 {
-                if !staged_exe.exists() || fs::remove_file(&staged_exe).is_ok() {
-                    break;
+        // Strictly restrict cleanup to `lumeview.update.exe` in the current executable's directory
+        // so `--internal-cleanup-update` can never be abused to delete arbitrary user files.
+        let allowed = staged_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("lumeview.update.exe"))
+            && std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().and_then(|d| fs::canonicalize(d).ok()))
+                .zip(staged_exe.parent().and_then(|d| fs::canonicalize(d).ok()))
+                .is_some_and(|(cur_dir, staged_dir)| cur_dir == staged_dir);
+        if allowed {
+            std::thread::spawn(move || {
+                for _ in 0..30 {
+                    if !staged_exe.exists() || fs::remove_file(&staged_exe).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
                 }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        });
+            });
+        }
     }
 
     None
@@ -959,7 +1015,7 @@ pub fn filter_startup_paths(args: impl IntoIterator<Item = std::ffi::OsString>) 
 fn apply_self_update_helper(old_pid: u32, target_exe: &Path) -> Result<()> {
     let self_exe = std::env::current_exe().context("无法获取更新程序路径")?;
     wait_for_pid_exit(old_pid, Duration::from_secs(15));
-    copy_with_retry(&self_exe, target_exe, 60, Duration::from_millis(100))?;
+    atomic_replace_exe_with_retry(&self_exe, target_exe, 60, Duration::from_millis(100))?;
 
     Command::new(target_exe)
         .arg(ARG_INTERNAL_CLEANUP_UPDATE)
@@ -972,17 +1028,59 @@ fn apply_self_update_helper(old_pid: u32, target_exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_with_retry(src: &Path, dst: &Path, attempts: usize, delay: Duration) -> Result<()> {
+/// Atomically replaces `dst` with a flushed copy of `src` using a rollback-safe `.bak` swap,
+/// ensuring an interrupted write or AV lock never leaves `lumeview.exe` truncated on disk.
+fn atomic_replace_exe_with_retry(
+    src: &Path,
+    dst: &Path,
+    attempts: usize,
+    delay: Duration,
+) -> Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!("lumeview.exe.new.{}.tmp", std::process::id()));
+    let bak = parent.join(format!("lumeview.exe.bak.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&bak);
+
+    {
+        let mut src_f = File::open(src).context("无法读取暂存更新程序")?;
+        let mut tmp_f = File::create(&tmp).context("无法创建临时更新副本")?;
+        std::io::copy(&mut src_f, &mut tmp_f)?;
+        tmp_f.sync_all()?;
+    }
+
     let mut last_err = None;
+    let had_dst = dst.exists();
     for _ in 0..attempts.max(1) {
-        match fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
+        if had_dst {
+            match fs::rename(dst, &bak) {
+                Ok(()) => {}
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(delay);
+                    continue;
+                }
+            }
+        }
+        match fs::rename(&tmp, dst) {
+            Ok(()) => {
+                if had_dst {
+                    let _ = fs::remove_file(&bak);
+                }
+                return Ok(());
+            }
             Err(e) => {
+                if had_dst {
+                    let _ = fs::rename(&bak, dst);
+                }
                 last_err = Some(e);
                 std::thread::sleep(delay);
             }
         }
     }
+
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&bak);
     Err(last_err
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow!("覆盖目标可执行文件失败")))
@@ -1013,10 +1111,19 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) {
 #[cfg(not(windows))]
 fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {}
 
-/// Opens a URL or folder path using the native Windows Shell (`ShellExecuteW`).
+/// Opens a validated HTTPS/HTTP URL or existing local directory using the native Windows Shell (`ShellExecuteW`).
 /// Initializes STA COM if needed so it is safe to call from background worker threads
 /// (never call synchronously inside a GPUI event listener on the UI thread).
 pub fn open_external_target(target: &str) -> Result<()> {
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_http_url = lower.starts_with("https://") || lower.starts_with("http://");
+    let is_local_dir = !is_http_url && Path::new(trimmed).is_dir();
+    if !is_http_url && !is_local_dir {
+        return Err(anyhow!(
+            "拒绝打开不受信任的外部目标（仅支持 http/https 链接或本地目录）"
+        ));
+    }
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -1053,7 +1160,7 @@ pub fn open_external_target(target: &str) -> Result<()> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let file: Vec<u16> = OsStr::new(target)
+        let file: Vec<u16> = OsStr::new(trimmed)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -1068,7 +1175,7 @@ pub fn open_external_target(target: &str) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = target;
+        let _ = trimmed;
         Ok(())
     }
 }
@@ -1087,8 +1194,43 @@ fn set_stage(
     g.total = total;
 }
 
+/// Resolves Windows inbox `tar.exe` from `%SystemRoot%\System32` so portable builds run from
+/// `Downloads\` can never be hijacked by a planted `tar.exe` in the executable or working dir.
+fn resolve_system_tar() -> PathBuf {
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let p = PathBuf::from(sys_root).join("System32").join("tar.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32\tar.exe")
+}
+
+/// Resolves `7z.exe` from standard fixed Program Files locations (never bare PATH / CWD lookup).
+fn resolve_installed_7z() -> Option<PathBuf> {
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let p = PathBuf::from(base).join("7-Zip").join("7z.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for fixed in [
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
-    let mut cmd = hidden_cmd("tar.exe");
+    let tar_path = resolve_system_tar();
+    let mut cmd = hidden_cmd_path(&tar_path);
     cmd.args(["-xf"])
         .arg(archive)
         .arg("-C")
@@ -1101,22 +1243,24 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
         if o.status.success() {
             return Ok(());
         }
-        // On legacy Windows 10 builds where inbox tar.exe lacks 7z support, try 7z.exe if available.
+        // On legacy Windows 10 builds where inbox tar.exe lacks 7z support, try installed 7z.exe.
         let is_7z = archive
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("7z"));
         if is_7z {
-            let mut z = hidden_cmd("7z.exe");
-            z.args(["x", "-y", &format!("-o{}", dest.display())])
-                .arg(archive)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Ok(zo) = z.output()
-                && zo.status.success()
-            {
-                return Ok(());
+            if let Some(z_path) = resolve_installed_7z() {
+                let mut z = hidden_cmd_path(&z_path);
+                z.args(["x", "-y", &format!("-o{}", dest.display()), "--"])
+                    .arg(archive)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if let Ok(zo) = z.output()
+                    && zo.status.success()
+                {
+                    return Ok(());
+                }
             }
             return Err(anyhow!(
                 "系统内置 tar.exe 无法解压 .7z（Windows 11 / 新版 Windows 10 原生支持），请安装 7-Zip 或前往发布页手动解压 libmpv-2.dll"
@@ -1132,10 +1276,10 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
             }
         ));
     }
-    Err(anyhow!("无法调用系统 tar.exe 解压压缩包"))
+    Err(anyhow!("无法调用系统 System32\\tar.exe 解压压缩包"))
 }
 
-fn hidden_cmd(program: &str) -> Command {
+fn hidden_cmd_path(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -1146,7 +1290,19 @@ fn hidden_cmd(program: &str) -> Command {
     cmd
 }
 
+/// Verifies `p` is a regular (non-symlink) file whose canonical path stays within `root_canon`.
+fn is_safe_extracted_file(p: &Path, root_canon: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    fs::canonicalize(p).is_ok_and(|c| c.starts_with(root_canon))
+}
+
 fn find_file_recursive(root: &Path, names: &[&str]) -> Option<PathBuf> {
+    let root_canon = fs::canonicalize(root).ok()?;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -1154,9 +1310,18 @@ fn find_file_recursive(root: &Path, names: &[&str]) -> Option<PathBuf> {
         };
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.is_file()
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if fs::canonicalize(&p).is_ok_and(|c| c.starts_with(&root_canon)) {
+                    stack.push(p);
+                }
+            } else if meta.is_file()
+                && fs::canonicalize(&p).is_ok_and(|c| c.starts_with(&root_canon))
                 && let Some(fname) = p.file_name().and_then(|s| s.to_str())
                 && names.iter().any(|n| fname.eq_ignore_ascii_case(n))
             {
@@ -1365,7 +1530,8 @@ fn parse_semver(raw: &str) -> (u64, u64, u64, String) {
     (major, minor, patch, pre)
 }
 
-/// Extracts a 64-hex SHA-256 digest from checksum files (`<hex>  <filename>`) or release notes.
+/// Extracts a 64-hex SHA-256 digest from checksum files (`<hex>  <filename>`) or release notes,
+/// matching the target filename by exact basename token rather than substring containment.
 pub fn extract_sha256_from_text(text: &str, target_filename: Option<&str>) -> Option<String> {
     if let Some(target) = target_filename {
         let target_lower = target.to_ascii_lowercase();
@@ -1374,9 +1540,17 @@ pub fn extract_sha256_from_text(text: &str, target_filename: Option<&str>) -> Op
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.to_ascii_lowercase().contains(&target_lower)
-                && let Some(hex) = find_64_hex_token(trimmed)
-            {
+            let matches_target = trimmed.split_whitespace().any(|tok| {
+                let cleaned = tok
+                    .trim_matches(|c: char| {
+                        matches!(c, '`' | '*' | '"' | '\'' | '(' | ')' | ':' | ',' | ';')
+                    })
+                    .trim_start_matches("./")
+                    .trim_start_matches(".\\");
+                let base = cleaned.rsplit(&['/', '\\'][..]).next().unwrap_or(cleaned);
+                base.eq_ignore_ascii_case(&target_lower)
+            });
+            if matches_target && let Some(hex) = find_64_hex_token(trimmed) {
                 return Some(hex);
             }
         }
@@ -1522,7 +1696,7 @@ mod win_net {
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -1615,6 +1789,17 @@ mod win_net {
         on_chunk: ChunkCallback<'_>,
     ) -> Result<()> {
         let (is_https, host, port, path) = parse_http_url(url)?;
+        if !is_https {
+            return Err(anyhow!("更新器仅允许 HTTPS 安全连接: {url}"));
+        }
+        let host_lower = host.to_ascii_lowercase();
+        let allowed_host = host_lower == "github.com"
+            || host_lower.ends_with(".github.com")
+            || host_lower == "githubusercontent.com"
+            || host_lower.ends_with(".githubusercontent.com");
+        if !allowed_host {
+            return Err(anyhow!("拒绝连接非官方 GitHub 更新源: {host}"));
+        }
         let ua = to_wide(&format!("LumeView/{APP_VERSION}"));
 
         let mut session = unsafe {
@@ -1675,8 +1860,9 @@ mod win_net {
         }
         let _req_guard = HandleGuard(req);
 
-        // Allow redirects to GitHub release CDN hosts (objects.githubusercontent.com).
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        // Allow HTTPS->HTTPS redirects (e.g. GitHub -> objects.githubusercontent.com) while
+        // strictly blocking HTTPS->HTTP plaintext downgrade redirects.
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         unsafe {
             WinHttpSetOption(
                 req,
@@ -1721,9 +1907,12 @@ mod win_net {
                 &mut status_len,
                 null_mut(),
             )
-        } != 0
-            && !(200..300).contains(&status)
+        } == 0
         {
+            let err = unsafe { GetLastError() };
+            return Err(anyhow!("读取 HTTP 响应状态码失败 (WinHTTP {err})"));
+        }
+        if !(200..300).contains(&status) {
             return Err(anyhow!("服务器返回 HTTP {status}"));
         }
 
@@ -2157,5 +2346,20 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  yt-dlp.exe\n";
             extract_sha256_from_text(sums, Some("yt-dlp.exe")).as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn extract_sha256_rejects_substring_filename_collisions() {
+        let sums = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  yt-dlp.exe.sig\n\
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  evil-yt-dlp.exe\n";
+        assert_eq!(extract_sha256_from_text(sums, Some("yt-dlp.exe")), None);
+    }
+
+    #[test]
+    fn open_external_target_rejects_unsafe_schemes_and_unc() {
+        assert!(open_external_target("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(open_external_target("javascript:alert(1)").is_err());
+        assert!(open_external_target(r"\\evil.invalid\share\payload.exe").is_err());
     }
 }

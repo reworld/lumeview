@@ -294,6 +294,16 @@ impl LumeView {
             return;
         };
         let entry = self.entries[idx].clone();
+        if entry.is_stream() {
+            self.show_toast(
+                tr(
+                    "网络视频链接不支持快速归档",
+                    "Network video streams cannot be archived",
+                ),
+                cx,
+            );
+            return;
+        }
         let move_files = self.config.quick_archive_move;
         let companion = if self.config.pair_raw_jpg {
             entry.companion_raw.clone()
@@ -321,57 +331,70 @@ impl LumeView {
             }
         }
 
-        let res = transfer_files_to_dir(
-            &[(entry.path.clone(), companion.clone())],
-            &dest_dir,
-            move_files,
-        );
-        match res {
-            Ok(s) if s.transferred > 0 => {
-                let verb = if move_files {
-                    tr("已移动", "Moved")
-                } else {
-                    tr("已复制", "Copied")
-                };
-                let raw_note = if s.raw_transferred > 0 {
-                    tr(" (+同名 RAW)", " (+paired RAW)")
-                } else {
-                    ""
-                };
-                if move_files {
-                    self.remove_paths_from_state(
-                        &entry.path,
-                        companion.as_deref(),
-                        Some(idx),
-                        window,
+        let src_path = entry.path.clone();
+        let entry_name = entry.name.clone();
+        let comp_bg = companion.clone();
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    transfer_files_to_dir(&[(src_path.clone(), comp_bg)], &dest_dir, move_files)
+                        .map(|s| (src_path, s))
+                        .map_err(|e| format!("{e}"))
+                })
+                .await;
+            let _ = weak_win.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok((done_path, s)) if s.transferred > 0 => {
+                        let verb = if move_files {
+                            tr("已移动", "Moved")
+                        } else {
+                            tr("已复制", "Copied")
+                        };
+                        let raw_note = if s.raw_transferred > 0 {
+                            tr(" (+同名 RAW)", " (+paired RAW)")
+                        } else {
+                            ""
+                        };
+                        if move_files {
+                            let cur_idx = this.entries.iter().position(|e| e.path == done_path);
+                            this.remove_paths_from_state(
+                                &done_path,
+                                companion.as_deref(),
+                                cur_idx,
+                                window,
+                                cx,
+                            );
+                        }
+                        this.show_toast(
+                            format!("{verb} {entry_name}{raw_note} → {dest_label}"),
+                            cx,
+                        );
+                    }
+                    Ok((_, s)) if s.skipped > 0 => {
+                        this.show_toast(
+                            if is_en() {
+                                format!("File already exists in destination: {entry_name}")
+                            } else {
+                                format!("目标目录已存在同名文件: {entry_name}")
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(_) => this.show_toast(tr("归档失败", "Archive failed"), cx),
+                    Err(e) => this.show_toast(
+                        if is_en() {
+                            format!("Archive failed: {e}")
+                        } else {
+                            format!("归档失败: {e}")
+                        },
                         cx,
-                    );
-                }
-                self.show_toast(
-                    format!("{verb} {}{raw_note} → {dest_label}", entry.name),
-                    cx,
-                );
-            }
-            Ok(s) if s.skipped > 0 => {
-                self.show_toast(
-                    if is_en() {
-                        format!("File already exists in destination: {}", entry.name)
-                    } else {
-                        format!("目标目录已存在同名文件: {}", entry.name)
-                    },
-                    cx,
-                );
-            }
-            Ok(_) => self.show_toast(tr("归档失败", "Archive failed"), cx),
-            Err(e) => self.show_toast(
-                if is_en() {
-                    format!("Archive failed: {e}")
-                } else {
-                    format!("归档失败: {e}")
-                },
-                cx,
-            ),
-        }
+                    ),
+                });
+            });
+        })
+        .detach();
     }
 
     // ---- Quick Rename (F2) ----
@@ -413,15 +436,19 @@ impl LumeView {
         self.rename_stem = stem;
         self.rename_ext = ext;
         self.rename_active = true;
+        self.ime_marked_range = None;
         self.show_settings = false;
         self.show_help = false;
         self.show_quick_archive = false;
+        self.show_smart_cull = false;
+        self.url_dialog_active = false;
         self.show_toolbar_overflow = false;
         cx.notify();
     }
 
     pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
         self.rename_active = false;
+        self.ime_marked_range = None;
         cx.notify();
     }
 
@@ -429,6 +456,7 @@ impl LumeView {
         if !self.rename_active {
             return;
         }
+        self.ime_marked_range = None;
         let Some(idx) = self.current_index else {
             self.rename_active = false;
             cx.notify();
@@ -451,6 +479,8 @@ impl LumeView {
         match rename_media_with_companion(&entry.path, companion.as_deref(), &self.rename_stem) {
             Ok((new_primary, new_raw)) => {
                 self.rename_active = false;
+                self.scan_seq = self.scan_seq.wrapping_add(1);
+                self.clear_smart_cull();
                 let dropped = self.cache.remove_path(&entry.path);
                 for img in dropped {
                     cx.drop_image(img, Some(window));
@@ -460,17 +490,21 @@ impl LumeView {
                         cx.drop_image(img, Some(window));
                     }
                 }
-                // Preserve favorite status across rename.
+                // Preserve favorite status across rename (coalesced into a single save).
+                let mut favs_dirty = false;
                 if self.favorites.remove(&entry.fav_key) {
                     self.favorites.insert(fav_key_for_path(&new_primary));
-                    save_favorites(&self.favorites);
+                    favs_dirty = true;
                 }
                 if let (Some(old_raw), Some(nr)) = (companion.as_ref(), new_raw.as_ref()) {
                     let old_rk = fav_key_for_path(old_raw);
                     if self.favorites.remove(&old_rk) {
                         self.favorites.insert(fav_key_for_path(nr));
-                        save_favorites(&self.favorites);
+                        favs_dirty = true;
                     }
+                }
+                if favs_dirty {
+                    save_favorites(&self.favorites);
                 }
                 let new_name = new_primary
                     .file_name()
@@ -511,11 +545,17 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Bump `scan_seq` so any in-flight live watcher rescan started before this delete/move
+        // is discarded instead of resurrecting deleted files back into `all_entries`.
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        self.clear_smart_cull();
+        let mut favs_dirty = false;
         for p in std::iter::once(primary).chain(companion_raw) {
             let dropped = self.cache.remove_path(p);
             for img in dropped {
                 cx.drop_image(img, Some(window));
             }
+            self.reader_aspect_cache.remove(p);
             self.compare_selection.remove(p);
             if self.selection_anchor.as_deref() == Some(p) {
                 self.selection_anchor = None;
@@ -524,8 +564,11 @@ impl LumeView {
             self.compare_anim_deadlines.remove(p);
             self.all_entries.retain(|e| e.path.as_path() != p);
             if self.favorites.remove(&fav_key_for_path(p)) {
-                save_favorites(&self.favorites);
+                favs_dirty = true;
             }
+        }
+        if favs_dirty {
+            save_favorites(&self.favorites);
         }
         attach_raw_companions(&mut self.all_entries);
         self.ext_summary = summarize_extensions(&self.all_entries);
@@ -565,6 +608,16 @@ impl LumeView {
         self.config.max_cache_mb = clamped;
         self.config.save();
         self.cache.set_max_cache_mb(clamped);
+        let active_p = self.current_entry().map(|e| e.path.clone());
+        let mut pinned_owned: Vec<PathBuf> = Vec::new();
+        if let Some(p) = active_p {
+            pinned_owned.push(p);
+        }
+        if self.compare_active {
+            pinned_owned.extend(self.compare_selection.paths().iter().cloned());
+        }
+        let pinned_refs: Vec<&Path> = pinned_owned.iter().map(PathBuf::as_path).collect();
+        let _ = self.cache.evict_to_budget(&pinned_refs);
         self.show_toast(
             if is_en() {
                 format!("Cache limit set to {clamped} MB")
@@ -626,29 +679,46 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !path.is_dir() {
-            self.show_toast(
-                tr(
-                    "文件夹不存在或无法访问",
-                    "Folder does not exist or is inaccessible",
-                ),
-                cx,
-            );
-            self.folder_tree.refresh();
-            cx.notify();
-            return;
-        }
-        if self.compare_active {
-            self.compare_active = false;
-            self.compare_dragging = false;
-            self.release_all_compare_resources(window, cx);
-        }
-        self.folder_tree.sync_to_dir(&path);
-        // On narrow/portrait remote screens, auto-close the overlay folder drawer after picking a folder.
-        if self.last_window_width < 780.0 && self.config.show_folder_tree {
-            self.config.show_folder_tree = false;
-        }
-        self.load_directory_into_view(path, window, cx);
+        let weak_win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let exists = cx
+                .background_executor()
+                .spawn({
+                    let p = path.clone();
+                    async move { p.is_dir() }
+                })
+                .await;
+            let _ = weak_win.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if !exists {
+                        this.show_toast(
+                            tr(
+                                "文件夹不存在或无法访问",
+                                "Folder does not exist or is inaccessible",
+                            ),
+                            cx,
+                        );
+                        this.folder_tree.refresh();
+                        this.schedule_folder_tree_loads(cx);
+                        cx.notify();
+                        return;
+                    }
+                    if this.compare_active {
+                        this.compare_active = false;
+                        this.compare_dragging = false;
+                        this.release_all_compare_resources(window, cx);
+                    }
+                    this.folder_tree.sync_to_dir(&path);
+                    this.schedule_folder_tree_loads(cx);
+                    // On narrow/portrait remote screens, auto-close the overlay folder drawer after picking a folder.
+                    if this.last_window_width < 780.0 && this.config.show_folder_tree {
+                        this.config.show_folder_tree = false;
+                    }
+                    this.load_directory_into_view(path, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn folder_tree_go_up(&mut self, cx: &mut Context<Self>) {
@@ -813,6 +883,9 @@ impl LumeView {
         let left_held = event.pressed_button == Some(MouseButton::Left);
         if !left_held {
             let mut changed = false;
+            if self.active_grading_slider.take().is_some() {
+                changed = true;
+            }
             if self.folder_tree_resizing {
                 self.folder_tree_resizing = false;
                 self.config.save();
@@ -832,6 +905,13 @@ impl LumeView {
                 cx.notify();
             }
             self.update_minimal_pill_for_cursor(event, window, cx);
+            return;
+        }
+        if let Some((kind, ox, tw)) = self.active_grading_slider {
+            if tw > 1.0 {
+                let r = ((f32::from(event.position.x) - ox) / tw).clamp(0.0, 1.0);
+                self.apply_grading_slider_ratio(kind, r, window, cx);
+            }
             return;
         }
         if let Some((drag_idx, (sx, sy))) = self.gallery_drag_pending {
@@ -869,6 +949,9 @@ impl LumeView {
             }
         }
         let mut changed = false;
+        if self.active_grading_slider.take().is_some() {
+            changed = true;
+        }
         if self.folder_tree_resizing {
             self.folder_tree_resizing = false;
             self.config.save();
@@ -899,42 +982,63 @@ impl LumeView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Export from the clean base image (never baking diagnostic overlays or split-line into disk copies).
-        let base_img = if let Some((ov, _, _)) = &self.transformed_override {
-            Some(ov.clone())
-        } else if let Some(d) = &self.active_image {
-            Some(d.render_image.clone())
-        } else {
-            self.displayed_image().map(|(img, _, _)| img)
-        };
-        let Some(base_img) = base_img else {
+        let Some(entry) = self.current_entry() else {
             self.show_toast(tr("当前没有可保存的图片", "No image to save"), cx);
             return;
         };
-        let Some(entry) = self.current_entry() else {
-            return;
-        };
         let src_path = entry.path.clone();
-        let is_true_raw = is_supported_raw(&src_path)
+        if entry.is_video() || entry.is_stream() {
+            self.show_toast(
+                tr(
+                    "视频或网络流请使用工具栏无损截图功能",
+                    "Use Lossless Screenshot in the toolbar for videos or streams",
+                ),
+                cx,
+            );
+            return;
+        }
+        // Only reuse in-memory `active_image` when it belongs to `src_path`; in multi-mode
+        // scrolling (`VerticalFlow`/`Webtoon`) `current_index` advances independently.
+        let active_matches_src = !self.is_reader_multi_mode()
+            && self.active_image.is_some()
+            && self.active_image_path.as_deref() == Some(src_path.as_path());
+        let base_img = if active_matches_src {
+            if let Some((ov, _, _)) = &self.transformed_override {
+                Some(ov.clone())
+            } else {
+                self.active_image.as_ref().map(|d| d.render_image.clone())
+            }
+        } else {
+            self.cache.peek(&src_path).map(|d| d.render_image)
+        };
+        let is_true_raw = active_matches_src
+            && is_supported_raw(&src_path)
             && self
                 .active_image
                 .as_ref()
                 .is_some_and(|d| !d.meta.raw_is_preview);
-        let needs_full_decode = self.active_video.is_none()
-            && self.active_image.as_ref().is_some_and(|d| {
-                d.is_progressive_proxy || (is_true_raw && d.meta.downscaled_for_gpu)
-            });
-        let transform = self.transform;
-        let active_lut = if self.is_lut_effect_active() {
+        let needs_full_decode = !active_matches_src
+            || base_img.is_none()
+            || (self.active_video.is_none()
+                && self.active_image.as_ref().is_some_and(|d| {
+                    d.is_progressive_proxy || (is_true_raw && d.meta.downscaled_for_gpu)
+                }));
+        let transform = if active_matches_src {
+            self.transform
+        } else {
+            ViewTransform::default()
+        };
+        let active_lut = if active_matches_src && self.is_lut_effect_active() {
             self.active_lut.clone()
         } else {
             None
         };
-        let active_grading = if self.lut_enabled && !self.color_grading.is_identity() {
-            Some(self.color_grading)
-        } else {
-            None
-        };
+        let active_grading =
+            if active_matches_src && self.lut_enabled && !self.color_grading.is_identity() {
+                Some(self.color_grading)
+            } else {
+                None
+            };
         let lut_strength = self.lut_strength;
         let dir = entry
             .path
@@ -948,19 +1052,27 @@ impl LumeView {
             .unwrap_or_else(|| "image".to_string());
         let ext = default_ext.trim_start_matches('.');
         let ext = if ext.is_empty() { "png" } else { ext };
+        let default_ext_owned = ext.to_string();
         let suggested = if let Some(lut) = &active_lut {
             format!("{stem}_lut_{}.{ext}", lut.export_slug())
         } else if active_grading.is_some() {
             format!("{stem}_graded.{ext}")
-        } else if self.transform.is_identity() {
+        } else if transform.is_identity() {
             format!("{stem}_export.{ext}")
         } else {
             format!("{stem}_edited.{ext}")
         };
-        let frame_idx = self.current_frame;
+        let frame_idx = if active_matches_src {
+            self.current_frame
+        } else {
+            0
+        };
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(dest))) = rx.await {
+            if let Ok(Ok(Some(mut dest))) = rx.await {
+                if dest.extension().is_none() {
+                    dest.set_extension(&default_ext_owned);
+                }
                 let save_res = cx
                     .background_executor()
                     .spawn(async move {
@@ -988,8 +1100,10 @@ impl LumeView {
                             } else {
                                 apply_view_transform(&full, transform).0
                             }
+                        } else if let Some(img) = base_img {
+                            img
                         } else {
-                            base_img
+                            return Err(tr("当前没有可保存的图片", "No image to save").to_string());
                         };
                         let mut out_frame = frame_idx;
                         if active_lut.is_some() || active_grading.is_some() {
@@ -1054,6 +1168,15 @@ impl LumeView {
     pub fn toggle_or_run_smart_cull(&mut self, cx: &mut Context<Self>) {
         if self.smart_cull_busy || self.smart_cull_report.is_some() {
             self.show_smart_cull = !self.show_smart_cull;
+            if self.show_smart_cull {
+                self.show_settings = false;
+                self.show_help = false;
+                self.show_quick_archive = false;
+                self.rename_active = false;
+                self.url_dialog_active = false;
+                self.ime_marked_range = None;
+                self.context_menu_pos = None;
+            }
             cx.notify();
             return;
         }
@@ -1089,6 +1212,13 @@ impl LumeView {
         self.smart_cull_busy = true;
         self.smart_cull_progress = (0, total);
         self.show_smart_cull = true;
+        self.show_settings = false;
+        self.show_help = false;
+        self.show_quick_archive = false;
+        self.rename_active = false;
+        self.url_dialog_active = false;
+        self.ime_marked_range = None;
+        self.context_menu_pos = None;
         cx.notify();
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1164,8 +1294,11 @@ impl LumeView {
                                 if this.smart_cull_gen != scan_gen || !this.smart_cull_busy {
                                     return false;
                                 }
+                                let changed = this.smart_cull_progress.0 != cur;
                                 this.smart_cull_progress = (cur, total);
-                                cx.notify();
+                                if this.show_smart_cull && changed {
+                                    cx.notify();
+                                }
                                 true
                             })
                             .unwrap_or(false);
@@ -1201,6 +1334,7 @@ impl LumeView {
         };
         if self.favorites.insert(key) {
             save_favorites(&self.favorites);
+            self.refresh_fav_count();
             self.show_toast(
                 if is_en() {
                     format!("Favorited group best: {name}")
@@ -1236,6 +1370,7 @@ impl LumeView {
         }
         if added > 0 {
             save_favorites(&self.favorites);
+            self.refresh_fav_count();
             self.show_toast(
                 if is_en() {
                     format!("Favorited {added} sharpest shot(s) across all groups")

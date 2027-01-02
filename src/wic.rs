@@ -33,14 +33,13 @@ pub fn decode_wic_bgra_with_orientation(
     }
 }
 
-/// Decodes the first frame of a HEIC/HEIF/AVIF image into pre-swizzled `BGRA8`, capped to `max_dim`.
-pub fn decode_wic_bgra(path: &Path, max_dim: u32) -> Result<(RgbaImage, u32, u32, bool)> {
-    decode_wic_bgra_with_orientation(path, max_dim, 1)
-}
-
-/// Decodes a thumbnail into pre-swizzled `BGRA8` capped to `max_dim`.
-pub fn decode_wic_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
-    let (bgra, _, _, _) = decode_wic_bgra(path, max_dim.max(1))?;
+/// Decodes a thumbnail into pre-swizzled `BGRA8` capped to `max_dim`, honoring EXIF `orientation`.
+pub fn decode_wic_thumbnail_with_orientation(
+    path: &Path,
+    max_dim: u32,
+    orientation: u32,
+) -> Result<RgbaImage> {
+    let (bgra, _, _, _) = decode_wic_bgra_with_orientation(path, max_dim.max(1), orientation)?;
     Ok(bgra)
 }
 
@@ -48,13 +47,14 @@ pub fn decode_wic_thumbnail(path: &Path, max_dim: u32) -> Result<RgbaImage> {
 mod win {
     use anyhow::{Result, anyhow};
     use image::RgbaImage;
-    use std::cell::RefCell;
+    use std::cell::Cell;
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
 
-    const COINIT_APARTMENTTHREADED: u32 = 2;
+    const COINIT_MULTITHREADED: u32 = 0;
     const COINIT_DISABLE_OLE1DDE: u32 = 4;
     const CLSCTX_INPROC_SERVER: u32 = 1;
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -138,7 +138,6 @@ mod win {
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
-        fn CoUninitialize();
         fn CoCreateInstance(
             rclsid: *const Guid,
             p_unk_outer: *mut c_void,
@@ -148,67 +147,77 @@ mod win {
         ) -> i32;
     }
 
-    /// Reuses one WIC factory per worker thread and releases it before `CoUninitialize`.
-    struct ThreadWic {
-        factory: ComGuard,
-        need_uninit: bool,
-    }
-
-    impl Drop for ThreadWic {
-        fn drop(&mut self) {
-            // Release factory before uninitializing COM.
-            self.factory = ComGuard(null_mut());
-            if self.need_uninit {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
+    /// Process-wide free-threaded MTA `IWICImagingFactory` pointer.
+    /// Reusing a single MTA factory avoids per-photo `CoCreateInstance` / `CoUninitialize`
+    /// codec teardown/re-init overhead (100-250ms on HEIF/HEVC) AND never runs COM `Release`
+    /// inside a `thread_local!` destructor under the Windows NT loader lock.
+    static MTA_WIC_FACTORY: OnceLock<usize> = OnceLock::new();
 
     thread_local! {
-        static THREAD_WIC: RefCell<Option<ThreadWic>> = const { RefCell::new(None) };
+        // Tracks per-thread one-time MTA COM initialization without a Drop destructor.
+        // 0 = uninitialized, 1 = MTA initialized, 2 = thread is already STA (`RPC_E_CHANGED_MODE`).
+        static THREAD_COM_MODE: Cell<u8> = const { Cell::new(0) };
+    }
+
+    fn ensure_thread_com_mode() -> Result<u8> {
+        THREAD_COM_MODE.with(|cell| {
+            let cur = cell.get();
+            if cur != 0 {
+                return Ok(cur);
+            }
+            let co_hr = unsafe {
+                CoInitializeEx(null_mut(), COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            if co_hr == 0 || co_hr == 1 {
+                cell.set(1);
+                Ok(1)
+            } else if co_hr == RPC_E_CHANGED_MODE {
+                cell.set(2);
+                Ok(2)
+            } else {
+                Err(anyhow!("初始化 COM 失败 (HRESULT {co_hr:#010x})"))
+            }
+        })
+    }
+
+    fn create_wic_factory() -> Result<*mut ComObj> {
+        let mut factory_raw: *mut c_void = null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_WIC_IMAGING_FACTORY,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IWIC_IMAGING_FACTORY,
+                &mut factory_raw,
+            )
+        };
+        if hr < 0 || factory_raw.is_null() {
+            return Err(anyhow!("创建 WIC 图像工厂失败 (HRESULT {hr:#010x})"));
+        }
+        Ok(factory_raw.cast::<ComObj>())
     }
 
     fn with_thread_factory<R>(f: impl FnOnce(*mut ComObj) -> Result<R>) -> Result<R> {
-        THREAD_WIC.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let factory = if let Some(existing) = slot.as_ref() {
-                existing.factory.0
+        let mode = ensure_thread_com_mode()?;
+        if mode == 1 {
+            let ptr = if let Some(&cached) = MTA_WIC_FACTORY.get() {
+                cached as *mut ComObj
             } else {
-                let co_hr = unsafe {
-                    CoInitializeEx(
-                        null_mut(),
-                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
-                    )
-                };
-                if co_hr < 0 && co_hr != RPC_E_CHANGED_MODE {
-                    return Err(anyhow!("初始化 COM 失败 (HRESULT {co_hr:#010x})"));
-                }
-                let need_uninit = co_hr == 0 || co_hr == 1;
-                let mut factory_raw: *mut c_void = null_mut();
-                let hr = unsafe {
-                    CoCreateInstance(
-                        &CLSID_WIC_IMAGING_FACTORY,
-                        null_mut(),
-                        CLSCTX_INPROC_SERVER,
-                        &IID_IWIC_IMAGING_FACTORY,
-                        &mut factory_raw,
-                    )
-                };
-                if hr < 0 || factory_raw.is_null() {
-                    if need_uninit {
-                        unsafe { CoUninitialize() };
+                let created = create_wic_factory()?;
+                match MTA_WIC_FACTORY.set(created as usize) {
+                    Ok(()) => created,
+                    Err(_) => {
+                        // Another worker won the race; release our extra instance and use the shared one.
+                        let _drop_extra = ComGuard(created);
+                        *MTA_WIC_FACTORY.get().unwrap() as *mut ComObj
                     }
-                    return Err(anyhow!("创建 WIC 图像工厂失败 (HRESULT {hr:#010x})"));
                 }
-                slot.insert(ThreadWic {
-                    factory: ComGuard(factory_raw.cast::<ComObj>()),
-                    need_uninit,
-                })
-                .factory
-                .0
             };
-            f(factory)
-        })
+            return f(ptr);
+        }
+        // Fallback for threads already initialized as STA (e.g. UI thread): use a scoped instance.
+        let scoped = ComGuard(create_wic_factory()?);
+        f(scoped.0)
     }
 
     fn friendly_missing_codec(path: &Path, hr: i32) -> anyhow::Error {

@@ -5,19 +5,71 @@
 //! or context-menu interactions.
 
 use crate::folder::is_supported_media;
+use parking_lot::{Condvar, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Cloneable event-driven wait handle for `DirWatcher` (blocks a background executor task with
+/// 0 Hz idle CPU/UI wakeups until a relevant media change occurs or the watcher stops).
+#[derive(Clone)]
+pub struct DirWatchSignal {
+    change_seq: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    notify: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl DirWatchSignal {
+    /// Blocks until `change_seq > after_seq`, returning `Some(new_seq)`, or `None` once stopped/exited.
+    pub fn wait_for_change(&self, after_seq: u64) -> Option<u64> {
+        let (lock, cv) = &*self.notify;
+        let mut guard = lock.lock();
+        loop {
+            let cur = self.change_seq.load(Ordering::Acquire);
+            if cur != after_seq {
+                return Some(cur);
+            }
+            if self.stopped.load(Ordering::Acquire) || !self.alive.load(Ordering::Acquire) {
+                return None;
+            }
+            cv.wait(&mut guard);
+        }
+    }
+
+    /// Waits up to `timeout` for `change_seq != after_seq`, returning `Some(new_seq)` if changed
+    /// or `None` on timeout / stop.
+    pub fn wait_for_change_timeout(&self, after_seq: u64, timeout: Duration) -> Option<u64> {
+        let (lock, cv) = &*self.notify;
+        let mut guard = lock.lock();
+        let cur = self.change_seq.load(Ordering::Acquire);
+        if cur != after_seq {
+            return Some(cur);
+        }
+        if self.stopped.load(Ordering::Acquire) || !self.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        let _ = cv.wait_for(&mut guard, timeout);
+        let next = self.change_seq.load(Ordering::Acquire);
+        if next != after_seq { Some(next) } else { None }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire)
+    }
+}
 
 /// Monitors a single directory (non-recursively) for added, removed, renamed, or modified
 /// supported media files, bumping `change_seq()` whenever a rescan is warranted.
 pub struct DirWatcher {
     dir: PathBuf,
     change_seq: Arc<AtomicU64>,
-    #[cfg(windows)]
+    alive: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    notify: Arc<(Mutex<u64>, Condvar)>,
     #[cfg(windows)]
-    stop_event: Arc<parking_lot::Mutex<isize>>,
+    stop_event: Arc<Mutex<isize>>,
     #[cfg(all(windows, test))]
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -39,13 +91,27 @@ impl DirWatcher {
         &self.dir
     }
 
+    #[allow(dead_code)]
     pub fn change_seq(&self) -> u64 {
         self.change_seq.load(Ordering::Acquire)
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn signal(&self) -> DirWatchSignal {
+        DirWatchSignal {
+            change_seq: Arc::clone(&self.change_seq),
+            alive: Arc::clone(&self.alive),
+            stopped: Arc::clone(&self.stopped),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+
     #[cfg(all(windows, test))]
     fn stop_and_join(mut self) {
-        win::signal_stop(&self.stopped, &self.stop_event);
+        win::signal_stop(&self.stopped, &self.stop_event, &self.notify);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -57,7 +123,7 @@ impl Drop for DirWatcher {
         #[cfg(windows)]
         {
             // Signal cancellation non-blockingly so switching folders or exiting never freezes UI.
-            win::signal_stop(&self.stopped, &self.stop_event);
+            win::signal_stop(&self.stopped, &self.stop_event, &self.notify);
         }
     }
 }
@@ -127,7 +193,7 @@ pub(crate) fn notify_buffer_has_relevant_change(buf: &[u8]) -> bool {
 #[cfg(windows)]
 mod win {
     use super::{DirWatcher, notify_buffer_has_relevant_change};
-    use parking_lot::Mutex;
+    use parking_lot::{Condvar, Mutex};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -151,6 +217,7 @@ mod win {
     const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
 
     const ERROR_IO_PENDING: u32 = 997;
+    const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_OBJECT_1: u32 = 1;
     const INFINITE: u32 = 0xFFFF_FFFF;
@@ -210,20 +277,31 @@ mod win {
         fn GetLastError() -> u32;
     }
 
+    fn bump_and_notify(seq: &AtomicU64, notify: &(Mutex<u64>, Condvar)) {
+        let next = seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut g = notify.0.lock();
+        *g = next;
+        notify.1.notify_all();
+    }
+
     pub fn start_watcher(dir: PathBuf) -> Option<DirWatcher> {
         let change_seq = Arc::new(AtomicU64::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
         let stopped = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new((Mutex::new(0u64), Condvar::new()));
         let stop_event = Arc::new(Mutex::new(0isize));
 
         let seq_bg = Arc::clone(&change_seq);
+        let alive_bg = Arc::clone(&alive);
         let stopped_bg = Arc::clone(&stopped);
+        let notify_bg = Arc::clone(&notify);
         let stop_ev_bg = Arc::clone(&stop_event);
         let dir_bg = dir.clone();
 
         let worker = std::thread::Builder::new()
             .name("lumeview-dir-watch".into())
             .spawn(move || {
-                init_and_watch(dir_bg, stopped_bg, stop_ev_bg, seq_bg);
+                init_and_watch(dir_bg, alive_bg, stopped_bg, stop_ev_bg, seq_bg, notify_bg);
             })
             .ok()?;
 
@@ -233,15 +311,25 @@ mod win {
         Some(DirWatcher {
             dir,
             change_seq,
+            alive,
             stopped,
+            notify,
             stop_event,
             #[cfg(test)]
             worker: Some(worker),
         })
     }
 
-    pub fn signal_stop(stopped: &AtomicBool, stop_event: &Mutex<Handle>) {
+    pub fn signal_stop(
+        stopped: &AtomicBool,
+        stop_event: &Mutex<Handle>,
+        notify: &(Mutex<u64>, Condvar),
+    ) {
         stopped.store(true, Ordering::Release);
+        {
+            let _g = notify.0.lock();
+            notify.1.notify_all();
+        }
         let guard = stop_event.lock();
         if *guard != 0 {
             unsafe {
@@ -252,10 +340,28 @@ mod win {
 
     fn init_and_watch(
         dir: PathBuf,
+        alive: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
         stop_event_slot: Arc<Mutex<Handle>>,
         seq: Arc<AtomicU64>,
+        notify: Arc<(Mutex<u64>, Condvar)>,
     ) {
+        struct AliveGuard {
+            alive: Arc<AtomicBool>,
+            notify: Arc<(Mutex<u64>, Condvar)>,
+        }
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.alive.store(false, Ordering::Release);
+                let _g = self.notify.0.lock();
+                self.notify.1.notify_all();
+            }
+        }
+        let _alive_guard = AliveGuard {
+            alive,
+            notify: Arc::clone(&notify),
+        };
+
         if stopped.load(Ordering::Acquire) || !dir.is_dir() {
             return;
         }
@@ -308,7 +414,7 @@ mod win {
             *slot = stop_event;
         }
 
-        watch_loop(dir_handle, stop_event, io_event, seq, &stopped);
+        watch_loop(dir_handle, stop_event, io_event, seq, &stopped, &notify);
 
         // Clear slot under lock before closing `stop_event` so `signal_stop` never touches a closed handle.
         let ev = {
@@ -330,9 +436,10 @@ mod win {
         io_event: Handle,
         seq: Arc<AtomicU64>,
         stopped: &AtomicBool,
+        notify: &(Mutex<u64>, Condvar),
     ) {
-        // 16 KiB aligned buffer for `FILE_NOTIFY_INFORMATION` records.
-        let mut buf = vec![0u32; 4096];
+        // 32 KiB aligned buffer for `FILE_NOTIFY_INFORMATION` records (reduces overflow on bursts).
+        let mut buf = vec![0u32; 8192];
         let handles = [stop_event, io_event];
         let notify_filter =
             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
@@ -363,6 +470,11 @@ mod win {
             };
             if rc == 0 {
                 let err = unsafe { GetLastError() };
+                if err == ERROR_NOTIFY_ENUM_DIR {
+                    // Kernel notification buffer overflowed: force a rescan and stay alive!
+                    bump_and_notify(&seq, notify);
+                    continue;
+                }
                 if err != ERROR_IO_PENDING {
                     break;
                 }
@@ -383,13 +495,18 @@ mod win {
                     let ok =
                         unsafe { GetOverlappedResult(dir_handle, &mut overlapped, &mut bytes, 0) };
                     if ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_NOTIFY_ENUM_DIR {
+                            bump_and_notify(&seq, notify);
+                            continue;
+                        }
                         break;
                     }
                     let byte_ptr = buf.as_ptr() as *const u8;
                     let byte_len = (bytes as usize).min(buf.len() * std::mem::size_of::<u32>());
                     let slice = unsafe { std::slice::from_raw_parts(byte_ptr, byte_len) };
                     if notify_buffer_has_relevant_change(slice) {
-                        seq.fetch_add(1, Ordering::Release);
+                        bump_and_notify(&seq, notify);
                     }
                 }
                 _ => {

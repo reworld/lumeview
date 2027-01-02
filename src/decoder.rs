@@ -5,25 +5,64 @@ use crate::metadata::{
     read_exif_summary, read_exif_summary_from_bytes,
 };
 use crate::raw::{decode_raw_full_with_orientation, decode_raw_thumbnail};
-use crate::wic::{decode_wic_bgra, decode_wic_thumbnail, is_wic_modern_ext};
+use crate::wic::{
+    decode_wic_bgra_with_orientation, decode_wic_thumbnail_with_orientation, is_wic_modern_ext,
+};
 use anyhow::{Context, Result, anyhow};
 use flate2::read::GzDecoder;
 use gpui::RenderImage;
 use image::codecs::gif::GifDecoder;
-use image::codecs::jpeg::JpegDecoder;
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 use image::{
-    AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, RgbaImage,
+    AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits,
+    RgbaImage,
 };
+use rayon::prelude::*;
 use smallvec::SmallVec;
 use std::fs;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, BufWriter, Cursor, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum pixel width/height accepted by direct decoders (guards against crafted image bombs).
+const MAX_SAFE_DECODE_DIM: u32 = 32_768;
+/// Maximum allocation budget for direct decoders (768 MiB — accommodates 100MP photos while blocking multi-GB OOM aborts).
+const MAX_SAFE_DECODE_ALLOC: u64 = 768 * 1024 * 1024;
+/// Maximum SVG / decompressed SVGZ payload size (64 MiB).
+const MAX_SVG_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum JXL pixel count before `render_frame(0)` (100 MP -> ~1.6 GB f32 worst-case).
+const MAX_JXL_PIXELS: u64 = 100_000_000;
+
+fn safe_image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SAFE_DECODE_DIM);
+    limits.max_image_height = Some(MAX_SAFE_DECODE_DIM);
+    limits.max_alloc = Some(MAX_SAFE_DECODE_ALLOC);
+    limits
+}
+
+fn check_safe_dimensions(w: u32, h: u32, label: &str) -> Result<()> {
+    if w == 0 || h == 0 {
+        return Err(anyhow!("{label} 图片尺寸无效 ({w}x{h})"));
+    }
+    if w > MAX_SAFE_DECODE_DIM || h > MAX_SAFE_DECODE_DIM {
+        return Err(anyhow!(
+            "{label} 图片尺寸超出安全上限 ({w}x{h} > {MAX_SAFE_DECODE_DIM})"
+        ));
+    }
+    let bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    if bytes > MAX_SAFE_DECODE_ALLOC {
+        return Err(anyhow!("{label} 像素内存超出安全上限 ({w}x{h})"));
+    }
+    Ok(())
+}
 
 static ACTIVE_FULL_DECODES: AtomicUsize = AtomicUsize::new(0);
 
@@ -120,7 +159,10 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
     let exif_summary = if let Some(ref bytes) = jpeg_bytes {
         // Parse the full in-memory JPEG so EXIF past large ICC/XMP/APP13 segments is never lost.
         read_exif_summary_from_bytes(bytes)
-    } else if is_raw || matches!(ext.as_str(), "tif" | "tiff" | "webp" | "png" | "apng") {
+    } else if is_raw
+        || is_wic_modern_ext(&ext)
+        || matches!(ext.as_str(), "tif" | "tiff" | "webp" | "png" | "apng")
+    {
         read_exif_summary(path)
     } else {
         Default::default()
@@ -169,7 +211,12 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
             )
         }
         "jxl" => {
-            let (mut rgba, ow, oh) = decode_jxl(path)?;
+            let (mut rgba, ow, oh, jxl_icc) = decode_jxl(path)?;
+            if let Some(icc_bytes) = jxl_icc.as_deref() {
+                let mut dyn_img = DynamicImage::ImageRgba8(rgba);
+                icc_profile_name = apply_icc_to_srgb(&mut dyn_img, icc_bytes);
+                rgba = dyn_img.into_rgba8();
+            }
             let (rgba_final, downscaled) = cap_display_size(rgba, cap_dim);
             rgba = rgba_final;
             let (w, h) = rgba.dimensions();
@@ -224,7 +271,8 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
         "webp" => decode_webp_frames(path, orientation, cap_dim, &mut icc_profile_name)?,
         "png" | "apng" => decode_png_or_apng(path, orientation, cap_dim, &mut icc_profile_name)?,
         _ if is_wic_modern_ext(&ext) => {
-            let (bgra, ow, oh, downscaled) = decode_wic_bgra(path, cap_dim)?;
+            let (bgra, ow, oh, downscaled) =
+                decode_wic_bgra_with_orientation(path, cap_dim, orientation)?;
             let (w, h) = bgra.dimensions();
             let alpha = detect_has_alpha(bgra.as_raw());
             let label = match ext.as_str() {
@@ -252,6 +300,10 @@ pub fn decode_full_with_max_dim(path: &Path, max_dim: u32) -> Result<DecodedImag
             };
             match JpegDecoder::new(Cursor::new(bytes)) {
                 Ok(mut dec) => {
+                    let (jw, jh) = dec.dimensions();
+                    check_safe_dimensions(jw, jh, "JPEG")?;
+                    dec.set_limits(safe_image_limits())
+                        .with_context(|| format!("JPEG 安全限制检查失败: {}", path.display()))?;
                     let icc = dec.icc_profile().ok().flatten();
                     let img = DynamicImage::from_decoder(dec)
                         .with_context(|| format!("JPEG 解码失败: {}", path.display()))?;
@@ -393,22 +445,86 @@ pub fn cap_dims_preserve_aspect(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
 }
 
 /// Fast aspect-fit thumbnail created directly from an already-decoded BGRA frame (zero disk re-read!).
+/// Uses 4-tap stratified BGRA sampling (`~0.1ms` for 128px output regardless of 4K/8K source size).
 pub fn thumbnail_from_decoded(decoded: &DecodedImage, max_dim: u32) -> Option<Arc<RenderImage>> {
     let bytes = decoded.render_image.as_bytes(0)?;
     let (w, h) = (decoded.width, decoded.height);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || max_dim == 0 {
         return None;
     }
     let scale = (max_dim as f32 / w.max(h) as f32).min(1.0);
-    let nw = ((w as f32 * scale).round() as u32).max(1);
-    let nh = ((h as f32 * scale).round() as u32).max(1);
-    // Zero-copy view over decoded BGRA bytes (avoids duplicating up to 256 MB for 8K images).
-    let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, bytes)?;
-    // Channels are independent during Triangle resampling, so BGRA stays BGRA with zero swizzle.
-    let thumb = image::imageops::resize(&img, nw, nh, FilterType::Triangle);
+    let nw = ((w as f32 * scale).round() as u32).max(1) as usize;
+    let nh = ((h as f32 * scale).round() as u32).max(1) as usize;
+    let sw = w as usize;
+    let sh = h as usize;
+    let stride = sw.checked_mul(4)?;
+    if bytes.len() < sh.checked_mul(stride)? {
+        return None;
+    }
+    let mut x_taps = Vec::with_capacity(nw);
+    for dx in 0..nw {
+        let x0 = (dx * sw) / nw;
+        let x1 = (((dx + 1) * sw) / nw).max(x0 + 1).min(sw);
+        let xa = (x0 + (x1 - x0) / 4).min(sw - 1) * 4;
+        let xb = (x0 + ((x1 - x0) * 3) / 4).min(sw - 1) * 4;
+        x_taps.push((xa, xb));
+    }
+    let mut out = vec![0u8; nw * nh * 4];
+    for dy in 0..nh {
+        let y0 = (dy * sh) / nh;
+        let y1 = (((dy + 1) * sh) / nh).max(y0 + 1).min(sh);
+        let ya = (y0 + (y1 - y0) / 4).min(sh - 1) * stride;
+        let yb = (y0 + ((y1 - y0) * 3) / 4).min(sh - 1) * stride;
+        let row_a = &bytes[ya..ya + stride];
+        let row_b = &bytes[yb..yb + stride];
+        let dst_row = &mut out[dy * nw * 4..(dy + 1) * nw * 4];
+        for (px, &(xa, xb)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_taps.iter()) {
+            px[0] =
+                ((row_a[xa] as u32 + row_a[xb] as u32 + row_b[xa] as u32 + row_b[xb] as u32 + 2)
+                    >> 2) as u8;
+            px[1] = ((row_a[xa + 1] as u32
+                + row_a[xb + 1] as u32
+                + row_b[xa + 1] as u32
+                + row_b[xb + 1] as u32
+                + 2)
+                >> 2) as u8;
+            px[2] = ((row_a[xa + 2] as u32
+                + row_a[xb + 2] as u32
+                + row_b[xa + 2] as u32
+                + row_b[xb + 2] as u32
+                + 2)
+                >> 2) as u8;
+            px[3] = ((row_a[xa + 3] as u32
+                + row_a[xb + 3] as u32
+                + row_b[xa + 3] as u32
+                + row_b[xb + 3] as u32
+                + 2)
+                >> 2) as u8;
+        }
+    }
+    let thumb = RgbaImage::from_raw(nw as u32, nh as u32, out)?;
     Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
         thumb
     )])))
+}
+
+/// Strictly `<1ms` fast-only thumbnail extractor (embedded EXIF IFD1 JPEG thumbnail via 256 KB
+/// prefix read). Returns `None` without ever performing a full-resolution decode so thumbnail
+/// workers can run this tier concurrently with active/prefetch 33-60MP decodes at zero contention.
+pub fn decode_thumbnail_fast_only(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
+        let mut rgba = extract_jpeg_exif_thumbnail(path, max_dim)?;
+        rgba_to_bgra_in_place(rgba.as_mut());
+        return Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
+            rgba
+        )])));
+    }
+    None
 }
 
 /// Fast aspect-fit thumbnail decoded to BGRA `RenderImage` (never decodes extra animation frames!).
@@ -426,12 +542,13 @@ pub fn decode_thumbnail(path: &Path, max_dim: u32) -> Result<Arc<RenderImage>> {
     let mut rgba = match ext.as_str() {
         "svg" | "svgz" => decode_svg(path, ext == "svgz", max_dim)?.0,
         "jxl" => {
-            let (full, _, _) = decode_jxl(path)?;
+            let (full, _, _, _) = decode_jxl(path)?;
             resize_fit(full, max_dim)
         }
         _ if is_supported_raw(path) => decode_raw_thumbnail(path, max_dim)?,
         _ if is_wic_modern_ext(&ext) => {
-            let bgra = decode_wic_thumbnail(path, max_dim)?;
+            let orient = read_exif_orientation(path);
+            let bgra = decode_wic_thumbnail_with_orientation(path, max_dim, orient)?;
             return Ok(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
                 bgra
             )])));
@@ -491,7 +608,7 @@ pub fn decode_thumbnail_luma(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec
             (w, h, img.into_raw(), false)
         }
         "jxl" => {
-            let (full, _, _) = decode_jxl(path)?;
+            let (full, _, _, _) = decode_jxl(path)?;
             let small = resize_fit(full, max_dim);
             let (w, h) = small.dimensions();
             (w, h, small.into_raw(), false)
@@ -502,7 +619,8 @@ pub fn decode_thumbnail_luma(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec
             (w, h, img.into_raw(), false)
         }
         _ if is_wic_modern_ext(&ext) => {
-            let bgra = decode_wic_thumbnail(path, max_dim)?;
+            let orient = read_exif_orientation(path);
+            let bgra = decode_wic_thumbnail_with_orientation(path, max_dim, orient)?;
             let (w, h) = bgra.dimensions();
             (w, h, bgra.into_raw(), true)
         }
@@ -555,10 +673,11 @@ pub fn decode_thumbnail_luma(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec
     Ok((w, h, luma))
 }
 
-/// Extracts an embedded EXIF IFD1 JPEG thumbnail by reading at most the first 128 KB of a JPEG.
+/// Extracts an embedded EXIF IFD1 JPEG thumbnail by reading at most the first 256 KB of a JPEG
+/// (accommodating Sony/Canon/Lightroom JPEGs with larger XMP/ICC/MakerNote headers before IFD1/SOF).
 fn extract_jpeg_exif_thumbnail(path: &Path, max_dim: u32) -> Option<RgbaImage> {
     let mut file = fs::File::open(path).ok()?;
-    let mut head = vec![0u8; 128 * 1024];
+    let mut head = vec![0u8; 256 * 1024];
     let mut n = 0usize;
     while n < head.len() {
         match file.read(&mut head[n..]) {
@@ -755,21 +874,45 @@ fn extract_jpeg_exif_thumbnail_bytes(head: &[u8], max_dim: u32) -> Option<RgbaIm
     })
 }
 
-/// Fused single-pass `RGB8 -> BGRA8` conversion with single-write memory bandwidth.
+/// Fused single-pass `RGB8 -> BGRA8` conversion with single-write memory bandwidth,
+/// parallelized via Rayon across up to 4 bands on large (≥4 MP) images.
 pub fn rgb8_to_bgra8_fused(rgb: &image::RgbImage) -> RgbaImage {
     let (w, h) = rgb.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
     let src = rgb.as_raw();
-    let total_bytes = (w as usize) * (h as usize) * 4;
-    let mut dst = Vec::with_capacity(total_bytes);
-    let (chunks, rem) = src.as_chunks::<12>();
-    for s in chunks {
-        dst.extend_from_slice(&[
-            s[2], s[1], s[0], 255, s[5], s[4], s[3], 255, s[8], s[7], s[6], 255, s[11], s[10],
-            s[9], 255,
-        ]);
-    }
-    for s in rem.as_chunks::<3>().0 {
-        dst.extend_from_slice(&[s[2], s[1], s[0], 255]);
+    let src_row_bytes = wi * 3;
+    let dst_row_bytes = wi * 4;
+    let total_bytes = hi * dst_row_bytes;
+    let mut dst = vec![0u8; total_bytes];
+    let threads = fast_pixel_threads(wi.saturating_mul(hi));
+    let bands = threads.max(1).min(hi.max(1));
+    let rows_per = hi.div_ceil(bands);
+    let convert_band = |dslice: &mut [u8], y0: usize| {
+        for (i, out_row) in dslice.chunks_exact_mut(dst_row_bytes).enumerate() {
+            let sy = y0 + i;
+            let in_row = &src[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+            for (out_px, s) in out_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(in_row.as_chunks::<3>().0.iter())
+            {
+                out_px[0] = s[2];
+                out_px[1] = s[1];
+                out_px[2] = s[0];
+                out_px[3] = 255;
+            }
+        }
+    };
+    if bands <= 1 || hi == 0 {
+        convert_band(&mut dst, 0);
+    } else {
+        dst.par_chunks_mut(rows_per * dst_row_bytes)
+            .enumerate()
+            .for_each(|(band_idx, hd)| {
+                convert_band(hd, band_idx * rows_per);
+            });
     }
     RgbaImage::from_raw(w, h, dst).expect("fused bgra buffer matches dimensions")
 }
@@ -842,17 +985,12 @@ fn rgb8_oriented_to_bgra8_threads(
         if bands <= 1 {
             run(&mut dst, 0);
         } else {
-            std::thread::scope(|sc| {
-                let mut rem = dst.as_mut_slice();
-                let mut y0 = 0;
-                while !rem.is_empty() {
-                    let take = rows_per.min(hi - y0);
-                    let (hd, tl) = rem.split_at_mut(take * row_bytes);
-                    rem = tl;
-                    sc.spawn(move || run(hd, y0));
-                    y0 += take;
-                }
-            });
+            let band_bytes = rows_per * row_bytes;
+            dst.par_chunks_mut(band_bytes)
+                .enumerate()
+                .for_each(|(band_idx, hd)| {
+                    run(hd, band_idx * rows_per);
+                });
         }
         return RgbaImage::from_raw(w, h, dst);
     }
@@ -898,12 +1036,11 @@ fn rgb8_oriented_to_bgra8_threads(
     if bands <= 1 {
         run_band(0, tile_rows);
     } else {
-        std::thread::scope(|sc| {
-            let mut b = 0;
-            while b < tile_rows {
+        (0..bands).into_par_iter().for_each(|band_idx| {
+            let b = band_idx * per_band;
+            if b < tile_rows {
                 let e = (b + per_band).min(tile_rows);
-                sc.spawn(move || run_band(b, e));
-                b = e;
+                run_band(b, e);
             }
         });
     }
@@ -1052,17 +1189,12 @@ fn rgb8_downsample_oriented_to_bgra8_threads(
         if bands <= 1 {
             run(&mut dst, 0);
         } else {
-            std::thread::scope(|sc| {
-                let mut rem = dst.as_mut_slice();
-                let mut y0 = 0;
-                while !rem.is_empty() {
-                    let take = rows_per.min(nh - y0);
-                    let (hd, tl) = rem.split_at_mut(take * row_bytes);
-                    rem = tl;
-                    sc.spawn(move || run(hd, y0));
-                    y0 += take;
-                }
-            });
+            let band_bytes = rows_per * row_bytes;
+            dst.par_chunks_mut(band_bytes)
+                .enumerate()
+                .for_each(|(band_idx, hd)| {
+                    run(hd, band_idx * rows_per);
+                });
         }
         return RgbaImage::from_raw(ow as u32, oh as u32, dst);
     }
@@ -1128,12 +1260,11 @@ fn rgb8_downsample_oriented_to_bgra8_threads(
     if bands <= 1 {
         run_band(0, tile_rows);
     } else {
-        std::thread::scope(|sc| {
-            let mut b = 0;
-            while b < tile_rows {
+        (0..bands).into_par_iter().for_each(|band_idx| {
+            let b = band_idx * per_band;
+            if b < tile_rows {
                 let e = (b + per_band).min(tile_rows);
-                sc.spawn(move || run_band(b, e));
-                b = e;
+                run_band(b, e);
             }
         });
     }
@@ -1248,7 +1379,8 @@ pub fn encode_frame_to_png_bytes(img: &RenderImage, frame_index: usize) -> Resul
     Ok(out)
 }
 
-/// Saves the current BGRA frame to disk using the format implied by `dest` extension (defaults to PNG).
+/// Saves the current BGRA frame atomically to disk using the format implied by `dest` extension
+/// (defaults to PNG; JPEG uses quality 95 for clean photographic exports).
 pub fn save_frame_to_path(img: &RenderImage, frame_index: usize, dest: &Path) -> Result<()> {
     let sz = img.size(frame_index);
     let w = sz.width.0.max(0) as u32;
@@ -1265,16 +1397,46 @@ pub fn save_frame_to_path(img: &RenderImage, frame_index: usize, dest: &Path) ->
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            flatten_rgba_on_white(&rgba_img).save_with_format(dest, ImageFormat::Jpeg)?
-        }
-        "bmp" => flatten_rgba_on_white(&rgba_img).save_with_format(dest, ImageFormat::Bmp)?,
-        "webp" => DynamicImage::ImageRgba8(rgba_img).save_with_format(dest, ImageFormat::WebP)?,
-        "tif" | "tiff" => {
-            DynamicImage::ImageRgba8(rgba_img).save_with_format(dest, ImageFormat::Tiff)?
-        }
-        _ => DynamicImage::ImageRgba8(rgba_img).save_with_format(dest, ImageFormat::Png)?,
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{seq}.lumeview.tmp",
+        std::process::id()
+    ));
+
+    let write_res =
+        (|| -> Result<()> {
+            match ext.as_str() {
+                "jpg" | "jpeg" => {
+                    let rgb = flatten_rgba_on_white(&rgba_img);
+                    let file = fs::File::create(&tmp_path)?;
+                    let mut enc = JpegEncoder::new_with_quality(BufWriter::new(file), 95);
+                    enc.encode_image(&rgb)?;
+                }
+                "bmp" => flatten_rgba_on_white(&rgba_img)
+                    .save_with_format(&tmp_path, ImageFormat::Bmp)?,
+                "webp" => DynamicImage::ImageRgba8(rgba_img)
+                    .save_with_format(&tmp_path, ImageFormat::WebP)?,
+                "tif" | "tiff" => DynamicImage::ImageRgba8(rgba_img)
+                    .save_with_format(&tmp_path, ImageFormat::Tiff)?,
+                _ => DynamicImage::ImageRgba8(rgba_img)
+                    .save_with_format(&tmp_path, ImageFormat::Png)?,
+            }
+            Ok(())
+        })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }
@@ -1446,8 +1608,13 @@ fn decode_raster_single(
 
 fn decode_gif_frames(path: &Path, orientation: u32) -> Result<DecodedFramesResult> {
     let file = fs::File::open(path)?;
-    let decoder = GifDecoder::new(BufReader::with_capacity(128 * 1024, file))
+    let mut decoder = GifDecoder::new(BufReader::with_capacity(128 * 1024, file))
         .with_context(|| format!("GIF 解码失败: {}", path.display()))?;
+    let (gw, gh) = decoder.dimensions();
+    check_safe_dimensions(gw, gh, "GIF")?;
+    decoder
+        .set_limits(safe_image_limits())
+        .with_context(|| format!("GIF 安全限制检查失败: {}", path.display()))?;
     let mut frames_iter = decoder.into_frames();
     let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled, truncated) =
         collect_animated_frames(&mut frames_iter, orientation)?;
@@ -1475,6 +1642,11 @@ fn decode_webp_frames(
     let file = fs::File::open(path)?;
     let mut decoder = WebPDecoder::new(BufReader::with_capacity(128 * 1024, file))
         .with_context(|| format!("WebP 解码失败: {}", path.display()))?;
+    let (ww, wh) = decoder.dimensions();
+    check_safe_dimensions(ww, wh, "WebP")?;
+    decoder
+        .set_limits(safe_image_limits())
+        .with_context(|| format!("WebP 安全限制检查失败: {}", path.display()))?;
     if decoder.has_animation() {
         let mut frames_iter = decoder.into_frames();
         let (frames, delays, orig_w, orig_h, disp_w, disp_h, has_alpha, downscaled, truncated) =
@@ -1513,8 +1685,13 @@ fn decode_png_or_apng(
     icc_label_out: &mut Option<String>,
 ) -> Result<DecodedFramesResult> {
     let file = fs::File::open(path)?;
-    let mut decoder = PngDecoder::new(BufReader::with_capacity(128 * 1024, file))
-        .with_context(|| format!("PNG 解码失败: {}", path.display()))?;
+    let mut decoder = PngDecoder::with_limits(
+        BufReader::with_capacity(128 * 1024, file),
+        safe_image_limits(),
+    )
+    .with_context(|| format!("PNG 解码失败: {}", path.display()))?;
+    let (pw, ph) = decoder.dimensions();
+    check_safe_dimensions(pw, ph, "PNG")?;
     if decoder.is_apng().unwrap_or(false) {
         if let Ok(apng) = decoder.apng() {
             let mut frames_iter = apng.into_frames();
@@ -1622,11 +1799,26 @@ fn collect_animated_frames(
 }
 
 fn decode_svg(path: &Path, gzipped: bool, max_dim: u32) -> Result<(RgbaImage, u32, u32)> {
+    let meta = fs::metadata(path).with_context(|| format!("无法读取 SVG: {}", path.display()))?;
+    if meta.len() > MAX_SVG_BYTES {
+        return Err(anyhow!(
+            "SVG 文件过大（超过 {} MiB 安全上限）",
+            MAX_SVG_BYTES / (1024 * 1024)
+        ));
+    }
     let raw = fs::read(path).with_context(|| format!("无法读取 SVG: {}", path.display()))?;
     let svg_bytes = if gzipped {
-        let mut gz = GzDecoder::new(raw.as_slice());
+        let gz = GzDecoder::new(raw.as_slice());
         let mut out = Vec::new();
-        gz.read_to_end(&mut out).context("SVGZ 解压失败")?;
+        gz.take(MAX_SVG_BYTES + 1)
+            .read_to_end(&mut out)
+            .context("SVGZ 解压失败")?;
+        if out.len() as u64 > MAX_SVG_BYTES {
+            return Err(anyhow!(
+                "SVGZ 解压体积超出 {} MiB 安全上限",
+                MAX_SVG_BYTES / (1024 * 1024)
+            ));
+        }
         out
     } else {
         raw
@@ -1666,61 +1858,104 @@ fn decode_svg(path: &Path, gzipped: bool, max_dim: u32) -> Result<(RgbaImage, u3
     Ok((img, orig_w, orig_h))
 }
 
-fn decode_jxl(path: &Path) -> Result<(RgbaImage, u32, u32)> {
+fn decode_jxl(path: &Path) -> Result<(RgbaImage, u32, u32, Option<Vec<u8>>)> {
     let image = jxl_oxide::JxlImage::builder()
         .open(path)
         .map_err(|e| anyhow!("JXL 打开失败: {e}"))?;
+    let hdr_w = image.width();
+    let hdr_h = image.height();
+    if hdr_w == 0 || hdr_h == 0 || hdr_w > MAX_SAFE_DECODE_DIM || hdr_h > MAX_SAFE_DECODE_DIM {
+        return Err(anyhow!("JXL 尺寸超出安全上限 ({hdr_w}x{hdr_h})"));
+    }
+    if (hdr_w as u64).saturating_mul(hdr_h as u64) > MAX_JXL_PIXELS {
+        return Err(anyhow!("JXL 像素数量超出安全上限 ({hdr_w}x{hdr_h})"));
+    }
+    let pixel_fmt = image.pixel_format();
+    let is_gray = matches!(
+        pixel_fmt,
+        jxl_oxide::PixelFormat::Gray | jxl_oxide::PixelFormat::Graya
+    );
+    let color_channels = if is_gray { 1usize } else { 3usize };
+    let ec_info = &image.image_header().metadata.ec_info;
+    let alpha_ch = ec_info
+        .iter()
+        .position(|ec| ec.is_alpha())
+        .map(|i| color_channels + i);
+    let black_ch = ec_info
+        .iter()
+        .position(|ec| ec.is_black())
+        .map(|i| color_channels + i);
+    let rendered_icc = if !is_gray && black_ch.is_none() {
+        let icc = image.rendered_icc();
+        if icc.is_empty() { None } else { Some(icc) }
+    } else {
+        None
+    };
+
     let render = image
         .render_frame(0)
         .map_err(|e| anyhow!("JXL 渲染失败: {e}"))?;
     let fb = render.image_all_channels();
-    let w = fb.width() as u32;
-    let h = fb.height() as u32;
+    let w = u32::try_from(fb.width()).map_err(|_| anyhow!("JXL 宽度溢出"))?;
+    let h = u32::try_from(fb.height()).map_err(|_| anyhow!("JXL 高度溢出"))?;
+    check_safe_dimensions(w, h, "JXL")?;
     let channels = fb.channels();
     let buf = fb.buf();
+    let pixel_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow!("JXL 像素数溢出"))?;
+    let rgba_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("JXL 像素缓冲大小溢出"))?;
+    let expected_samples = pixel_count
+        .checked_mul(channels)
+        .ok_or_else(|| anyhow!("JXL 采样缓冲大小溢出"))?;
+    if channels < color_channels || buf.len() < expected_samples {
+        return Err(anyhow!("不支持或损坏的 JXL 通道布局: {channels}"));
+    }
 
-    let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
-    match channels {
-        1 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let v = (buf[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[0] = v;
-                dst[1] = v;
-                dst[2] = v;
-                dst[3] = 255;
-            }
+    let mut rgba = vec![255u8; rgba_bytes];
+    let to_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    if is_gray {
+        for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let base = i * channels;
+            let v = to_u8(buf[base]);
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+            dst[3] = alpha_ch
+                .filter(|&ch| ch < channels)
+                .map_or(255, |ch| to_u8(buf[base + ch]));
         }
-        2 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let v = (buf[i * 2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                let a = (buf[i * 2 + 1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[0] = v;
-                dst[1] = v;
-                dst[2] = v;
-                dst[3] = a;
-            }
+    } else if let Some(k_ch) = black_ch.filter(|&ch| ch < channels) {
+        // CMYK(+A): convert subtractive CMYK channels cleanly to RGB.
+        for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let base = i * channels;
+            let c = buf[base].clamp(0.0, 1.0);
+            let m = buf[base + 1].clamp(0.0, 1.0);
+            let y = buf[base + 2].clamp(0.0, 1.0);
+            let k = buf[base + k_ch].clamp(0.0, 1.0);
+            dst[0] = to_u8((1.0 - c) * (1.0 - k));
+            dst[1] = to_u8((1.0 - m) * (1.0 - k));
+            dst[2] = to_u8((1.0 - y) * (1.0 - k));
+            dst[3] = alpha_ch
+                .filter(|&ch| ch < channels)
+                .map_or(255, |ch| to_u8(buf[base + ch]));
         }
-        3 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                dst[0] = (buf[i * 3].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[1] = (buf[i * 3 + 1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[2] = (buf[i * 3 + 2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[3] = 255;
-            }
+    } else {
+        for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let base = i * channels;
+            dst[0] = to_u8(buf[base]);
+            dst[1] = to_u8(buf[base + 1]);
+            dst[2] = to_u8(buf[base + 2]);
+            dst[3] = alpha_ch
+                .filter(|&ch| ch < channels)
+                .map_or(255, |ch| to_u8(buf[base + ch]));
         }
-        c if c >= 4 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                dst[0] = (buf[i * c].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[1] = (buf[i * c + 1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[2] = (buf[i * c + 2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst[3] = (buf[i * c + 3].clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-        }
-        _ => return Err(anyhow!("不支持的 JXL 通道数: {channels}")),
     }
 
     let img = RgbaImage::from_raw(w, h, rgba).context("JXL 像素缓冲构建失败")?;
-    Ok((img, w, h))
+    Ok((img, w, h, rendered_icc))
 }
 
 fn format_display_name(fmt: ImageFormat) -> String {
@@ -2144,5 +2379,74 @@ mod tests {
             assert_eq!(a.dimensions(), b.dimensions(), "down orient={orient}");
             assert_eq!(a.as_raw(), b.as_raw(), "down orient={orient}");
         }
+    }
+
+    #[test]
+    #[ignore = "33MP release decode performance benchmark"]
+    fn bench_33mp_jpeg_decode_breakdown() {
+        // Sony A7 IV 33MP resolution (7008 x 4672) synthetic photo JPEG benchmark.
+        let dir = std::env::temp_dir().join(format!("lumeview-bench33-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpg_path = dir.join("a7iv_33mp.jpg");
+        let w = 7008u32;
+        let h = 4672u32;
+        let mut raw = vec![0u8; (w as usize) * (h as usize) * 3];
+        for y in 0..h as usize {
+            let row = &mut raw[y * (w as usize) * 3..(y + 1) * (w as usize) * 3];
+            for x in 0..w as usize {
+                let off = x * 3;
+                row[off] = ((x.wrapping_mul(3) ^ y.wrapping_mul(5)) & 255) as u8;
+                row[off + 1] = ((x.wrapping_add(y.wrapping_mul(2))) & 255) as u8;
+                row[off + 2] = ((y.wrapping_mul(7) ^ (x >> 1)) & 255) as u8;
+            }
+        }
+        let rgb = image::RgbImage::from_raw(w, h, raw).unwrap();
+        {
+            let f = std::fs::File::create(&jpg_path).unwrap();
+            let mut enc = JpegEncoder::new_with_quality(BufWriter::new(f), 92);
+            enc.encode_image(&rgb).unwrap();
+        }
+        let file_mb = std::fs::metadata(&jpg_path).unwrap().len() as f64 / (1024.0 * 1024.0);
+        eprintln!("Generated 33MP JPEG: {w}x{h}, {file_mb:.2} MiB");
+
+        // Warmup
+        let _ = decode_full_with_max_dim(&jpg_path, 2560).unwrap();
+
+        for cap in [2560u32, 3840, 8192] {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let dec = decode_full_with_max_dim(&jpg_path, cap).unwrap();
+                times.push(dec.meta.decode_ms);
+            }
+            eprintln!("Solo decode cap={cap}: {times:.1?} ms");
+        }
+
+        // Breakdown on cap=2560
+        let t0 = Instant::now();
+        let bytes = std::fs::read(&jpg_path).unwrap();
+        let t_read = t0.elapsed().as_secs_f32() * 1000.0;
+        let t1 = Instant::now();
+        let _exif = read_exif_summary_from_bytes(&bytes);
+        let t_exif = t1.elapsed().as_secs_f32() * 1000.0;
+        let t2 = Instant::now();
+        let dec = JpegDecoder::new(Cursor::new(&bytes)).unwrap();
+        let dyn_img = DynamicImage::from_decoder(dec).unwrap();
+        let t_jpeg = t2.elapsed().as_secs_f32() * 1000.0;
+        let rgb_dec = dyn_img.into_rgb8();
+        let t3 = Instant::now();
+        let bgra1 = rgb8_downsample_oriented_to_bgra8(&rgb_dec, 1, 2560).unwrap();
+        let t_down1 = t3.elapsed().as_secs_f32() * 1000.0;
+        let t4 = Instant::now();
+        let _bgra6 = rgb8_downsample_oriented_to_bgra8(&rgb_dec, 6, 2560).unwrap();
+        let t_down6 = t4.elapsed().as_secs_f32() * 1000.0;
+        let t5 = Instant::now();
+        let _hist = compute_bgra_histogram(bgra1.as_raw());
+        let t_hist = t5.elapsed().as_secs_f32() * 1000.0;
+        eprintln!(
+            "Breakdown (cap=2560): read={t_read:.1}ms exif={t_exif:.1}ms jpeg={t_jpeg:.1}ms down_o1={t_down1:.1}ms down_o6={t_down6:.1}ms hist={t_hist:.1}ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

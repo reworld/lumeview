@@ -94,7 +94,9 @@ pub(super) fn render_folder_tree(
     let tree_sort_by = this.config.folder_tree_sort_by;
     let tree_sort_desc = this.config.folder_tree_sort_desc;
     let active_dir = this.current_dir.clone();
-    this.schedule_folder_tree_loads(cx);
+    if this.folder_tree.pending_loads_dirty {
+        this.schedule_folder_tree_loads(cx);
+    }
     let rows = this.folder_tree.visible_rows_arc();
     let row_count = rows.len();
     let view = cx.entity().clone();

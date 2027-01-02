@@ -65,8 +65,8 @@ pub(super) fn render_settings_tab_shortcuts(
                         .text_xs()
                         .text_color(p.text_dim)
                         .child(tr(
-                            "Esc / F1 / F11 为系统保留键；支持组合键（Ctrl / Alt / Shift）",
-                            "Esc / F1 / F11 are reserved; modifiers (Ctrl / Alt / Shift) supported",
+                            "Esc / F1 / F11 / ? / \\ 为系统保留键；支持组合键（Ctrl / Alt / Shift）",
+                            "Esc / F1 / F11 / ? / \\ are reserved; modifiers (Ctrl / Alt / Shift) supported",
                         )),
                 ),
         )
@@ -265,23 +265,40 @@ pub(super) fn render_settings_tab_shortcuts(
                             .hover(move |s| s.bg(p.surface).text_color(p.text))
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 cx.stop_propagation();
-                                t.config.keybindings.remove(action.id());
-                                t.config.save();
-                                if t.recording_shortcut == Some(action) {
-                                    t.recording_shortcut = None;
+                                match keymap::set_override(
+                                    &mut t.config.keybindings,
+                                    action,
+                                    action.default_chord(),
+                                ) {
+                                    Ok(()) => {
+                                        t.config.save();
+                                        if t.recording_shortcut == Some(action) {
+                                            t.recording_shortcut = None;
+                                        }
+                                        t.shortcut_conflict_msg = None;
+                                        let chord_lbl =
+                                            keymap::effective_chord(action, &t.config.keybindings)
+                                                .format_label();
+                                        t.show_toast(
+                                            if is_en() {
+                                                format!(
+                                                    "Reset \"{}\" to {chord_lbl}",
+                                                    action.label()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "已恢复「{}」为 {chord_lbl}",
+                                                    action.label()
+                                                )
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    Err(msg) => {
+                                        t.shortcut_conflict_msg = Some(msg.clone());
+                                        t.show_toast(msg, cx);
+                                    }
                                 }
-                                t.shortcut_conflict_msg = None;
-                                let chord_lbl =
-                                    keymap::effective_chord(action, &t.config.keybindings)
-                                        .format_label();
-                                t.show_toast(
-                                    if is_en() {
-                                        format!("Reset \"{}\" to {chord_lbl}", action.label())
-                                    } else {
-                                        format!("已恢复「{}」为 {chord_lbl}", action.label())
-                                    },
-                                    cx,
-                                );
                                 cx.notify();
                             }))
                             .child(tr("重置", "Reset")),

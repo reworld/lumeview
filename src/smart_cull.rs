@@ -5,7 +5,7 @@
 
 use crate::decoder::decode_thumbnail_luma;
 use crate::folder::{ImageEntry, MediaKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -294,15 +294,29 @@ pub fn build_cull_report(photos: &[AnalyzedPhoto]) -> SmartCullReport {
         }
     }
 
-    // 2. Global near-duplicate edges via fast 64-bit POPCNT comparison.
-    // Cap pairwise scan safely for huge folders (burst pass above already covers O(N)).
-    let max_pairwise = n.min(2000);
-    for i in 0..max_pairwise {
-        let hi = photos[i].dhash;
-        for (j, other) in photos.iter().enumerate().take(max_pairwise).skip(i + 1) {
-            if dhash_distance(hi, other.dhash) <= DUPLICATE_HASH_MAX_DIST {
-                uf.union(i, j);
+    // 2. Exact global near-duplicate detection across ALL photos (no 2,000-photo cutoff) via
+    // 8-band pigeonhole multi-index hashing: since DUPLICATE_HASH_MAX_DIST = 7 on a 64-bit dHash,
+    // any two hashes with Hamming distance <= 7 must share at least one exact 8-bit band.
+    let mut buckets: [Vec<Vec<usize>>; 8] = std::array::from_fn(|_| vec![Vec::new(); 256]);
+    for (i, p) in photos.iter().enumerate() {
+        let hi = p.dhash;
+        // Ignore completely flat/blank hashes (all-0 or all-1) in global duplicate chaining so
+        // unrelated black/solid images are not merged into a single mega-group.
+        if hi == 0 || hi == u64::MAX {
+            continue;
+        }
+        let mut checked = HashSet::new();
+        for (band, table) in buckets.iter_mut().enumerate() {
+            let key = ((hi >> (band * 8)) & 0xFF) as usize;
+            let bucket = &mut table[key];
+            for &prev in bucket.iter() {
+                if checked.insert(prev)
+                    && dhash_distance(hi, photos[prev].dhash) <= DUPLICATE_HASH_MAX_DIST
+                {
+                    uf.union(i, prev);
+                }
             }
+            bucket.push(i);
         }
     }
 

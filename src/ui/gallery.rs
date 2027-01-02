@@ -6,6 +6,7 @@ pub(super) fn render_gallery_strip(
     compact_mode: bool,
     p: Palette,
     _liquid_glass: bool,
+    window: &mut Window,
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     const ITEM_W: f32 = GALLERY_ITEM_W;
@@ -22,6 +23,7 @@ pub(super) fn render_gallery_strip(
     let in_compare = this.compare_active;
 
     let mut items = Vec::with_capacity(last.saturating_sub(first));
+    let mut queued_any_thumb = false;
     for i in first..last {
         let entry = &this.entries[i];
         let is_active = !this.compare_active && active_idx == Some(i);
@@ -41,6 +43,7 @@ pub(super) fn render_gallery_strip(
             && this.gallery_scroll_target.is_none()
         {
             this.cache.request_thumb_async_only(&entry.path);
+            queued_any_thumb = true;
         }
         let ext_label = if thumb.is_none() {
             entry.ext.to_ascii_uppercase()
@@ -338,6 +341,10 @@ pub(super) fn render_gallery_strip(
                         .into_any_element()
                 }),
         );
+    }
+
+    if queued_any_thumb {
+        this.ensure_poll_loop(window, cx);
     }
 
     div()

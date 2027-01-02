@@ -1056,7 +1056,7 @@ pub(super) fn render_settings_tab_video_components(
                                             .text_color(if ytdlp_up_to_date {
                                                 p.success
                                             } else {
-                                                p.accent_text
+                                                p.accent
                                             })
                                             .child(if ytdlp_up_to_date {
                                                 if is_en() {

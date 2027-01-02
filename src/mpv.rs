@@ -722,8 +722,14 @@ mod win_mpv {
 
     impl MpvLibrary {
         pub fn load(dll_path: &Path) -> Result<Self> {
+            // MSDN: LOAD_WITH_ALTERED_SEARCH_PATH has undefined behavior on relative paths.
+            let load_flags = if dll_path.is_absolute() {
+                LOAD_WITH_ALTERED_SEARCH_PATH
+            } else {
+                0
+            };
             let wide = to_wide(dll_path.as_os_str());
-            let module = unsafe { LoadLibraryExW(wide.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) };
+            let module = unsafe { LoadLibraryExW(wide.as_ptr(), 0, load_flags) };
             if module == 0 {
                 return Err(anyhow!(
                     "无法加载 libmpv 动态库: {}（请确认架构为 x64 且依赖完整）",
@@ -744,12 +750,21 @@ mod win_mpv {
                 }};
             }
 
+            let mpv_client_api_version =
+                load_sym!("mpv_client_api_version", unsafe extern "C" fn() -> c_ulong);
+            let raw_ver = unsafe { mpv_client_api_version() };
+            let major = raw_ver >> 16;
+            if major != 2 {
+                unsafe { FreeLibrary(module) };
+                return Err(anyhow!(
+                    "不兼容的 libmpv API 版本 v{major}.{}（需要 API v2 / libmpv-2.dll）",
+                    raw_ver & 0xFFFF
+                ));
+            }
+
             Ok(Self {
                 module,
-                mpv_client_api_version: load_sym!(
-                    "mpv_client_api_version",
-                    unsafe extern "C" fn() -> c_ulong
-                ),
+                mpv_client_api_version,
                 mpv_create: load_sym!("mpv_create", unsafe extern "C" fn() -> *mut c_void),
                 mpv_initialize: load_sym!(
                     "mpv_initialize",
@@ -849,6 +864,8 @@ mod win_mpv {
         true_hdr_applied: bool,
         file_loaded: bool,
         meta_probed_after_load: bool,
+        last_meta_probe: Instant,
+        cached_tracks: Vec<MpvTrack>,
         verbose_logs_enabled: bool,
         last_error_log: Option<Box<str>>,
         applied_vf: String,
@@ -959,6 +976,10 @@ mod win_mpv {
                 true_hdr_applied: false,
                 file_loaded: false,
                 meta_probed_after_load: false,
+                last_meta_probe: Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+                cached_tracks: Vec::new(),
                 verbose_logs_enabled: false,
                 last_error_log: None,
                 applied_vf: init.applied_vf,
@@ -1213,9 +1234,12 @@ mod win_mpv {
                     );
                 } else if let Some(ytdlp) = opts.ytdlp_path.as_deref() {
                     let _ = set_opt("ytdl", "yes");
+                    // Length-prefixed `%len%val` prevents commas in Windows usernames/paths from
+                    // splitting mpv's comma-delimited `script-opts` option list.
+                    let ytdlp_str = ytdlp.to_string_lossy();
                     let _ = set_opt(
                         "script-opts",
-                        &format!("ytdl_hook-ytdl_path={}", ytdlp.to_string_lossy()),
+                        &format!("ytdl_hook-ytdl_path=%{}%{ytdlp_str}", ytdlp_str.len()),
                     );
                     let _ = set_opt(
                         "ytdl-format",
@@ -1224,6 +1248,8 @@ mod win_mpv {
                 } else {
                     let _ = set_opt("ytdl", "no");
                 }
+            } else {
+                let _ = set_opt("ytdl", "no");
             }
             let mut image_lut_active = false;
             if let Some(lut_path) = opts.image_lut.as_deref().filter(|s| !s.is_empty()) {
@@ -1397,8 +1423,11 @@ mod win_mpv {
                 self.meta.display_width = dw;
                 self.meta.display_height = dh;
             }
-            if let Some(dur) = self.get_prop_f64("duration").filter(|&d| d >= 0.0) {
-                self.meta.duration = Duration::from_secs_f64(dur);
+            if let Some(dur) = self
+                .get_prop_f64("duration")
+                .and_then(|d| Duration::try_from_secs_f64(d).ok())
+            {
+                self.meta.duration = dur;
             }
             if let Some(fps) = self
                 .get_prop_f64("container-fps")
@@ -1441,7 +1470,51 @@ mod win_mpv {
             if self.file_loaded {
                 self.meta_probed_after_load = true;
             }
+            self.last_meta_probe = Instant::now();
+            self.refresh_cached_tracks();
             self.sync_true_hdr_state();
+        }
+
+        fn refresh_cached_tracks(&mut self) {
+            let count = self
+                .get_prop_i64("track-list/count")
+                .unwrap_or(0)
+                .clamp(0, 64);
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Some(kind_str) = self.get_prop_str(&format!("track-list/{i}/type")) else {
+                    continue;
+                };
+                let kind = match kind_str.as_str() {
+                    "audio" => MpvTrackKind::Audio,
+                    "sub" => MpvTrackKind::Sub,
+                    _ => continue,
+                };
+                let Some(id) = self.get_prop_i64(&format!("track-list/{i}/id")) else {
+                    continue;
+                };
+                let title = self
+                    .get_prop_str(&format!("track-list/{i}/title"))
+                    .unwrap_or_default();
+                let lang = self
+                    .get_prop_str(&format!("track-list/{i}/lang"))
+                    .unwrap_or_default();
+                let selected = self
+                    .get_prop_flag(&format!("track-list/{i}/selected"))
+                    .unwrap_or(false);
+                let external = self
+                    .get_prop_flag(&format!("track-list/{i}/external"))
+                    .unwrap_or(false);
+                out.push(MpvTrack {
+                    id,
+                    kind,
+                    title,
+                    lang,
+                    selected,
+                    external,
+                });
+            }
+            self.cached_tracks = out;
         }
 
         fn sync_colorspace_hint(&self) {
@@ -1671,7 +1744,11 @@ mod win_mpv {
                 }
             }
 
-            if need_meta || self.meta.display_width == 0 {
+            if need_meta
+                || (!self.meta_probed_after_load
+                    && self.meta.display_width == 0
+                    && self.last_meta_probe.elapsed() >= Duration::from_millis(500))
+            {
                 self.refresh_metadata();
                 if self.meta.display_width > 0 {
                     upd.changed = true;
@@ -1685,12 +1762,13 @@ mod win_mpv {
                 }
             }
 
-            if let Some(pos_secs) = self.get_prop_f64("time-pos").filter(|&p| p >= 0.0) {
-                let new_pos = Duration::from_secs_f64(pos_secs);
-                if new_pos.abs_diff(self.position) >= Duration::from_millis(25) {
-                    self.position = new_pos;
-                    upd.changed = true;
-                }
+            if let Some(new_pos) = self
+                .get_prop_f64("time-pos")
+                .and_then(|p| Duration::try_from_secs_f64(p).ok())
+                && new_pos.abs_diff(self.position) >= Duration::from_millis(100)
+            {
+                self.position = new_pos;
+                upd.changed = true;
             }
             if let Some(eof_reached) = self.get_prop_flag("eof-reached") {
                 if eof_reached && !self.looping && !self.ended {
@@ -1768,8 +1846,11 @@ mod win_mpv {
                     let _ = self.command(&["frame-back-step"]);
                 }
             }
-            if let Some(p) = self.get_prop_f64("time-pos").filter(|&v| v >= 0.0) {
-                self.position = Duration::from_secs_f64(p);
+            if let Some(p) = self
+                .get_prop_f64("time-pos")
+                .and_then(|v| Duration::try_from_secs_f64(v).ok())
+            {
+                self.position = p;
             }
         }
 
@@ -1803,61 +1884,35 @@ mod win_mpv {
         }
 
         pub fn list_tracks(&self) -> Vec<MpvTrack> {
-            let count = self
-                .get_prop_i64("track-list/count")
-                .unwrap_or(0)
-                .clamp(0, 64);
-            let mut out = Vec::new();
-            for i in 0..count {
-                let Some(kind_str) = self.get_prop_str(&format!("track-list/{i}/type")) else {
-                    continue;
-                };
-                let kind = match kind_str.as_str() {
-                    "audio" => MpvTrackKind::Audio,
-                    "sub" => MpvTrackKind::Sub,
-                    _ => continue,
-                };
-                let Some(id) = self.get_prop_i64(&format!("track-list/{i}/id")) else {
-                    continue;
-                };
-                let title = self
-                    .get_prop_str(&format!("track-list/{i}/title"))
-                    .unwrap_or_default();
-                let lang = self
-                    .get_prop_str(&format!("track-list/{i}/lang"))
-                    .unwrap_or_default();
-                let selected = self
-                    .get_prop_flag(&format!("track-list/{i}/selected"))
-                    .unwrap_or(false);
-                let external = self
-                    .get_prop_flag(&format!("track-list/{i}/external"))
-                    .unwrap_or(false);
-                out.push(MpvTrack {
-                    id,
-                    kind,
-                    title,
-                    lang,
-                    selected,
-                    external,
-                });
-            }
-            out
+            self.cached_tracks.clone()
         }
 
         pub fn set_audio_track(&mut self, aid: i64) -> bool {
-            self.set_prop_str_checked("aid", &aid.to_string())
+            let ok = self.set_prop_str_checked("aid", &aid.to_string());
+            if ok {
+                self.refresh_cached_tracks();
+            }
+            ok
         }
 
         pub fn set_sub_track(&mut self, sid: Option<i64>) -> bool {
-            match sid {
+            let ok = match sid {
                 Some(id) => self.set_prop_str_checked("sid", &id.to_string()),
                 None => self.set_prop_str_checked("sid", "no"),
+            };
+            if ok {
+                self.refresh_cached_tracks();
             }
+            ok
         }
 
         pub fn add_external_subtitle(&mut self, path: &Path) -> Result<()> {
             let s = path.to_string_lossy();
-            self.command(&["sub-add", &s, "select"])
+            let res = self.command(&["sub-add", &s, "select"]);
+            if res.is_ok() {
+                self.refresh_cached_tracks();
+            }
+            res
         }
 
         pub fn screenshot_lossless(&mut self, out_path: &Path) -> Result<()> {

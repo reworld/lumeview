@@ -6,12 +6,20 @@ use crate::i18n::{is_en, tr};
 use anyhow::{Context, Result, anyhow, bail};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+use rayon::prelude::*;
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 /// Maximum supported 3D LUT grid dimension (`129^3` ≈ 2.1M entries ≈ 25 MiB).
 const MAX_LUT_SIZE: usize = 129;
+/// Maximum `.cube` file size accepted on disk (64 MiB).
+const MAX_CUBE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum retained temporary `.cube` cache files under `%TEMP%/lumeview_luts/`.
+const MAX_TEMP_CUBE_FILES: usize = 32;
+
+static TEMP_CUBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Precomputed `u8 -> [0.0, 1.0]` lookup table for hot pixel loops.
 static BYTE_TO_F32: LazyLock<[f32; 256]> = LazyLock::new(|| {
@@ -722,16 +730,16 @@ impl LutPreset {
                 }
             }
         }
-        Lut3D {
-            title: self.label().to_string(),
-            source_path: None,
-            is_cube_file: false,
-            preset: Some(self),
-            size: N,
-            domain_min: [0.0, 0.0, 0.0],
-            domain_max: [1.0, 1.0, 1.0],
+        Lut3D::new_internal(
+            self.label().to_string(),
+            None,
+            false,
+            Some(self),
+            N,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
             table,
-        }
+        )
     }
 }
 
@@ -745,10 +753,66 @@ pub struct Lut3D {
     pub size: usize,
     pub domain_min: [f32; 3],
     pub domain_max: [f32; 3],
+    /// Precomputed `(size - 1) / (domain_max[c] - domain_min[c])` eliminating 3 divisions/pixel.
+    inv_domain_scale: [f32; 3],
     table: Vec<[f32; 3]>,
 }
 
 impl Lut3D {
+    #[allow(clippy::too_many_arguments)]
+    fn new_internal(
+        title: String,
+        source_path: Option<PathBuf>,
+        is_cube_file: bool,
+        preset: Option<LutPreset>,
+        size: usize,
+        domain_min: [f32; 3],
+        domain_max: [f32; 3],
+        table: Vec<[f32; 3]>,
+    ) -> Self {
+        let max_idx = size.saturating_sub(1) as f32;
+        let inv_domain_scale = [
+            max_idx / (domain_max[0] - domain_min[0]),
+            max_idx / (domain_max[1] - domain_min[1]),
+            max_idx / (domain_max[2] - domain_min[2]),
+        ];
+        Self {
+            title,
+            source_path,
+            is_cube_file,
+            preset,
+            size,
+            domain_min,
+            domain_max,
+            inv_domain_scale,
+            table,
+        }
+    }
+
+    /// Stable 64-bit FNV-1a fingerprint over LUT geometry, domain, and table entries.
+    fn content_hash64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let feed = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        feed(&mut h, &(self.size as u64).to_le_bytes());
+        for v in self.domain_min.iter().chain(self.domain_max.iter()) {
+            feed(&mut h, &v.to_bits().to_le_bytes());
+        }
+        // Sample full table for <= 33^3, stride cleanly for huge Hald CLUTs while covering corners/body.
+        let stride = (self.table.len() / 65_536).max(1);
+        for rgb in self.table.iter().step_by(stride) {
+            feed(&mut h, &rgb[0].to_bits().to_le_bytes());
+            feed(&mut h, &rgb[1].to_bits().to_le_bytes());
+            feed(&mut h, &rgb[2].to_bits().to_le_bytes());
+        }
+        feed(&mut h, &(self.table.len() as u64).to_le_bytes());
+        h
+    }
+
     /// Display name respecting current UI language for built-in presets.
     pub fn display_name(&self) -> String {
         if let Some(p) = self.preset {
@@ -758,12 +822,11 @@ impl Lut3D {
         }
     }
 
-    /// Serializes this 3D LUT to an Adobe `.cube` file (used to feed built-in presets or Hald
-    /// CLUTs directly into `libmpv --image-lut` for live GPU video grading).
+    /// Serializes this 3D LUT atomically to an Adobe `.cube` file (used to feed built-in presets
+    /// or Hald CLUTs directly into `libmpv --image-lut` for live GPU video grading).
     pub fn write_cube_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let _ = std::fs::create_dir_all(parent);
         let mut out = String::with_capacity(self.table.len() * 28 + 128);
         out.push_str(&format!("TITLE \"{}\"\n", self.export_slug()));
         out.push_str(&format!("LUT_3D_SIZE {}\n", self.size));
@@ -778,17 +841,37 @@ impl Lut3D {
         for [r, g, b] in &self.table {
             out.push_str(&format!("{r:.6} {g:.6} {b:.6}\n"));
         }
-        std::fs::write(path, out).with_context(|| {
-            if is_en() {
-                format!("Failed to write temporary .cube file: {}", path.display())
-            } else {
-                format!("无法写入临时 .cube 文件: {}", path.display())
-            }
-        })
+        let seq = TEMP_CUBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("lut.cube");
+        let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, out) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                if is_en() {
+                    format!("Failed to write temporary .cube file: {}", path.display())
+                } else {
+                    format!("无法写入临时 .cube 文件: {}", path.display())
+                }
+            });
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                if is_en() {
+                    format!("Failed to commit temporary .cube file: {}", path.display())
+                } else {
+                    format!("无法提交临时 .cube 文件: {}", path.display())
+                }
+            });
+        }
+        Ok(())
     }
 
-    /// Returns a `.cube` file path usable by `libmpv --image-lut`, materializing a cached temp
-    /// `.cube` under `%TEMP%/lumeview_luts/` for built-in presets or Hald CLUT PNGs.
+    /// Returns a `.cube` file path usable by `libmpv --image-lut`, materializing a content-hashed
+    /// temp `.cube` under `%TEMP%/lumeview_luts/` for built-in presets or Hald CLUT PNGs.
     pub fn ensure_cube_path_for_video(&self) -> Option<PathBuf> {
         if self.is_cube_file
             && let Some(p) = &self.source_path
@@ -796,8 +879,17 @@ impl Lut3D {
             return Some(p.clone());
         }
         let dir = std::env::temp_dir().join("lumeview_luts");
-        let file = dir.join(format!("{}_{}.cube", self.export_slug(), self.size));
-        if file.is_file() || self.write_cube_file(&file).is_ok() {
+        let hash = self.content_hash64();
+        let file = dir.join(format!(
+            "{}_{}_{hash:016x}.cube",
+            self.export_slug(),
+            self.size
+        ));
+        if file.is_file() {
+            return Some(file);
+        }
+        if self.write_cube_file(&file).is_ok() {
+            prune_temp_cube_dir(&dir);
             Some(file)
         } else {
             None
@@ -847,6 +939,22 @@ impl Lut3D {
 
         let mut lut = match ext.as_str() {
             "cube" => {
+                let meta = std::fs::metadata(path).with_context(|| {
+                    if is_en() {
+                        format!("Failed to stat .cube file: {}", path.display())
+                    } else {
+                        format!("无法读取 .cube 文件信息: {}", path.display())
+                    }
+                })?;
+                if meta.len() > MAX_CUBE_FILE_BYTES {
+                    bail!(
+                        "{}",
+                        tr(
+                            ".cube 文件过大（超过 64 MiB 安全上限）",
+                            ".cube file exceeds 64 MiB safety limit",
+                        )
+                    );
+                }
                 let text = std::fs::read_to_string(path).with_context(|| {
                     if is_en() {
                         format!("Failed to read .cube file: {}", path.display())
@@ -942,6 +1050,17 @@ impl Lut3D {
                 continue;
             }
 
+            let max_entries =
+                size.map_or(MAX_LUT_SIZE * MAX_LUT_SIZE * MAX_LUT_SIZE, |n| n * n * n);
+            if table.len() >= max_entries {
+                bail!(
+                    "{}",
+                    tr(
+                        ".cube 数据行数超出声明尺寸上限",
+                        ".cube entry count exceeds declared LUT size",
+                    )
+                );
+            }
             table.push(parse_rgb_triplet(code)?);
         }
 
@@ -972,7 +1091,8 @@ impl Lut3D {
             );
         }
         for c in 0..3 {
-            if (domain_max[c] - domain_min[c]).abs() < 1e-6 {
+            let span = domain_max[c] - domain_min[c];
+            if !span.is_finite() || span < 1e-6 {
                 bail!(
                     "{}",
                     tr(
@@ -983,20 +1103,48 @@ impl Lut3D {
             }
         }
 
-        Ok(Self {
-            title: title.unwrap_or_else(|| fallback_title.to_string()),
-            source_path: None,
-            is_cube_file: true,
-            preset: None,
+        Ok(Self::new_internal(
+            title.unwrap_or_else(|| fallback_title.to_string()),
+            None,
+            true,
+            None,
             size,
             domain_min,
             domain_max,
             table,
-        })
+        ))
     }
 
-    /// Loads a Hald CLUT PNG/TIFF image from disk.
+    /// Loads a Hald CLUT PNG/TIFF image from disk, validating square `L^3 x L^3` header
+    /// dimensions before allocating pixel buffers.
     pub fn from_hald_image_path(path: &Path, fallback_title: &str) -> Result<Self> {
+        let reader = image::ImageReader::open(path)
+            .with_context(|| {
+                if is_en() {
+                    format!("Failed to open Hald CLUT image: {}", path.display())
+                } else {
+                    format!("无法打开 Hald CLUT 图片: {}", path.display())
+                }
+            })?
+            .with_guessed_format()
+            .with_context(|| {
+                if is_en() {
+                    format!(
+                        "Failed to detect Hald CLUT image format: {}",
+                        path.display()
+                    )
+                } else {
+                    format!("无法识别 Hald CLUT 图片格式: {}", path.display())
+                }
+            })?;
+        let (w, h) = reader.into_dimensions().with_context(|| {
+            if is_en() {
+                format!("Failed to read Hald CLUT dimensions: {}", path.display())
+            } else {
+                format!("无法读取 Hald CLUT 图片尺寸: {}", path.display())
+            }
+        })?;
+        validate_hald_dimensions(w, h)?;
         let dyn_img = image::open(path).with_context(|| {
             if is_en() {
                 format!("Failed to decode Hald CLUT image: {}", path.display())
@@ -1014,47 +1162,7 @@ impl Lut3D {
     /// `N = L^2` (e.g., Hald 8 is `512 × 512` → `64^3`). Its row-major pixel order matches Adobe
     /// `.cube` (R fastest, then G, then B).
     pub fn from_hald_rgba(width: u32, height: u32, rgba: &[u8], title: &str) -> Result<Self> {
-        if width != height || width == 0 {
-            bail!(
-                "{}",
-                tr(
-                    "Hald CLUT 图片必须为正方形（如 512×512 或 64×64）",
-                    "Hald CLUT image must be square (e.g. 512×512 or 64×64)",
-                )
-            );
-        }
-        let mut level: Option<usize> = None;
-        for l in 2usize..=11 {
-            if l * l * l == width as usize {
-                level = Some(l);
-                break;
-            }
-        }
-        let l = level.ok_or_else(|| {
-            anyhow!(
-                "{}",
-                if is_en() {
-                    format!(
-                        "Unsupported Hald CLUT dimensions {width}×{height} (expected L³×L³, e.g. 64, 125, 216, 343, 512)"
-                    )
-                } else {
-                    format!(
-                        "不支持的 Hald CLUT 尺寸 {width}×{height}（需为 L³×L³，如 64、125、216、343、512）"
-                    )
-                }
-            )
-        })?;
-        let n = l * l;
-        if n > MAX_LUT_SIZE {
-            bail!(
-                "{}",
-                if is_en() {
-                    format!("Hald CLUT level {l} ({n}^3) exceeds maximum supported size")
-                } else {
-                    format!("Hald CLUT 级别 {l}（{n}³）超出最大支持尺寸")
-                }
-            );
-        }
+        let n = validate_hald_dimensions(width, height)?;
         let expected_pixels = n * n * n;
         if rgba.len() < expected_pixels * 4 {
             bail!(
@@ -1076,16 +1184,16 @@ impl Lut3D {
             ]);
         }
 
-        Ok(Self {
-            title: title.to_string(),
-            source_path: None,
-            is_cube_file: false,
-            preset: None,
-            size: n,
-            domain_min: [0.0, 0.0, 0.0],
-            domain_max: [1.0, 1.0, 1.0],
+        Ok(Self::new_internal(
+            title.to_string(),
+            None,
+            false,
+            None,
+            n,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
             table,
-        })
+        ))
     }
 
     #[inline(always)]
@@ -1097,24 +1205,19 @@ impl Lut3D {
     /// Evaluates the 3D LUT at `(r, g, b)` using exact 6-tetrahedra tetrahedral interpolation.
     #[inline]
     pub fn sample_tetrahedral(&self, r: f32, g: f32, b: f32) -> [f32; 3] {
-        let nr =
-            ((r - self.domain_min[0]) / (self.domain_max[0] - self.domain_min[0])).clamp(0.0, 1.0);
-        let ng =
-            ((g - self.domain_min[1]) / (self.domain_max[1] - self.domain_min[1])).clamp(0.0, 1.0);
-        let nb =
-            ((b - self.domain_min[2]) / (self.domain_max[2] - self.domain_min[2])).clamp(0.0, 1.0);
+        let last = self.size - 1;
+        let max_idx = last as f32;
+        let sr = ((r - self.domain_min[0]) * self.inv_domain_scale[0]).clamp(0.0, max_idx);
+        let sg = ((g - self.domain_min[1]) * self.inv_domain_scale[1]).clamp(0.0, max_idx);
+        let sb = ((b - self.domain_min[2]) * self.inv_domain_scale[2]).clamp(0.0, max_idx);
 
-        let max_idx = (self.size - 1) as f32;
-        let sr = nr * max_idx;
-        let sg = ng * max_idx;
-        let sb = nb * max_idx;
-
-        let r0 = (sr.floor() as usize).min(self.size - 1);
-        let g0 = (sg.floor() as usize).min(self.size - 1);
-        let b0 = (sb.floor() as usize).min(self.size - 1);
-        let r1 = (r0 + 1).min(self.size - 1);
-        let g1 = (g0 + 1).min(self.size - 1);
-        let b1 = (b0 + 1).min(self.size - 1);
+        // `sr/sg/sb` are clamped to `[0.0, max_idx]`, so `as usize` is exact truncation without CRT `floorf`.
+        let r0 = (sr as usize).min(last);
+        let g0 = (sg as usize).min(last);
+        let b0 = (sb as usize).min(last);
+        let r1 = (r0 + 1).min(last);
+        let g1 = (g0 + 1).min(last);
+        let b1 = (b0 + 1).min(last);
 
         let fr = sr - r0 as f32;
         let fg = sg - g0 as f32;
@@ -1190,8 +1293,81 @@ impl Lut3D {
     }
 }
 
+fn validate_hald_dimensions(width: u32, height: u32) -> Result<usize> {
+    if width != height || width == 0 {
+        bail!(
+            "{}",
+            tr(
+                "Hald CLUT 图片必须为正方形（如 512×512 或 64×64）",
+                "Hald CLUT image must be square (e.g. 512×512 or 64×64)",
+            )
+        );
+    }
+    let mut level: Option<usize> = None;
+    for l in 2usize..=11 {
+        if l * l * l == width as usize {
+            level = Some(l);
+            break;
+        }
+    }
+    let l = level.ok_or_else(|| {
+        anyhow!(
+            "{}",
+            if is_en() {
+                format!(
+                    "Unsupported Hald CLUT dimensions {width}×{height} (expected L³×L³, e.g. 64, 125, 216, 343, 512)"
+                )
+            } else {
+                format!(
+                    "不支持的 Hald CLUT 尺寸 {width}×{height}（需为 L³×L³，如 64、125、216、343、512）"
+                )
+            }
+        )
+    })?;
+    let n = l * l;
+    if n > MAX_LUT_SIZE {
+        bail!(
+            "{}",
+            if is_en() {
+                format!("Hald CLUT level {l} ({n}^3) exceeds maximum supported size")
+            } else {
+                format!("Hald CLUT 级别 {l}（{n}³）超出最大支持尺寸")
+            }
+        );
+    }
+    Ok(n)
+}
+
+fn prune_temp_cube_dir(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cube"))
+        {
+            let ts = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            files.push((p, ts));
+        }
+    }
+    if files.len() <= MAX_TEMP_CUBE_FILES {
+        return;
+    }
+    files.sort_unstable_by_key(|(_, ts)| *ts);
+    let drop_n = files.len().saturating_sub(MAX_TEMP_CUBE_FILES / 2);
+    for (p, _) in files.into_iter().take(drop_n) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 fn strip_keyword<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
-    if line.len() < kw.len() {
+    if line.len() < kw.len() || !line.is_char_boundary(kw.len()) {
         return None;
     }
     let (head, tail) = line.split_at(kw.len());
@@ -1583,50 +1759,56 @@ pub fn downsample_bgra_fast(
     let dst_row_bytes = dw * 4;
     let band_rows = dh.div_ceil(threads).max(1);
 
-    std::thread::scope(|scope| {
-        for (band_idx, band) in dst.chunks_mut(band_rows * dst_row_bytes).enumerate() {
-            let y_start = band_idx * band_rows;
-            scope.spawn(move || {
-                for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
-                    let dy = y_start + local_y;
-                    let sy = dy as f32 * y_ratio;
-                    let y0 = (sy as usize).min(h - 1);
-                    let y1 = (y0 + 1).min(h - 1);
-                    let fy = sy - y0 as f32;
-                    let iy = 1.0 - fy;
-                    let row0 = y0 * w;
-                    let row1 = y1 * w;
+    let process_band = |(band_idx, band): (usize, &mut [u8])| {
+        let y_start = band_idx * band_rows;
+        for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
+            let dy = y_start + local_y;
+            let sy = dy as f32 * y_ratio;
+            let y0 = (sy as usize).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let fy = sy - y0 as f32;
+            let iy = 1.0 - fy;
+            let row0 = y0 * w;
+            let row1 = y1 * w;
 
-                    for dx in 0..dw {
-                        let sx = dx as f32 * x_ratio;
-                        let x0 = (sx as usize).min(w - 1);
-                        let x1 = (x0 + 1).min(w - 1);
-                        let fx = sx - x0 as f32;
-                        let ix = 1.0 - fx;
+            for dx in 0..dw {
+                let sx = dx as f32 * x_ratio;
+                let x0 = (sx as usize).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let fx = sx - x0 as f32;
+                let ix = 1.0 - fx;
 
-                        let w00 = ix * iy;
-                        let w10 = fx * iy;
-                        let w01 = ix * fy;
-                        let w11 = fx * fy;
+                let w00 = ix * iy;
+                let w10 = fx * iy;
+                let w01 = ix * fy;
+                let w11 = fx * fy;
 
-                        let p00 = (row0 + x0) * 4;
-                        let p10 = (row0 + x1) * 4;
-                        let p01 = (row1 + x0) * 4;
-                        let p11 = (row1 + x1) * 4;
-                        let dp = dx * 4;
+                let p00 = (row0 + x0) * 4;
+                let p10 = (row0 + x1) * 4;
+                let p01 = (row1 + x0) * 4;
+                let p11 = (row1 + x1) * 4;
+                let dp = dx * 4;
 
-                        for c in 0..4 {
-                            let v = bgra[p00 + c] as f32 * w00
-                                + bgra[p10 + c] as f32 * w10
-                                + bgra[p01 + c] as f32 * w01
-                                + bgra[p11 + c] as f32 * w11;
-                            dst_row[dp + c] = (v + 0.5) as u8;
-                        }
-                    }
+                for c in 0..4 {
+                    let v = bgra[p00 + c] as f32 * w00
+                        + bgra[p10 + c] as f32 * w10
+                        + bgra[p01 + c] as f32 * w01
+                        + bgra[p11 + c] as f32 * w11;
+                    dst_row[dp + c] = (v + 0.5) as u8;
                 }
-            });
+            }
         }
-    });
+    };
+
+    if threads <= 1 {
+        dst.chunks_mut(band_rows * dst_row_bytes)
+            .enumerate()
+            .for_each(process_band);
+    } else {
+        dst.par_chunks_mut(band_rows * dst_row_bytes)
+            .enumerate()
+            .for_each(process_band);
+    }
 
     Some((dw as u32, dh as u32, dst))
 }
@@ -1640,10 +1822,38 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     lut_strength: f32,
     split_x: Option<f32>,
 ) -> Option<Vec<u8>> {
+    apply_grading_and_lut_to_bgra_copy_cancellable(
+        bgra,
+        width,
+        height,
+        grading,
+        lut,
+        lut_strength,
+        split_x,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_grading_and_lut_to_bgra_copy_cancellable(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    grading: &ColorGrading,
+    lut: Option<&Lut3D>,
+    lut_strength: f32,
+    split_x: Option<f32>,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<Vec<u8>> {
+    let is_cancelled =
+        || cancel.is_some_and(|(atom, expected)| atom.load(Ordering::Relaxed) != expected);
+    if is_cancelled() {
+        return None;
+    }
     let w = width as usize;
     let h = height as usize;
     let expected = w.checked_mul(h)?.checked_mul(4)?;
-    if bgra.len() < expected {
+    if expected == 0 || bgra.len() < expected {
         return None;
     }
     let lut_active = lut.filter(|_| lut_strength > 1e-4);
@@ -1667,13 +1877,34 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     let b2f = &*BYTE_TO_F32;
     let curve_lut = has_curve.then(|| grading.build_curve_lut());
 
-    // Precompute basic grading scalars
+    // Precompute 256-entry exposure lookup table (eliminates 3x per-pixel `sqrtf` + division).
     let exp_mult = if grading.exposure.abs() >= 1e-3 {
         2.0f32.powf(grading.exposure.clamp(-2.0, 2.0))
     } else {
         1.0
     };
     let has_exp = (exp_mult - 1.0).abs() > 1e-4;
+    let input_lut: [f32; 256] = if has_exp {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let v = b2f[i];
+            let lin = v * v * exp_mult;
+            let rolled = if lin > 0.85 {
+                0.85 + (lin - 0.85) / (1.0 + (lin - 0.85) * 1.8)
+            } else {
+                lin
+            };
+            *slot = rolled.clamp(0.0, 1.0).sqrt();
+        }
+        t
+    } else {
+        *b2f
+    };
+
+    let has_hi_sh = grading.highlights != 0 || grading.shadows != 0;
+    let has_contrast = grading.contrast != 0;
+    let has_wb = grading.temperature != 0 || grading.tint != 0;
+    let has_sat_vib = grading.vibrance != 0 || grading.saturation != 0;
     let contrast_amt = grading.contrast as f32 / 50.0; // -1..+1
     let hi_amt = grading.highlights as f32 / 50.0 * 0.35;
     let sh_amt = grading.shadows as f32 / 50.0 * 0.35;
@@ -1686,34 +1917,25 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     let start_col = split_col.unwrap_or(0);
 
     // 0. Resolution-independent Dark-Channel Prior Dehaze (positive = clear haze, negative = mist)
-    if has_dehaze && w >= 2 && h >= 2 {
-        apply_dehaze_to_bgra(&mut out, w, h, grading.dehaze, start_col);
+    if has_dehaze
+        && w >= 2
+        && h >= 2
+        && !apply_dehaze_to_bgra(&mut out, w, h, grading.dehaze, start_col, cancel)
+    {
+        return None;
+    }
+    if is_cancelled() {
+        return None;
     }
 
     let process_pixel = |px: &mut [u8]| {
-        let mut r = b2f[px[2] as usize];
-        let mut g = b2f[px[1] as usize];
-        let mut b = b2f[px[0] as usize];
+        let mut r = input_lut[px[2] as usize];
+        let mut g = input_lut[px[1] as usize];
+        let mut b = input_lut[px[0] as usize];
 
         if has_basic {
-            // 1. Exposure in approximate gamma-2.2 linear light with soft highlight shoulder
-            if has_exp {
-                let apply_exp = |v: f32| -> f32 {
-                    let lin = v * v * exp_mult;
-                    let rolled = if lin > 0.85 {
-                        0.85 + (lin - 0.85) / (1.0 + (lin - 0.85) * 1.8)
-                    } else {
-                        lin
-                    };
-                    rolled.clamp(0.0, 1.0).sqrt()
-                };
-                r = apply_exp(r);
-                g = apply_exp(g);
-                b = apply_exp(b);
-            }
-
             // 2. Highlights & Shadows (luma-weighted smooth masks)
-            if grading.highlights != 0 || grading.shadows != 0 {
+            if has_hi_sh {
                 let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 let hi_mask = y * y;
                 let sh_mask = (1.0 - y) * (1.0 - y);
@@ -1724,7 +1946,7 @@ pub fn apply_grading_and_lut_to_bgra_copy(
             }
 
             // 3. Contrast (smooth S-curve around 0.5)
-            if grading.contrast != 0 {
+            if has_contrast {
                 let apply_c = |v: f32| -> f32 {
                     if contrast_amt > 0.0 {
                         let s_val = v * v * (3.0 - 2.0 * v);
@@ -1740,14 +1962,14 @@ pub fn apply_grading_and_lut_to_bgra_copy(
             }
 
             // 4. Temperature & Tint
-            if grading.temperature != 0 || grading.tint != 0 {
+            if has_wb {
                 r = (r + temp_amt + tint_amt * 0.5).clamp(0.0, 1.0);
                 g = (g - tint_amt * 0.7).clamp(0.0, 1.0);
                 b = (b - temp_amt + tint_amt * 0.5).clamp(0.0, 1.0);
             }
 
             // 5. Vibrance (protects already-saturated colors) & Saturation
-            if grading.vibrance != 0 || grading.saturation != 0 {
+            if has_sat_vib {
                 let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 let max_c = r.max(g).max(b);
                 let min_c = r.min(g).min(b);
@@ -1790,13 +2012,17 @@ pub fn apply_grading_and_lut_to_bgra_copy(
     let row_bytes = w * 4;
 
     if has_basic || has_curve || lut_active.is_some() {
-        if threads <= 1 {
+        let band_rows = (h.div_ceil(threads * 4)).clamp(16, 128);
+        let run_band = |band: &mut [u8]| {
+            if is_cancelled() {
+                return;
+            }
             if start_col == 0 {
-                for px in out.as_chunks_mut::<4>().0 {
+                for px in band.as_chunks_mut::<4>().0 {
                     process_pixel(px);
                 }
             } else {
-                for row in out.chunks_exact_mut(row_bytes) {
+                for row in band.chunks_exact_mut(row_bytes) {
                     if let Some(after) = row.get_mut(start_col * 4..) {
                         for px in after.as_chunks_mut::<4>().0 {
                             process_pixel(px);
@@ -1804,67 +2030,59 @@ pub fn apply_grading_and_lut_to_bgra_copy(
                     }
                 }
             }
+        };
+        if threads <= 1 {
+            out.chunks_mut(band_rows * row_bytes).for_each(run_band);
         } else {
-            let band_rows = h.div_ceil(threads).max(1);
-            let process_ref = &process_pixel;
-            std::thread::scope(|scope| {
-                for band in out.chunks_mut(band_rows * row_bytes) {
-                    scope.spawn(move || {
-                        if start_col == 0 {
-                            for px in band.as_chunks_mut::<4>().0 {
-                                process_ref(px);
-                            }
-                        } else {
-                            for row in band.chunks_exact_mut(row_bytes) {
-                                if let Some(after) = row.get_mut(start_col * 4..) {
-                                    for px in after.as_chunks_mut::<4>().0 {
-                                        process_ref(px);
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+            out.par_chunks_mut(band_rows * row_bytes).for_each(run_band);
+        }
+        if is_cancelled() {
+            return None;
         }
     }
 
-    // 8. Luminance-only 3x3 Unsharp Mask (no color fringing)
+    // 8. Luminance-only 3x3 Unsharp Mask (no color fringing) via persistent rayon pool
     if has_sharp && w >= 3 && h >= 3 {
         let amount = (grading.sharpness as f32 / 100.0) * 1.4;
         let mut luma = vec![0.0f32; w * h];
+        let band_rows = (h.div_ceil(threads * 4)).clamp(16, 128);
         if threads <= 1 {
-            for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
-                luma[i] = 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+            for (dst, px) in luma.iter_mut().zip(out.as_chunks::<4>().0) {
+                *dst = 0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
             }
         } else {
-            let band_rows = h.div_ceil(threads).max(1);
-            std::thread::scope(|scope| {
-                for (px_band, luma_band) in out
-                    .chunks(band_rows * row_bytes)
-                    .zip(luma.chunks_mut(band_rows * w))
-                {
-                    scope.spawn(move || {
-                        for (dst, px) in luma_band.iter_mut().zip(px_band.as_chunks::<4>().0) {
-                            *dst = 0.2126 * px[2] as f32
-                                + 0.7152 * px[1] as f32
-                                + 0.0722 * px[0] as f32;
-                        }
-                    });
-                }
-            });
+            out.par_chunks(band_rows * row_bytes)
+                .zip(luma.par_chunks_mut(band_rows * w))
+                .for_each(|(px_band, luma_band)| {
+                    if is_cancelled() {
+                        return;
+                    }
+                    for (dst, px) in luma_band.iter_mut().zip(px_band.as_chunks::<4>().0) {
+                        *dst =
+                            0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32;
+                    }
+                });
+        }
+        if is_cancelled() {
+            return None;
         }
 
         let x_start = start_col.max(1);
         let x_end = w - 1;
         let luma_ref: &[f32] = &luma;
         let inner_rows = h - 2;
-        if threads <= 1 || inner_rows < threads {
-            for y in 1..(h - 1) {
+        let inner_slice = &mut out[row_bytes..(h - 1) * row_bytes];
+        let sharp_band_rows = (inner_rows.div_ceil(threads * 4)).clamp(16, 128);
+        let run_sharp = |(band_idx, band): (usize, &mut [u8])| {
+            if is_cancelled() {
+                return;
+            }
+            let y_base = 1 + band_idx * sharp_band_rows;
+            for (local_y, row_slice) in band.chunks_exact_mut(row_bytes).enumerate() {
+                let y = y_base + local_y;
                 let row_off = y * w;
                 for x in x_start..x_end {
                     let idx = row_off + x;
-                    // 3x3 Gaussian-like kernel [1,2,1; 2,4,2; 1,2,1] / 16
                     let blur = (luma_ref[idx - w - 1]
                         + 2.0 * luma_ref[idx - w]
                         + luma_ref[idx - w + 1]
@@ -1877,52 +2095,30 @@ pub fn apply_grading_and_lut_to_bgra_copy(
                         * (1.0 / 16.0);
                     let delta = (luma_ref[idx] - blur) * amount;
                     if delta.abs() > 0.25 {
-                        let p_off = idx * 4;
-                        out[p_off] = (out[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
-                        out[p_off + 1] = (out[p_off + 1] as f32 + delta).clamp(0.0, 255.0) as u8;
-                        out[p_off + 2] = (out[p_off + 2] as f32 + delta).clamp(0.0, 255.0) as u8;
+                        let p_off = x * 4;
+                        row_slice[p_off] =
+                            (row_slice[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
+                        row_slice[p_off + 1] =
+                            (row_slice[p_off + 1] as f32 + delta).clamp(0.0, 255.0) as u8;
+                        row_slice[p_off + 2] =
+                            (row_slice[p_off + 2] as f32 + delta).clamp(0.0, 255.0) as u8;
                     }
                 }
             }
+        };
+        if threads <= 1 || inner_rows < 32 {
+            inner_slice
+                .chunks_mut(sharp_band_rows * row_bytes)
+                .enumerate()
+                .for_each(run_sharp);
         } else {
-            let band_rows = inner_rows.div_ceil(threads).max(1);
-            let inner_slice = &mut out[row_bytes..(h - 1) * row_bytes];
-            std::thread::scope(|scope| {
-                for (band_idx, band) in inner_slice.chunks_mut(band_rows * row_bytes).enumerate() {
-                    let y_base = 1 + band_idx * band_rows;
-                    scope.spawn(move || {
-                        for (local_y, row_slice) in band.chunks_exact_mut(row_bytes).enumerate() {
-                            let y = y_base + local_y;
-                            let row_off = y * w;
-                            for x in x_start..x_end {
-                                let idx = row_off + x;
-                                let blur = (luma_ref[idx - w - 1]
-                                    + 2.0 * luma_ref[idx - w]
-                                    + luma_ref[idx - w + 1]
-                                    + 2.0 * luma_ref[idx - 1]
-                                    + 4.0 * luma_ref[idx]
-                                    + 2.0 * luma_ref[idx + 1]
-                                    + luma_ref[idx + w - 1]
-                                    + 2.0 * luma_ref[idx + w]
-                                    + luma_ref[idx + w + 1])
-                                    * (1.0 / 16.0);
-                                let delta = (luma_ref[idx] - blur) * amount;
-                                if delta.abs() > 0.25 {
-                                    let p_off = x * 4;
-                                    row_slice[p_off] =
-                                        (row_slice[p_off] as f32 + delta).clamp(0.0, 255.0) as u8;
-                                    row_slice[p_off + 1] = (row_slice[p_off + 1] as f32 + delta)
-                                        .clamp(0.0, 255.0)
-                                        as u8;
-                                    row_slice[p_off + 2] = (row_slice[p_off + 2] as f32 + delta)
-                                        .clamp(0.0, 255.0)
-                                        as u8;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+            inner_slice
+                .par_chunks_mut(sharp_band_rows * row_bytes)
+                .enumerate()
+                .for_each(run_sharp);
+        }
+        if is_cancelled() {
+            return None;
         }
     }
 
@@ -1969,6 +2165,9 @@ pub fn estimate_auto_white_balance(bgra: &[u8], width: u32, height: u32) -> (i32
 
     let pixels = bgra.as_chunks::<4>().0;
     for px in pixels.iter().take(total_px).step_by(stride) {
+        if px[3] < 16 {
+            continue;
+        }
         let r = b2f[px[2] as usize] as f64;
         let g = b2f[px[1] as usize] as f64;
         let b = b2f[px[0] as usize] as f64;
@@ -2072,6 +2271,9 @@ pub fn estimate_auto_color(bgra: &[u8], width: u32, height: u32) -> ColorGrading
         .take(total_px)
         .step_by(stride)
     {
+        if px[3] < 16 {
+            continue;
+        }
         let r = b2f[px[2] as usize];
         let g = b2f[px[1] as usize];
         let b = b2f[px[0] as usize];
@@ -2171,10 +2373,22 @@ pub fn estimate_auto_color(bgra: &[u8], width: u32, height: u32) -> ColorGrading
 }
 
 /// Resolution-independent Dark-Channel Prior dehaze (`dehaze` in `-50..=50`).
-/// Computes dark channel & atmospheric light on a compact downsampled grid (<= 192px long edge)
-/// with 2-pass separable box smoothing so preview and full-resolution exports match identically
-/// without halos or slow O(N*R^2) passes.
-fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_col: usize) {
+/// Computes block-averaged dark channel & atmospheric light on a compact grid (<= 192px long edge)
+/// ignoring transparent pixels so 1600px interactive proxy and full-resolution Stage 2 match
+/// consistently without visible shifts, using persistent `rayon` workers and cancellation checks.
+fn apply_dehaze_to_bgra(
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    dehaze: i32,
+    start_col: usize,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> bool {
+    let is_cancelled =
+        || cancel.is_some_and(|(atom, expected)| atom.load(Ordering::Relaxed) != expected);
+    if is_cancelled() {
+        return false;
+    }
     let b2f = &*BYTE_TO_F32;
     let long_edge = w.max(h);
     let scale = if long_edge > 192 {
@@ -2188,30 +2402,61 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
 
     let mut dark = vec![0.0f32; g_len];
     let mut grid_rgb = vec![[0.0f32; 3]; g_len];
+    let mut opaque_indices = Vec::with_capacity(g_len);
 
+    // Block-averaged 2x2 sub-cell sampling keeps 1600px proxy & 6000px full-res consistent
+    // and filters out transparent background pixels from distorting airlight.
     for gy in 0..gh {
-        let sy = ((gy * h) / gh).min(h - 1);
-        let row_off = sy * w;
+        let y0 = (gy * h) / gh;
+        let y1 = (((gy + 1) * h) / gh).max(y0 + 1).min(h);
+        let ym = (y0 + y1 - 1) / 2;
+        let ys = [y0, ym];
         for gx in 0..gw {
-            let sx = ((gx * w) / gw).min(w - 1);
-            let p = (row_off + sx) * 4;
-            let r = b2f[out[p + 2] as usize];
-            let g = b2f[out[p + 1] as usize];
-            let b = b2f[out[p] as usize];
+            let x0 = (gx * w) / gw;
+            let x1 = (((gx + 1) * w) / gw).max(x0 + 1).min(w);
+            let xm = (x0 + x1 - 1) / 2;
+            let xs = [x0, xm];
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut cnt = 0u32;
+            for &sy in &ys {
+                let row_off = sy * w;
+                for &sx in &xs {
+                    let p = (row_off + sx) * 4;
+                    if out[p + 3] >= 16 {
+                        sr += b2f[out[p + 2] as usize];
+                        sg += b2f[out[p + 1] as usize];
+                        sb += b2f[out[p] as usize];
+                        cnt += 1;
+                    }
+                }
+            }
             let idx = gy * gw + gx;
-            dark[idx] = r.min(g).min(b);
-            grid_rgb[idx] = [r, g, b];
+            if cnt > 0 {
+                let inv = 1.0 / cnt as f32;
+                let r = sr * inv;
+                let g = sg * inv;
+                let b = sb * inv;
+                dark[idx] = r.min(g).min(b);
+                grid_rgb[idx] = [r, g, b];
+                opaque_indices.push(idx);
+            }
         }
     }
 
-    // Estimate atmospheric light A from the brightest 0.5% dark-channel cells
-    let mut indices: Vec<usize> = (0..g_len).collect();
-    let top_k = ((g_len as f32 * 0.005).ceil() as usize).clamp(1, g_len);
-    indices.select_nth_unstable_by(g_len - top_k, |&a, &b| dark[a].total_cmp(&dark[b]));
+    if opaque_indices.is_empty() {
+        return true;
+    }
+
+    // Estimate atmospheric light A from the brightest 0.5% opaque dark-channel cells
+    let o_len = opaque_indices.len();
+    let top_k = ((o_len as f32 * 0.005).ceil() as usize).clamp(1, o_len);
+    opaque_indices.select_nth_unstable_by(o_len - top_k, |&a, &b| dark[a].total_cmp(&dark[b]));
     let mut ar = 0.0f32;
     let mut ag = 0.0f32;
     let mut ab = 0.0f32;
-    for &idx in &indices[g_len - top_k..] {
+    for &idx in &opaque_indices[o_len - top_k..] {
         ar += grid_rgb[idx][0];
         ag += grid_rgb[idx][1];
         ab += grid_rgb[idx][2];
@@ -2254,13 +2499,17 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
         }
     }
 
+    let max_gx = gw.saturating_sub(1);
+    let max_gy = gh.saturating_sub(1);
+    let max_gx_f = max_gx as f32;
+    let max_gy_f = max_gy as f32;
     let sample_smooth = |u: f32, v: f32| -> f32 {
-        let fx = (u * (gw.saturating_sub(1)) as f32).clamp(0.0, (gw.saturating_sub(1)) as f32);
-        let fy = (v * (gh.saturating_sub(1)) as f32).clamp(0.0, (gh.saturating_sub(1)) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(gw - 1);
-        let y1 = (y0 + 1).min(gh - 1);
+        let fx = (u * max_gx_f).clamp(0.0, max_gx_f);
+        let fy = (v * max_gy_f).clamp(0.0, max_gy_f);
+        let x0 = (fx as usize).min(max_gx);
+        let y0 = (fy as usize).min(max_gy);
+        let x1 = (x0 + 1).min(max_gx);
+        let y1 = (y0 + 1).min(max_gy);
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
         let a00 = smooth[y0 * gw + x0];
@@ -2276,7 +2525,7 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
     let inv_h = 1.0 / (h.saturating_sub(1)).max(1) as f32;
     let row_bytes = w * 4;
     let threads = grading_thread_count(w * h);
-    let band_rows = h.div_ceil(threads).max(1);
+    let band_rows = (h.div_ceil(threads * 4)).clamp(16, 128);
     let sample_ref = &sample_smooth;
 
     let process_row = |y: usize, row_slice: &mut [u8]| {
@@ -2285,11 +2534,14 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
             let strength = (dehaze as f32 / 50.0).clamp(0.0, 1.0);
             let omega = 0.78 * strength;
             for x in start_col..w {
+                let p = x * 4;
+                if row_slice[p + 3] < 16 {
+                    continue;
+                }
                 let u = x as f32 * inv_w;
                 let d = sample_ref(u, v);
                 let t = (1.0 - omega * d).clamp(0.28, 1.0);
                 let inv_t = 1.0 / t;
-                let p = x * 4;
                 let r0 = b2f[row_slice[p + 2] as usize];
                 let g0 = b2f[row_slice[p + 1] as usize];
                 let b0 = b2f[row_slice[p] as usize];
@@ -2311,10 +2563,13 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
         } else {
             let strength = ((-dehaze) as f32 / 50.0).clamp(0.0, 1.0);
             for x in start_col..w {
+                let p = x * 4;
+                if row_slice[p + 3] < 16 {
+                    continue;
+                }
                 let u = x as f32 * inv_w;
                 let d = sample_ref(u, v);
                 let alpha = (strength * 0.45 * (0.55 + 0.45 * d)).clamp(0.0, 0.55);
-                let p = x * 4;
                 let r0 = b2f[row_slice[p + 2] as usize];
                 let g0 = b2f[row_slice[p + 1] as usize];
                 let b0 = b2f[row_slice[p] as usize];
@@ -2328,23 +2583,26 @@ fn apply_dehaze_to_bgra(out: &mut [u8], w: usize, h: usize, dehaze: i32, start_c
         }
     };
 
-    if threads <= 1 {
-        for (y, row_slice) in out.chunks_exact_mut(row_bytes).enumerate() {
-            process_row(y, row_slice);
+    let run_band = |(band_idx, band): (usize, &mut [u8])| {
+        if is_cancelled() {
+            return;
         }
+        let y_base = band_idx * band_rows;
+        for (local_y, row_slice) in band.chunks_exact_mut(row_bytes).enumerate() {
+            process_row(y_base + local_y, row_slice);
+        }
+    };
+
+    if threads <= 1 {
+        out.chunks_mut(band_rows * row_bytes)
+            .enumerate()
+            .for_each(run_band);
     } else {
-        let row_fn = &process_row;
-        std::thread::scope(|scope| {
-            for (band_idx, band) in out.chunks_mut(band_rows * row_bytes).enumerate() {
-                let y_base = band_idx * band_rows;
-                scope.spawn(move || {
-                    for (local_y, row_slice) in band.chunks_exact_mut(row_bytes).enumerate() {
-                        row_fn(y_base + local_y, row_slice);
-                    }
-                });
-            }
-        });
+        out.par_chunks_mut(band_rows * row_bytes)
+            .enumerate()
+            .for_each(run_band);
     }
+    !is_cancelled()
 }
 
 /// Click-to-neutralize white balance eyedropper (LightCraft / Lightroom style).
@@ -2777,5 +3035,42 @@ mod tests {
             .expect("multithreaded grading");
         assert_eq!(out.len(), src.len());
         assert_ne!(out, src);
+    }
+
+    #[test]
+    fn cube_parser_handles_non_ascii_and_rejects_degenerate_domains() {
+        // Non-ASCII lines starting with multi-byte UTF-8 must never panic in `strip_keyword`.
+        let non_ascii_bad = "标题 富士胶片\nLUT_3D_SIZE 2\n\
+            0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert!(Lut3D::from_cube_str(non_ascii_bad, "utf8_bad").is_err());
+
+        let utf8_cube = "# 中文注释\nTITLE \"富士胶片测试\"\nLUT_3D_SIZE 2\n\
+            0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let lut = Lut3D::from_cube_str(utf8_cube, "utf8").expect("parse utf8 cube");
+        assert_eq!(lut.size, 2);
+
+        // Degenerate or inverted DOMAIN_MIN/MAX must be rejected instead of producing NaN/Inf.
+        let bad_domain = "LUT_3D_SIZE 2\nDOMAIN_MIN 1.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n\
+            0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert!(Lut3D::from_cube_str(bad_domain, "bad_dom").is_err());
+
+        let inverted_domain = "LUT_3D_SIZE 2\nDOMAIN_MIN 0.8 0.0 0.0\nDOMAIN_MAX 0.2 1.0 1.0\n\
+            0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        assert!(Lut3D::from_cube_str(inverted_domain, "inv_dom").is_err());
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_bias_auto_wb() {
+        // 8x8 BGRA: 56 fully transparent bright-red pixels + 8 opaque neutral gray pixels.
+        let mut buf = Vec::with_capacity(64 * 4);
+        for i in 0..64 {
+            if i < 56 {
+                buf.extend_from_slice(&[0, 0, 255, 0]);
+            } else {
+                buf.extend_from_slice(&[128, 128, 128, 255]);
+            }
+        }
+        let (temp, tint) = estimate_auto_white_balance(&buf, 8, 8);
+        assert_eq!((temp, tint), (0, 0));
     }
 }

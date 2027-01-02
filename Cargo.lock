@@ -2847,6 +2847,7 @@ dependencies = [
  "parking_lot",
  "png",
  "raw-window-handle",
+ "rayon",
  "resvg",
  "serde",
  "serde_json",

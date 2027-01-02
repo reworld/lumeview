@@ -594,10 +594,10 @@ pub(super) fn render_toolbar(
                 p.accent,
                 this,
                 cx,
-                |t, _, cx| t.toggle_gallery(cx),
+                |t, w, cx| t.toggle_gallery(w, cx),
             )
             .when(!gal_enabled, |el| {
-                el.on_click(cx.listener(|t, _, _, cx| t.toggle_gallery(cx)))
+                el.on_click(cx.listener(|t, _, w, cx| t.toggle_gallery(w, cx)))
             })
         })
         .child({

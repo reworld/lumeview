@@ -58,6 +58,7 @@ enum SingleOutcome {
 }
 
 fn transfer_single(src: &Path, dest_dir: &Path, move_file: bool) -> Result<SingleOutcome> {
+    static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let file_name = src
         .file_name()
         .ok_or_else(|| anyhow!("无效文件名: {}", src.display()))?;
@@ -65,13 +66,28 @@ fn transfer_single(src: &Path, dest_dir: &Path, move_file: bool) -> Result<Singl
     if same_path_ci(src, &dest) || dest.exists() {
         return Ok(SingleOutcome::Skipped);
     }
-    if move_file {
-        if fs::rename(src, &dest).is_err() {
-            fs::copy(src, &dest)?;
-            fs::remove_file(src)?;
-        }
-    } else {
-        fs::copy(src, &dest)?;
+    if move_file && fs::rename(src, &dest).is_ok() {
+        return Ok(SingleOutcome::Done);
+    }
+    let seq = COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{seq}.lumeview.tmp",
+        file_name.to_string_lossy(),
+        std::process::id()
+    );
+    let tmp_dest = dest_dir.join(tmp_name);
+    if let Err(err) = fs::copy(src, &tmp_dest) {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp_dest, &dest) {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(err.into());
+    }
+    if move_file && let Err(err) = fs::remove_file(src) {
+        // Roll back destination if source could not be removed during cross-volume move.
+        let _ = fs::remove_file(&dest);
+        return Err(err.into());
     }
     Ok(SingleOutcome::Done)
 }
@@ -116,15 +132,17 @@ pub fn write_xmp_rating(media_path: &Path, rating: u8) -> Result<PathBuf> {
 }
 
 fn update_xmp_rating_text(content: &str, rating: u8) -> String {
-    // 1. Replace attribute form: xmp:Rating="N"
-    if let Some(pos) = content.find("xmp:Rating=\"") {
-        let val_start = pos + "xmp:Rating=\"".len();
-        if let Some(rel_end) = content[val_start..].find('"') {
-            let mut out = String::with_capacity(content.len() + 4);
-            out.push_str(&content[..val_start]);
-            out.push_str(&rating.to_string());
-            out.push_str(&content[val_start + rel_end..]);
-            return out;
+    // 1. Replace attribute form: xmp:Rating="N" or xmp:Rating='N'
+    for (prefix, quote) in [("xmp:Rating=\"", '"'), ("xmp:Rating='", '\'')] {
+        if let Some(pos) = content.find(prefix) {
+            let val_start = pos + prefix.len();
+            if let Some(rel_end) = content[val_start..].find(quote) {
+                let mut out = String::with_capacity(content.len() + 4);
+                out.push_str(&content[..val_start]);
+                out.push_str(&rating.to_string());
+                out.push_str(&content[val_start + rel_end..]);
+                return out;
+            }
         }
     }
     // 2. Replace element form: <xmp:Rating>N</xmp:Rating>

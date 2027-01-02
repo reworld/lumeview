@@ -601,11 +601,7 @@ fn parse_sar(raw: Option<&str>) -> Option<f64> {
 
 fn parse_duration_secs(raw: Option<&str>) -> Option<Duration> {
     let secs: f64 = raw?.trim().parse().ok()?;
-    if secs.is_finite() && secs >= 0.0 {
-        Some(Duration::from_secs_f64(secs))
-    } else {
-        None
-    }
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 /// Parses JSON output from `ffprobe -v quiet -print_format json -show_format -show_streams`.

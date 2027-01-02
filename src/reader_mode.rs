@@ -53,6 +53,10 @@ impl ReadingMode {
         }
     }
 
+    pub fn is_vertical_flow(self) -> bool {
+        matches!(self, Self::VerticalFlow | Self::WebtoonSeamless)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Single => crate::i18n::tr("单页浏览", "Single Page"),
@@ -91,9 +95,9 @@ impl ReadingDirection {
 
 /// Computes the 0-based page indices to show together for `current_index` in `DoublePage` mode.
 ///
-/// Honors `cover_single` (page 0 stands alone so spreads pair as `1+2, 3+4...`) and
-/// `wide_solo` (images where `is_wide(idx)` is true stand alone and never get squished beside
-/// another page).
+/// Partitions pages greedily from page `0` so parity shifts cleanly after every wide page,
+/// guaranteeing zero duplicate pages and strict forward/backward navigation symmetry while
+/// honoring `cover_single` and `wide_solo`.
 pub fn compute_spread_indices(
     current_index: usize,
     total_pages: usize,
@@ -108,34 +112,42 @@ pub fn compute_spread_indices(
     if total_pages == 1 {
         return vec![0];
     }
-    if cover_single && idx == 0 {
-        return vec![0];
-    }
-    if wide_solo && is_wide(idx) {
-        return vec![idx];
-    }
-
-    let pair_start = if cover_single {
-        if idx % 2 == 1 { idx } else { idx - 1 }
-    } else {
-        (idx / 2) * 2
-    };
-
-    if wide_solo && is_wide(pair_start) {
-        // The left anchor of this natural pair is a wide spread, so `idx` (pair_start + 1)
-        // starts its own pairing with the following page if available and not wide.
-        if idx + 1 < total_pages && !is_wide(idx + 1) {
-            return vec![idx, idx + 1];
+    if !wide_solo {
+        if cover_single && idx == 0 {
+            return vec![0];
         }
-        return vec![idx];
+        let pair_start = if cover_single {
+            if idx % 2 == 1 { idx } else { idx - 1 }
+        } else {
+            (idx / 2) * 2
+        };
+        if pair_start + 1 < total_pages {
+            return vec![pair_start, pair_start + 1];
+        }
+        return vec![pair_start];
     }
 
-    let pair_second = pair_start + 1;
-    if pair_second < total_pages && !(wide_solo && is_wide(pair_second)) {
-        vec![pair_start, pair_second]
-    } else {
-        vec![pair_start]
+    let mut pos = 0usize;
+    while pos < total_pages {
+        let solo = (cover_single && pos == 0) || is_wide(pos);
+        if solo {
+            if idx == pos {
+                return vec![pos];
+            }
+            pos += 1;
+        } else if pos + 1 < total_pages && !is_wide(pos + 1) {
+            if idx <= pos + 1 {
+                return vec![pos, pos + 1];
+            }
+            pos += 2;
+        } else {
+            if idx == pos {
+                return vec![pos];
+            }
+            pos += 1;
+        }
     }
+    vec![idx]
 }
 
 /// Computes the target page index when stepping forward (`delta > 0`) or backward (`delta < 0`)
@@ -263,6 +275,33 @@ mod tests {
         assert_eq!(
             compute_next_spread_index(1, -1, 6, true, true, false, no_wide),
             0
+        );
+    }
+
+    #[test]
+    fn spread_pairing_after_wide_page_has_no_duplicates_and_is_symmetric() {
+        let wide1 = |i: usize| i == 1;
+        assert_eq!(compute_spread_indices(0, 6, true, true, wide1), vec![0]);
+        assert_eq!(compute_spread_indices(1, 6, true, true, wide1), vec![1]);
+        assert_eq!(compute_spread_indices(2, 6, true, true, wide1), vec![2, 3]);
+        assert_eq!(compute_spread_indices(4, 6, true, true, wide1), vec![4, 5]);
+        assert_eq!(
+            compute_next_spread_index(2, 1, 6, true, true, false, wide1),
+            4
+        );
+        assert_eq!(
+            compute_next_spread_index(4, -1, 6, true, true, false, wide1),
+            2
+        );
+
+        let wide14 = |i: usize| i == 1 || i == 4;
+        assert_eq!(
+            compute_next_spread_index(2, 1, 6, true, true, false, wide14),
+            4
+        );
+        assert_eq!(
+            compute_next_spread_index(4, -1, 6, true, true, false, wide14),
+            2
         );
     }
 

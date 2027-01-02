@@ -1210,14 +1210,8 @@ pub(super) fn render_empty_state(
     cx: &mut Context<LumeView>,
 ) -> impl IntoElement {
     let app_icon = this.app_icon.clone();
-    let recent_dirs: Vec<std::path::PathBuf> = this
-        .config
-        .recent_dirs
-        .iter()
-        .map(std::path::PathBuf::from)
-        .filter(|d| d.is_dir())
-        .take(4)
-        .collect();
+    let recent_dirs: Vec<std::path::PathBuf> =
+        this.valid_recent_dirs.iter().take(4).cloned().collect();
     let format_badges = [
         tr("RAW 相机", "Camera RAW"),
         "HEIC / AVIF",
@@ -1466,6 +1460,7 @@ fn is_missing_video_engine_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     msg.contains("未找到视频引擎")
         || msg.contains("需要 libmpv 组件")
+        || lower.contains("no video engine found")
         || lower.contains("video engine not found")
         || lower.contains("requires libmpv")
 }
@@ -1488,10 +1483,13 @@ mod tests {
         assert!(!is_missing_video_engine_error("ffmpeg decode error: EOF"));
 
         assert!(is_missing_video_engine_error(
+            crate::video::missing_video_tools_message()
+        ));
+        assert!(is_missing_video_engine_error(
             "未找到视频引擎（libmpv 或 ffmpeg / ffprobe）。"
         ));
         assert!(is_missing_video_engine_error(
-            "Video engine not found (libmpv or ffmpeg / ffprobe)."
+            "No video engine found (libmpv or ffmpeg / ffprobe)."
         ));
         assert!(is_missing_video_engine_error(
             "播放在线视频需要 libmpv 组件。请点击下方「一键安装 libmpv」"

@@ -52,10 +52,15 @@ pub(super) fn render_settings_overlay(
         .as_ref()
         .zip(this.ffmpeg_release.as_ref())
         .is_some_and(|(m, r)| m.tag != r.tag_name || m.asset_name != r.asset_name);
+    let ytdlp_has_update = cs
+        .ytdlp_managed
+        .as_ref()
+        .zip(this.ytdlp_release.as_ref())
+        .is_some_and(|(m, r)| m.tag != r.tag_name || m.asset_name != r.asset_name);
 
     // Actionable-only nav dots: silent when configured & up-to-date; amber when unconfigured;
     // accent blue when a newer update is detected.
-    let video_dot: Option<Rgba> = if mpv_has_update || ff_has_update {
+    let video_dot: Option<Rgba> = if mpv_has_update || ff_has_update || ytdlp_has_update {
         Some(p.accent)
     } else if this.startup_tools_probed && (!mpv_ok || !ff_ok) {
         Some(p.warning)

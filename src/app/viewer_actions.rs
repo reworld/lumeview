@@ -95,6 +95,10 @@ impl LumeView {
         if let Some((_, w, h)) = self.cache.peek_render_dims(&entry.path) {
             return crate::reader_mode::is_wide_aspect(w, h);
         }
+        if let Some(&aspect_h_over_w) = self.reader_aspect_cache.get(&entry.path) {
+            return aspect_h_over_w > 0.0
+                && (1.0 / aspect_h_over_w) > crate::reader_mode::WIDE_SPREAD_ASPECT_THRESHOLD;
+        }
         false
     }
 
@@ -115,17 +119,32 @@ impl LumeView {
     }
 
     pub fn reader_prefetch_active(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.reader_prefetch_internal(window, cx, true);
+    }
+
+    /// Soft scroll-window prefetch used during live scrolling: keeps in-flight neighbor decodes
+    /// intact (no `clear_all_pending_full()` / no `cx.notify()` inside `render()`).
+    pub fn reader_prefetch_flow_soft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader_prefetch_internal(Some(window), cx, false);
+    }
+
+    fn reader_prefetch_internal(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        hard_reset: bool,
+    ) {
         let len = self.entries.len();
         if len == 0 {
             return;
         }
-        let cur = self.current_index.unwrap_or(0);
+        let cur = self.current_index.unwrap_or(0).min(len - 1);
         // Screen-aware decode cap avoids decoding multi-gigapixel 8K textures when viewing at
         // screen scale (4x-6x faster CPU decode and 8x-16x lower RAM/VRAM pressure).
         let screen_dim = ((self.recommended_screen_decode_dim() as f32)
-            * self.reader_zoom.clamp(1.0, 2.0))
+            * self.reader_zoom.clamp(1.0, 2.5))
         .round()
-        .clamp(1200.0, 3200.0) as u32;
+        .clamp(1400.0, 4096.0) as u32;
 
         match self.config.reading_mode {
             crate::reader_mode::ReadingMode::Single => {}
@@ -133,26 +152,63 @@ impl LumeView {
                 let cache_gen = self.cache.bump_generation();
                 self.cache.clear_all_pending_full();
                 let spread = self.reader_current_spread();
-                if let Some(&first_idx) = spread.first()
-                    && let Some(first_ent) = self.entries.get(first_idx)
+                // Always prioritize `cur` (not `spread.first()` which RTL swaps) as express target.
+                if let Some(cur_ent) = self.entries.get(cur)
+                    && !cur_ent.is_video()
                 {
-                    self.cache.set_active_target(Some(&first_ent.path));
+                    self.cache.set_active_target(Some(&cur_ent.path));
                 }
-                for (slot, &idx) in spread.iter().enumerate() {
-                    if let Some(entry) = self.entries.get(idx)
-                        && entry.kind() != crate::folder::MediaKind::Video
-                    {
-                        let prio = if slot == 0 { 0 } else { 1 };
-                        self.cache
-                            .request_full_with_dim(&entry.path, prio, cache_gen, screen_dim);
+                for &idx in &spread {
+                    if let Some(entry) = self.entries.get(idx) {
+                        if entry.is_video() {
+                            if self.cache.get_thumb(&entry.path).is_none() {
+                                self.cache.request_thumb_async_only(&entry.path);
+                            }
+                        } else {
+                            let prio = if idx == cur { 0 } else { 1 };
+                            self.cache.request_full_with_dim(
+                                &entry.path,
+                                prio,
+                                cache_gen,
+                                screen_dim,
+                            );
+                        }
                     }
                 }
-                // Prefetch only immediate next/prev spread at screen cap to avoid saturating workers.
-                for offset in [1isize, 2, -1] {
-                    let target = cur as isize + offset;
-                    if target >= 0 && (target as usize) < len {
-                        let entry = &self.entries[target as usize];
-                        if entry.kind() != crate::folder::MediaKind::Video {
+                // Prefetch both pages of immediate next & previous spreads symmetrically.
+                let next_anchor = crate::reader_mode::compute_next_spread_index(
+                    cur,
+                    1,
+                    len,
+                    self.config.reader_cover_single,
+                    self.config.reader_wide_solo,
+                    self.config.wrap_around,
+                    |i| self.reader_entry_is_wide(i),
+                );
+                let prev_anchor = crate::reader_mode::compute_next_spread_index(
+                    cur,
+                    -1,
+                    len,
+                    self.config.reader_cover_single,
+                    self.config.reader_wide_solo,
+                    self.config.wrap_around,
+                    |i| self.reader_entry_is_wide(i),
+                );
+                for anchor in [next_anchor, prev_anchor] {
+                    let neighbor = crate::reader_mode::compute_spread_indices(
+                        anchor,
+                        len,
+                        self.config.reader_cover_single,
+                        self.config.reader_wide_solo,
+                        |i| self.reader_entry_is_wide(i),
+                    );
+                    for idx in neighbor {
+                        if spread.contains(&idx) {
+                            continue;
+                        }
+                        if let Some(entry) = self.entries.get(idx)
+                            && !entry.is_video()
+                        {
                             self.cache
                                 .request_full_with_dim(&entry.path, 2, cache_gen, screen_dim);
                         }
@@ -161,32 +217,46 @@ impl LumeView {
             }
             crate::reader_mode::ReadingMode::VerticalFlow
             | crate::reader_mode::ReadingMode::WebtoonSeamless => {
-                // Prune superseded scroll-past tasks and keep ONLY `cur` at priority 0 so we
-                // never flood all 4 decode workers simultaneously (which causes 3-4x CPU/SSD
-                // contention and slows decode_ms to 600ms+).
-                let cache_gen = self.cache.bump_generation();
-                self.cache.clear_all_pending_full();
-                if let Some(cur_ent) = self.entries.get(cur) {
+                let cache_gen = if hard_reset {
+                    let g = self.cache.bump_generation();
+                    self.cache.clear_all_pending_full();
+                    g
+                } else {
+                    self.cache.current_generation()
+                };
+                if let Some(cur_ent) = self.entries.get(cur)
+                    && !cur_ent.is_video()
+                {
                     self.cache.set_active_target(Some(&cur_ent.path));
                 }
-                // Request crisp screen-capped full-res for EVERY page in the virtualized live
-                // window (cur-2..cur+6) in distance order so no visible or upcoming page stays blurry.
-                let flow_dim = screen_dim.clamp(1400, 3200);
-                let start = cur.saturating_sub(2);
+                // Match live mounted window `[cur-3, cur+6)` exactly.
+                let start = cur.saturating_sub(3);
                 let end = (cur + 6).min(len);
                 for idx in start..end {
                     let entry = &self.entries[idx];
-                    if entry.kind() != crate::folder::MediaKind::Video {
-                        let prio = if idx == cur {
-                            0
-                        } else if idx > cur {
-                            (idx - cur).min(6) as u8
-                        } else {
-                            (6 + (cur - idx)).min(9) as u8
-                        };
-                        self.cache
-                            .request_full_with_dim(&entry.path, prio, cache_gen, flow_dim);
+                    if entry.is_video() {
+                        if self.cache.get_thumb(&entry.path).is_none() {
+                            self.cache.request_thumb_async_only(&entry.path);
+                        }
+                        continue;
                     }
+                    // For tall webtoon strips (aspect h/w > 2.2), allow up to MAX_DISPLAY_DIM (8192)
+                    // on the vertical long edge so narrow horizontal width isn't crushed into blur.
+                    let aspect = self.reader_entry_aspect(idx);
+                    let target_dim = if aspect > 2.2 {
+                        MAX_DISPLAY_DIM
+                    } else {
+                        screen_dim.clamp(1600, 4096)
+                    };
+                    let prio = if idx == cur {
+                        0
+                    } else if idx > cur {
+                        (idx - cur).min(6) as u8
+                    } else {
+                        (6 + (cur - idx)).min(9) as u8
+                    };
+                    self.cache
+                        .request_full_with_dim(&entry.path, prio, cache_gen, target_dim);
                 }
             }
             crate::reader_mode::ReadingMode::GridOverview => {
@@ -203,6 +273,27 @@ impl LumeView {
         if let Some(w) = window {
             self.ensure_poll_loop(w, cx);
         }
+        if hard_reset {
+            cx.notify();
+        }
+    }
+
+    /// Paginates `GridOverview` without launching video playback or wasting a full-res 4K decode.
+    pub fn reader_grid_jump(
+        &mut self,
+        target_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let clamped = target_idx.min(self.entries.len() - 1);
+        self.current_index = Some(clamped);
+        self.reader_grid_scroll
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        self.reader_prefetch_active(Some(window), cx);
+        self.update_window_title(window);
         cx.notify();
     }
 
@@ -222,12 +313,11 @@ impl LumeView {
         self.config.save();
         self.show_reader_menu = false;
         if mode != crate::reader_mode::ReadingMode::Single {
-            // Suspend single-image pro overlays (eyedropper / diagnostic pixel pass) in gallery modes.
+            // Suspend single-image pro overlays, stale active image & background animation loop
+            // so multi-mode scrolling never pins 50fps timers or exports wrong-page pixels on Ctrl+S.
             self.color_picker_active = false;
-            self.sampled_color = None;
-            if let Some((old, _, _)) = self.diag_override.take() {
-                cx.drop_image(old, Some(window));
-            }
+            self.clear_active_image(window, cx);
+            self.clear_active_video(window, cx);
             if matches!(
                 mode,
                 crate::reader_mode::ReadingMode::VerticalFlow
@@ -235,6 +325,9 @@ impl LumeView {
             ) {
                 let cur = self.current_index.unwrap_or(0);
                 self.reader_scroll_to_index(cur);
+            } else if mode == crate::reader_mode::ReadingMode::GridOverview {
+                self.reader_grid_scroll
+                    .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
             }
             self.reader_prefetch_active(Some(window), cx);
         } else {
@@ -342,14 +435,38 @@ impl LumeView {
             return;
         }
         let cur = self.current_index.unwrap_or(0).min(len - 1);
-        let start = cur.saturating_sub(4);
-        let end = (cur + 8).min(len);
+        let is_flow = matches!(
+            self.config.reading_mode,
+            crate::reader_mode::ReadingMode::VerticalFlow
+                | crate::reader_mode::ReadingMode::WebtoonSeamless
+        );
+        let col_w = self.reader_flow_col_w(self.reader_last_canvas_w.max(320.0));
+        let mut delta_above = 0.0f32;
+        let start = cur.saturating_sub(8);
+        let end = (cur + 12).min(len);
         for idx in start..end {
             let path = &self.entries[idx].path;
-            if let Some((_, w, h)) = self.cache.peek_render_dims(path) {
-                let aspect = (h as f32 / w.max(1) as f32).clamp(0.2, 16.0);
-                self.reader_aspect_cache.insert(path.clone(), aspect);
+            let dims = self.cache.peek_render_dims(path).map(|(_, w, h)| (w, h));
+            if let Some((w, h)) = dims {
+                let new_aspect = (h as f32 / w.max(1) as f32).clamp(0.2, 16.0);
+                let old_aspect = self.reader_aspect_cache.get(path).copied().unwrap_or(1.35);
+                if (new_aspect - old_aspect).abs() > 1e-3 {
+                    if is_flow && idx < cur {
+                        let old_h = (col_w * old_aspect).round().max(40.0);
+                        let new_h = (col_w * new_aspect).round().max(40.0);
+                        delta_above += new_h - old_h;
+                    }
+                    self.reader_aspect_cache.insert(path.clone(), new_aspect);
+                }
             }
+        }
+        // Compensate scroll offset when an item above `cur` finishes async decoding so the
+        // anchored viewport page does not jump downward/upward mid-read.
+        if is_flow && delta_above.abs() >= 1.0 {
+            let cur_y = (-f32::from(self.reader_flow_scroll.offset().y)).max(0.0);
+            let next_y = (cur_y + delta_above).max(0.0);
+            self.reader_flow_scroll
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(-next_y)));
         }
     }
 
@@ -418,8 +535,25 @@ impl LumeView {
 
         if self.current_index != Some(vis_idx) {
             self.current_index = Some(vis_idx);
+            self.active_image = None;
+            self.active_image_path = None;
             self.reader_record_window_aspects();
-            self.reader_prefetch_active(Some(window), cx);
+            self.reader_prefetch_flow_soft(window, cx);
+        }
+    }
+
+    pub fn reader_sync_focus_from_render(
+        &mut self,
+        vis_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_index != Some(vis_idx) && vis_idx < self.entries.len() {
+            self.current_index = Some(vis_idx);
+            self.active_image = None;
+            self.active_image_path = None;
+            self.reader_record_window_aspects();
+            self.reader_prefetch_flow_soft(window, cx);
         }
     }
 
@@ -482,7 +616,7 @@ impl LumeView {
         cx.notify();
     }
 
-    pub fn toggle_reader_cover_single(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_reader_cover_single(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_reader_multi_mode()
             && self.config.reading_mode != crate::reader_mode::ReadingMode::DoublePage
         {
@@ -497,7 +631,7 @@ impl LumeView {
         }
         self.config.reader_cover_single = !self.config.reader_cover_single;
         self.config.save();
-        self.reader_prefetch_active(None, cx);
+        self.reader_prefetch_active(Some(window), cx);
         self.show_toast(
             if self.config.reader_cover_single {
                 tr("双页封面单页对齐: 开启", "Single cover page: On")
@@ -509,10 +643,10 @@ impl LumeView {
         cx.notify();
     }
 
-    pub fn toggle_reader_wide_solo(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_reader_wide_solo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config.reader_wide_solo = !self.config.reader_wide_solo;
         self.config.save();
-        self.reader_prefetch_active(None, cx);
+        self.reader_prefetch_active(Some(window), cx);
         self.show_toast(
             if self.config.reader_wide_solo {
                 tr("横向跨页宽图自动独占: 开启", "Wide spreads solo: On")
@@ -568,6 +702,7 @@ impl LumeView {
         if let Some((old_ov, _, _)) = self.transformed_override.take() {
             cx.drop_image(old_ov, Some(window));
         }
+        self.grading_proxy_cache = None;
         if !self.transform.is_identity() {
             let (new_img, w, h) = apply_view_transform(&base, self.transform);
             self.transformed_override = Some((new_img, w, h));
@@ -620,15 +755,35 @@ impl LumeView {
             .map(|p| p.to_string_lossy().into_owned())
     }
 
-    pub fn rebuild_diag_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Atomically bumps `diag_gen` (cancelling any in-flight Stage-2 full-res grading job).
+    pub(super) fn bump_diag_gen(&mut self) -> u64 {
         self.diag_gen = self.diag_gen.wrapping_add(1);
-        let diag_gen = self.diag_gen;
+        self.diag_gen_atomic
+            .store(self.diag_gen, std::sync::atomic::Ordering::Release);
+        self.diag_gen
+    }
+
+    /// Cancels in-flight grading jobs, drops GPU `diag_override`, clears proxy cache & WB picker.
+    pub(super) fn clear_grading_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bump_diag_gen();
+        self.stage2_grading_pending = false;
+        self.grading_proxy_cache = None;
+        self.active_grading_slider = None;
+        self.wb_picker_active = false;
+        if let Some((old, _, _)) = self.diag_override.take() {
+            cx.drop_image(old, Some(window));
+        }
+    }
+
+    pub fn rebuild_diag_override(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let diag_gen = self.bump_diag_gen();
 
         let grade_or_lut_active = self.is_grading_or_lut_active();
         if !self.is_single_pro_mode()
             || (!self.diag.is_any() && !grade_or_lut_active)
             || self.is_active_video()
         {
+            self.stage2_grading_pending = false;
             if let Some((old, _, _)) = self.diag_override.take() {
                 cx.drop_image(old, Some(window));
             }
@@ -639,6 +794,7 @@ impl LumeView {
         } else if let Some(d) = &self.active_image {
             (d.render_image.clone(), d.width, d.height)
         } else {
+            self.stage2_grading_pending = false;
             if let Some((old, _, _)) = self.diag_override.take() {
                 cx.drop_image(old, Some(window));
             }
@@ -656,7 +812,7 @@ impl LumeView {
         let diag = self.diag;
 
         let render_grade_buf = |buf: &[u8], bw: u32, bh: u32| -> Option<Arc<RenderImage>> {
-            let lut_buf = if grade_or_lut_active {
+            let mut lut_buf = if grade_or_lut_active {
                 crate::lut::apply_grading_and_lut_to_bgra_copy(
                     buf,
                     bw,
@@ -670,8 +826,15 @@ impl LumeView {
                 None
             };
             if diag.is_any() {
-                let input = lut_buf.as_deref().unwrap_or(buf);
-                crate::color::render_diagnostic_frame(input, bw, bh, diag)
+                if let Some(ref mut owned) = lut_buf {
+                    crate::color::apply_diagnostic_in_place(owned, bw, bh, diag);
+                    let img = image::RgbaImage::from_raw(bw, bh, lut_buf.take()?)?;
+                    Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                        image::Frame::new(img)
+                    ])))
+                } else {
+                    crate::color::render_diagnostic_frame(buf, bw, bh, diag)
+                }
             } else if let Some(out) = lut_buf
                 && let Some(img) = image::RgbaImage::from_raw(bw, bh, out)
             {
@@ -684,16 +847,16 @@ impl LumeView {
         };
 
         if w.max(h) > INTERACTIVE_PROXY_MAX_EDGE {
-            // Stage 1: instant (<4ms) interactive preview using cached <=1600px proxy
-            let src_ptr = Arc::as_ptr(&src_img) as usize;
+            // Stage 1: instant (<4ms) interactive preview using cached <=1600px proxy keyed by GPUI ImageId
+            let src_id = src_img.id;
             let need_rebuild_proxy = !matches!(
                 self.grading_proxy_cache,
-                Some((ptr, _, _, _)) if ptr == src_ptr
+                Some((id, _, _, _)) if id == src_id
             );
             if need_rebuild_proxy {
                 self.grading_proxy_cache =
                     crate::lut::downsample_bgra_fast(bytes, w, h, INTERACTIVE_PROXY_MAX_EDGE)
-                        .map(|(pw, ph, pbytes)| (src_ptr, pw, ph, Arc::new(pbytes)));
+                        .map(|(pw, ph, pbytes)| (src_id, pw, ph, Arc::new(pbytes)));
             }
             if let Some((_, pw, ph, pbytes)) = &self.grading_proxy_cache
                 && let Some(ov) = render_grade_buf(pbytes.as_slice(), *pw, *ph)
@@ -702,67 +865,14 @@ impl LumeView {
                 cx.drop_image(old, Some(window));
             }
 
-            // Stage 2: debounced async full-resolution refinement on background threads
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(160))
-                    .await;
-                let still_current = this
-                    .read_with(cx, |this, _| this.diag_gen == diag_gen)
-                    .unwrap_or(false);
-                if !still_current {
-                    return;
-                }
-                let full_ov = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let full_bytes = src_img.as_bytes(0)?;
-                        let lut_buf = if grade_or_lut_active {
-                            crate::lut::apply_grading_and_lut_to_bgra_copy(
-                                full_bytes,
-                                w,
-                                h,
-                                &grading,
-                                active_lut.as_deref(),
-                                lut_strength,
-                                split,
-                            )
-                        } else {
-                            None
-                        };
-                        if diag.is_any() {
-                            let input = lut_buf.as_deref().unwrap_or(full_bytes);
-                            crate::color::render_diagnostic_frame(input, w, h, diag)
-                        } else if let Some(out) = lut_buf
-                            && let Some(img) = image::RgbaImage::from_raw(w, h, out)
-                        {
-                            Some(Arc::new(RenderImage::new(smallvec::smallvec![
-                                image::Frame::new(img)
-                            ])))
-                        } else {
-                            None
-                        }
-                    })
-                    .await;
-
-                if let Some(ov) = full_ov {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this.diag_gen != diag_gen {
-                            cx.drop_image(ov, Some(window));
-                            return;
-                        }
-                        if let Some((old, _, _)) = this.diag_override.replace((ov, w, h)) {
-                            cx.drop_image(old, Some(window));
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+            // Stage 2: single-flight, debounced, cancellable async full-resolution refinement
+            self.stage2_grading_pending = true;
+            self.schedule_stage2_full_res_grading(diag_gen, window, cx);
             return;
         }
 
         // Small/medium images (<=1600px): grade directly at full resolution
+        self.stage2_grading_pending = false;
         if let Some(ov) = render_grade_buf(bytes, w, h) {
             if let Some((old, _, _)) = self.diag_override.replace((ov, w, h)) {
                 cx.drop_image(old, Some(window));
@@ -770,6 +880,144 @@ impl LumeView {
         } else if let Some((old, _, _)) = self.diag_override.take() {
             cx.drop_image(old, Some(window));
         }
+    }
+
+    fn schedule_stage2_full_res_grading(
+        &mut self,
+        diag_gen: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stage2_grading_in_flight {
+            // An earlier Stage-2 job is already aborting on `diag_gen_atomic`; it will re-trigger on exit.
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+
+            // Atomically claim the single-flight slot and snapshot current state
+            let snapshot = this
+                .update(cx, |this, _| {
+                    if this.diag_gen != diag_gen
+                        || !this.stage2_grading_pending
+                        || this.stage2_grading_in_flight
+                    {
+                        return None;
+                    }
+                    let grade_or_lut_active = this.is_grading_or_lut_active();
+                    if !this.is_single_pro_mode()
+                        || (!this.diag.is_any() && !grade_or_lut_active)
+                        || this.is_active_video()
+                    {
+                        this.stage2_grading_pending = false;
+                        return None;
+                    }
+                    let (src_img, w, h) = if let Some((ov, w, h)) = &this.transformed_override {
+                        (ov.clone(), *w, *h)
+                    } else if let Some(d) = &this.active_image {
+                        (d.render_image.clone(), d.width, d.height)
+                    } else {
+                        this.stage2_grading_pending = false;
+                        return None;
+                    };
+                    this.stage2_grading_in_flight = true;
+                    this.stage2_grading_pending = false;
+                    Some((
+                        src_img,
+                        w,
+                        h,
+                        grade_or_lut_active,
+                        this.color_grading,
+                        this.active_lut.clone(),
+                        this.lut_strength,
+                        this.lut_split_compare.then_some(0.5),
+                        this.diag,
+                        Arc::clone(&this.diag_gen_atomic),
+                    ))
+                })
+                .ok()
+                .flatten();
+
+            let Some((
+                src_img,
+                w,
+                h,
+                grade_or_lut_active,
+                grading,
+                active_lut,
+                lut_strength,
+                split,
+                diag,
+                gen_atom,
+            )) = snapshot
+            else {
+                return;
+            };
+
+            let full_ov = cx
+                .background_executor()
+                .spawn(async move {
+                    let full_bytes = src_img.as_bytes(0)?;
+                    let mut lut_buf = if grade_or_lut_active {
+                        crate::lut::apply_grading_and_lut_to_bgra_copy_cancellable(
+                            full_bytes,
+                            w,
+                            h,
+                            &grading,
+                            active_lut.as_deref(),
+                            lut_strength,
+                            split,
+                            Some((&gen_atom, diag_gen)),
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+                    if gen_atom.load(std::sync::atomic::Ordering::Relaxed) != diag_gen {
+                        return None;
+                    }
+                    if diag.is_any() {
+                        if grade_or_lut_active {
+                            crate::color::apply_diagnostic_in_place(&mut lut_buf, w, h, diag);
+                            let img = image::RgbaImage::from_raw(w, h, lut_buf)?;
+                            Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                                image::Frame::new(img)
+                            ])))
+                        } else {
+                            crate::color::render_diagnostic_frame(full_bytes, w, h, diag)
+                        }
+                    } else if grade_or_lut_active
+                        && let Some(img) = image::RgbaImage::from_raw(w, h, lut_buf)
+                    {
+                        Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                            image::Frame::new(img)
+                        ])))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.stage2_grading_in_flight = false;
+                if let Some(ov) = full_ov {
+                    if this.diag_gen != diag_gen {
+                        cx.drop_image(ov, Some(window));
+                    } else {
+                        if let Some((old, _, _)) = this.diag_override.replace((ov, w, h)) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        cx.notify();
+                    }
+                }
+                if this.stage2_grading_pending {
+                    let latest_gen = this.diag_gen;
+                    this.schedule_stage2_full_res_grading(latest_gen, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn sync_active_video_lut(&mut self, cx: &mut Context<Self>) {
@@ -1008,7 +1256,11 @@ impl LumeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev = self.color_grading;
         f(&mut self.color_grading);
+        if self.color_grading == prev {
+            return;
+        }
         if !self.color_grading.is_identity() {
             self.lut_enabled = true;
         } else if self.active_lut.is_none() {
@@ -1016,6 +1268,58 @@ impl LumeView {
         }
         self.rebuild_diag_override(window, cx);
         cx.notify();
+    }
+
+    /// Applies a `[0.0, 1.0]` slider track ratio to the captured grading slider.
+    pub fn apply_grading_slider_ratio(
+        &mut self,
+        kind: GradingSliderKind,
+        ratio: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let r = ratio.clamp(0.0, 1.0);
+        let bipolar = r * 2.0 - 1.0;
+        self.update_grading(
+            |g| match kind {
+                GradingSliderKind::Exposure => {
+                    g.exposure = ((bipolar * 2.0).clamp(-2.0, 2.0) * 10.0).round() / 10.0;
+                }
+                GradingSliderKind::Contrast => {
+                    g.contrast = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Highlights => {
+                    g.highlights = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Shadows => {
+                    g.shadows = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Dehaze => {
+                    g.dehaze = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Temperature => {
+                    g.temperature = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Tint => {
+                    g.tint = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Vibrance => {
+                    g.vibrance = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Saturation => {
+                    g.saturation = (bipolar * 50.0).round().clamp(-50.0, 50.0) as i32;
+                }
+                GradingSliderKind::Sharpness => {
+                    g.sharpness = (r * 100.0).round().clamp(0.0, 100.0) as i32;
+                }
+                GradingSliderKind::Curve(idx) if idx < 5 => {
+                    g.curve[idx] = (bipolar * 30.0).round().clamp(-30.0, 30.0) as i32;
+                }
+                GradingSliderKind::Curve(_) => {}
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn reset_grading_basic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1311,9 +1615,6 @@ impl LumeView {
     /// Toggles a camera RAW file between fast camera-embedded JPEG preview and true sensor RAW
     /// demosaicing (`flashraw`), stripping camera-baked looks before LUT grading & export.
     pub fn toggle_raw_sensor_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.raw_sensor_decoding {
-            return;
-        }
         let Some(entry) = self.current_entry() else {
             return;
         };
@@ -1321,12 +1622,46 @@ impl LumeView {
             return;
         }
         let path = entry.path.clone();
+        if self.raw_sensor_decoding_path.as_deref() == Some(path.as_path()) {
+            return;
+        }
         let currently_preview = self
             .active_image
             .as_ref()
             .is_none_or(|d| d.meta.raw_is_preview);
 
-        self.raw_sensor_decoding = true;
+        // Switching back to camera preview can immediately reuse the cached preview when present.
+        if !currently_preview
+            && let Some(cached) = self.cache.get(&path)
+            && cached.meta.raw_is_preview
+        {
+            if let Some(old) = self.active_image.take()
+                && self.active_image_true_raw_user
+            {
+                cx.drop_image(old.render_image, Some(window));
+            }
+            if let Some((old_ov, _, _)) = self.transformed_override.take() {
+                cx.drop_image(old_ov, Some(window));
+            }
+            self.grading_proxy_cache = None;
+            self.active_image_true_raw_user = false;
+            self.active_image_path = Some(path);
+            if !self.transform.is_identity() {
+                let (ov, tw, th) = apply_view_transform(&cached, self.transform);
+                self.transformed_override = Some((ov, tw, th));
+            }
+            self.active_image = Some(cached);
+            self.active_quality_note = None;
+            self.rebuild_diag_override(window, cx);
+            self.show_toast(
+                tr("已切回机内预览", "Switched back to camera-embedded preview"),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        self.raw_sensor_decoding_path = Some(path.clone());
         self.show_toast(
             if currently_preview {
                 tr(
@@ -1357,28 +1692,42 @@ impl LumeView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.raw_sensor_decoding = false;
                 match decoded {
                     Ok((done_path, img)) => {
+                        if this.raw_sensor_decoding_path.as_deref() == Some(done_path.as_path()) {
+                            this.raw_sensor_decoding_path = None;
+                        }
                         let still_same = this
                             .current_entry()
                             .is_some_and(|e| e.path == done_path);
                         if !still_same {
+                            cx.drop_image(img.render_image, Some(window));
                             cx.notify();
                             return;
                         }
-                        if let Some(old) = this.active_image.take() {
+                        // Prevent a still-running Stage-1 preview decode from overwriting True RAW.
+                        this.loading_active = false;
+                        this.loading_badge_visible = false;
+                        this.pending_active_decode = None;
+                        let _ = this.cache.bump_generation();
+
+                        if let Some(old) = this.active_image.take()
+                            && this.active_image_true_raw_user
+                        {
                             cx.drop_image(old.render_image, Some(window));
                         }
                         if let Some((old_ov, _, _)) = this.transformed_override.take() {
                             cx.drop_image(old_ov, Some(window));
                         }
+                        this.grading_proxy_cache = None;
                         let (ow, oh, ms) = (img.meta.orig_width, img.meta.orig_height, img.meta.decode_ms);
                         if !this.transform.is_identity() {
                             let (ov, tw, th) = apply_view_transform(&img, this.transform);
                             this.transformed_override = Some((ov, tw, th));
                         }
                         this.active_image = Some(img);
+                        this.active_image_path = Some(done_path);
+                        this.active_image_true_raw_user = target_true_raw;
                         this.active_quality_note = None;
                         this.rebuild_diag_override(window, cx);
                         let msg = if target_true_raw {
@@ -1396,6 +1745,7 @@ impl LumeView {
                         cx.notify();
                     }
                     Err(e) => {
+                        this.raw_sensor_decoding_path = None;
                         this.show_toast(
                             if is_en() {
                                 format!("True RAW decode failed: {e}")
@@ -1628,22 +1978,56 @@ impl LumeView {
         if !self.is_active_video() {
             return;
         }
-        let stem = entry
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("video")
-            .to_string();
+        let (parent_dir, stem) = if entry.is_stream() {
+            let base_dir = std::env::var_os("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("Pictures"))
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .map(|p| PathBuf::from(p).join("Desktop"))
+                        .filter(|p| p.is_dir())
+                })
+                .unwrap_or_else(std::env::temp_dir);
+            let sanitized: String = entry
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .take(64)
+                .collect();
+            let clean = sanitized.trim_matches(|c| c == '_' || c == ' ' || c == '.');
+            let stem = if clean.is_empty() {
+                "stream".to_string()
+            } else {
+                clean.to_string()
+            };
+            (base_dir, stem)
+        } else {
+            let stem = entry
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("video")
+                .to_string();
+            let parent_dir = entry
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            (parent_dir, stem)
+        };
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let parent_dir = entry
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
         let mut out_path = parent_dir.join(format!("{stem}_shot_{ts}.png"));
         let mut suffix = 1u32;
         while out_path.exists() && suffix < 100 {
@@ -2038,7 +2422,7 @@ impl LumeView {
         cx.notify();
     }
 
-    pub fn toggle_gallery(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.compare_active
             && self.config.reading_mode == crate::reader_mode::ReadingMode::GridOverview
         {
@@ -2060,6 +2444,7 @@ impl LumeView {
         {
             self.request_visible_thumbs(idx);
             self.center_gallery_on(idx);
+            self.ensure_poll_loop(window, cx);
         }
         cx.notify();
     }
@@ -2147,7 +2532,15 @@ impl LumeView {
             self.single_only_toast(tr("复制单张图片", "Copy Image"), cx);
             return;
         }
-        let Some((img, _, _)) = self.displayed_image() else {
+        // Always copy from the clean base image (never baking 1600px Stage-1 proxy, split line, or diagnostic overlays).
+        let base_img = if let Some((ov, _, _)) = &self.transformed_override {
+            Some(ov.clone())
+        } else if let Some(d) = &self.active_image {
+            Some(d.render_image.clone())
+        } else {
+            self.displayed_image().map(|(img, _, _)| img)
+        };
+        let Some(base_img) = base_img else {
             self.show_toast(tr("没有可复制的图片", "No image to copy"), cx);
             return;
         };
@@ -2160,17 +2553,27 @@ impl LumeView {
                 .as_ref()
                 .is_some_and(|d| !d.meta.raw_is_preview);
         let needs_full_decode = self.active_video.is_none()
-            && self
-                .active_image
-                .as_ref()
-                .is_some_and(|d| d.is_progressive_proxy);
+            && self.active_image.as_ref().is_some_and(|d| {
+                d.is_progressive_proxy || (is_true_raw && d.meta.downscaled_for_gpu)
+            });
         let transform = self.transform;
+        let active_lut = if self.is_lut_effect_active() {
+            self.active_lut.clone()
+        } else {
+            None
+        };
+        let active_grading = if self.lut_enabled && !self.color_grading.is_identity() {
+            Some(self.color_grading)
+        } else {
+            None
+        };
+        let lut_strength = self.lut_strength;
         let frame_idx = self.current_frame;
         cx.spawn(async move |this, cx| {
             let encoded = cx
                 .background_executor()
                 .spawn(async move {
-                    let target_img = if needs_full_decode {
+                    let mut target_img = if needs_full_decode {
                         if let Some(path) = src_path {
                             let full = if is_true_raw {
                                 crate::decoder::decode_raw_sensor_image(&path, None)
@@ -2184,12 +2587,26 @@ impl LumeView {
                                 apply_view_transform(&full, transform).0
                             }
                         } else {
-                            img
+                            base_img
                         }
                     } else {
-                        img
+                        base_img
                     };
-                    encode_frame_to_png_bytes(&target_img, frame_idx).map_err(|e| format!("{e:#}"))
+                    let mut out_frame = frame_idx;
+                    if active_lut.is_some() || active_grading.is_some() {
+                        target_img = crate::lut::apply_grading_and_lut_to_render_image(
+                            &target_img,
+                            frame_idx,
+                            &active_grading.unwrap_or_default(),
+                            active_lut.as_deref(),
+                            lut_strength,
+                        )
+                        .ok_or_else(|| {
+                            tr("应用调色与 LUT 失败", "Failed to apply grading & LUT").to_string()
+                        })?;
+                        out_frame = 0;
+                    }
+                    encode_frame_to_png_bytes(&target_img, out_frame).map_err(|e| format!("{e:#}"))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| match encoded {

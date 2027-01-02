@@ -13,64 +13,83 @@ impl LumeView {
         let alt = event.keystroke.modifiers.alt;
         let plain = !ctrl && !shift && !alt;
 
-        // Open Network Video URL modal captures all text input.
+        // Open Network Video URL modal captures all text input (printable & CJK IME text
+        // flows via Windows `TranslateMessage` -> `EntityInputHandler`, so we only stop
+        // propagation on command keys and modifier combos).
         if self.url_dialog_active {
             match key {
-                "escape" => self.cancel_url_dialog(cx),
-                "enter" => self.submit_url_dialog(window, cx),
-                "backspace" if ctrl => self.clear_url_dialog(cx),
+                "escape" => {
+                    self.cancel_url_dialog(cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    self.submit_url_dialog(window, cx);
+                    cx.stop_propagation();
+                }
+                "backspace" if ctrl => {
+                    self.clear_url_dialog(cx);
+                    cx.stop_propagation();
+                }
                 "backspace" => {
+                    self.ime_marked_range = None;
                     self.url_dialog_input.pop();
                     self.url_dialog_error = None;
                     cx.notify();
+                    cx.stop_propagation();
                 }
-                "a" if ctrl && !alt => self.clear_url_dialog(cx),
-                "v" if ctrl && !alt => self.paste_url_dialog(cx),
-                _ if !ctrl && !alt => {
-                    if let Some(ch) = &event.keystroke.key_char {
-                        for c in ch.chars() {
-                            if !c.is_control() && self.url_dialog_input.len() < 2048 {
-                                self.url_dialog_input.push(c);
-                            }
-                        }
-                        self.url_dialog_error = None;
-                        cx.notify();
-                    }
+                "a" if ctrl && !alt => {
+                    self.clear_url_dialog(cx);
+                    cx.stop_propagation();
+                }
+                "v" if ctrl && !alt => {
+                    self.paste_url_dialog(cx);
+                    cx.stop_propagation();
+                }
+                _ if ctrl || alt => {
+                    cx.stop_propagation();
                 }
                 _ => {}
             }
             return;
         }
 
-        // Inline rename modal captures all text input.
+        // Inline rename modal captures all text input (printable & CJK IME text flows via
+        // `EntityInputHandler`, avoiding ASCII double-input while enabling full IME composition).
         if self.rename_active {
             match key {
-                "escape" => self.cancel_rename(cx),
-                "enter" => self.commit_rename(window, cx),
+                "escape" => {
+                    self.cancel_rename(cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    self.commit_rename(window, cx);
+                    cx.stop_propagation();
+                }
                 "backspace" => {
+                    self.ime_marked_range = None;
                     self.rename_stem.pop();
                     cx.notify();
+                    cx.stop_propagation();
                 }
                 "v" if ctrl && !alt => {
                     if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        let cleaned: String = clip
-                            .chars()
-                            .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
-                            .take(120)
-                            .collect();
-                        self.rename_stem.push_str(&cleaned);
-                        cx.notify();
-                    }
-                }
-                _ if !ctrl && !alt => {
-                    if let Some(ch) = &event.keystroke.key_char {
-                        for c in ch.chars() {
-                            if !c.is_control() {
-                                self.rename_stem.push(c);
-                            }
+                        self.ime_marked_range = None;
+                        let cur_chars = self.rename_stem.chars().count();
+                        let remaining = 200usize.saturating_sub(cur_chars);
+                        if remaining > 0 {
+                            let cleaned: String = clip
+                                .chars()
+                                .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+                                .take(remaining.min(120))
+                                .collect();
+                            self.rename_stem.push_str(&cleaned);
+                            cx.notify();
                         }
-                        cx.notify();
                     }
+                    cx.stop_propagation();
+                }
+                _ if ctrl || alt => {
+                    cx.stop_propagation();
                 }
                 _ => {}
             }
@@ -214,6 +233,7 @@ impl LumeView {
                 self.show_help = !self.show_help;
                 if self.show_help {
                     self.show_settings = false;
+                    self.show_smart_cull = false;
                     self.recording_shortcut = None;
                     self.shortcut_conflict_msg = None;
                     self.show_toolbar_overflow = false;
@@ -228,6 +248,7 @@ impl LumeView {
                 self.show_help = !self.show_help;
                 if self.show_help {
                     self.show_settings = false;
+                    self.show_smart_cull = false;
                     self.recording_shortcut = None;
                     self.shortcut_conflict_msg = None;
                     self.show_toolbar_overflow = false;
@@ -238,7 +259,12 @@ impl LumeView {
                 cx.notify();
                 return;
             }
-            "\\" if plain && !self.show_settings && !self.show_help && !self.compare_active => {
+            "\\" if plain
+                && !self.show_settings
+                && !self.show_help
+                && !self.show_smart_cull
+                && !self.compare_active =>
+            {
                 if self.is_single_pro_mode()
                     && !self.is_active_video()
                     && self.has_any_grading_or_lut()
@@ -247,7 +273,7 @@ impl LumeView {
                 }
                 return;
             }
-            _ if self.show_settings || self.show_help => {
+            _ if self.show_settings || self.show_help || self.show_smart_cull => {
                 return;
             }
             _ => {}
@@ -261,10 +287,23 @@ impl LumeView {
             shift,
             alt,
             &self.config.keybindings,
-        ) && !(action == keymap::AppAction::SelectAllGallery && self.compare_active)
-        {
-            self.dispatch_keymap_action(action, window, cx);
-            return;
+        ) {
+            let allowed_in_compare = matches!(
+                action,
+                keymap::AppAction::OpenFile
+                    | keymap::AppAction::OpenFolder
+                    | keymap::AppAction::OpenUrl
+                    | keymap::AppAction::RefreshDir
+                    | keymap::AppAction::ToggleCleanMode
+                    | keymap::AppAction::ToggleGallery
+                    | keymap::AppAction::ToggleFolderTree
+                    | keymap::AppAction::CycleChecker
+                    | keymap::AppAction::ToggleGrayscale
+            );
+            if !self.compare_active || allowed_in_compare {
+                self.dispatch_keymap_action(action, window, cx);
+                return;
+            }
         }
 
         // Compare-mode scoped shortcuts.
@@ -497,7 +536,7 @@ impl LumeView {
                     self.config.save();
                     self.promote_to_enhanced(window, cx);
                 } else {
-                    self.toggle_gallery(cx);
+                    self.toggle_gallery(window, cx);
                 }
             }
             AppAction::ToggleFolderTree => {
@@ -526,7 +565,7 @@ impl LumeView {
             AppAction::ToggleSlideshow => self.toggle_slideshow(window, cx),
             AppAction::CycleReadingMode => self.cycle_reading_mode(window, cx),
             AppAction::ToggleReadingDirection => self.toggle_reading_direction(cx),
-            AppAction::ToggleReaderCoverSingle => self.toggle_reader_cover_single(cx),
+            AppAction::ToggleReaderCoverSingle => self.toggle_reader_cover_single(window, cx),
             AppAction::RotateCw => self.rotate_cw(window, cx),
             AppAction::RotateCcw => self.rotate_ccw(window, cx),
             AppAction::FlipH => self.flip_h(window, cx),
@@ -817,5 +856,262 @@ impl LumeView {
         }
         let dropped: Vec<PathBuf> = paths.paths().to_vec();
         self.open_paths(dropped, window, cx);
+    }
+
+    fn active_text_input(&self) -> Option<&str> {
+        if self.url_dialog_active {
+            Some(self.url_dialog_input.as_str())
+        } else if self.rename_active {
+            Some(self.rename_stem.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn clamped_marked_byte_range(&self, buf: &str) -> Option<std::ops::Range<usize>> {
+        let r = self.ime_marked_range.as_ref()?;
+        let start = r.start.min(buf.len());
+        let end = r.end.min(buf.len());
+        if start <= end && buf.is_char_boundary(start) && buf.is_char_boundary(end) {
+            Some(start..end)
+        } else {
+            None
+        }
+    }
+}
+
+fn utf16_offset_to_utf8(s: &str, utf16_idx: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_pos >= utf16_idx {
+            return byte_idx;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn utf8_offset_to_utf16(s: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(s.len());
+    let mut end = clamped;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].chars().map(char::len_utf16).sum()
+}
+
+fn utf16_range_to_utf8(s: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let start = utf16_offset_to_utf8(s, range.start);
+    let end = utf16_offset_to_utf8(s, range.end.max(range.start));
+    start..end
+}
+
+fn filter_dialog_text(text: &str, strip_path_seps: bool, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && (!strip_path_seps || !matches!(c, '/' | '\\')))
+        .take(max_chars)
+        .collect()
+}
+
+impl EntityInputHandler for LumeView {
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.url_dialog_active || self.rename_active
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let buf = self.active_text_input()?;
+        let byte_range = utf16_range_to_utf8(buf, range);
+        let adj_start = utf8_offset_to_utf16(buf, byte_range.start);
+        let adj_end = utf8_offset_to_utf16(buf, byte_range.end);
+        *adjusted_range = Some(adj_start..adj_end);
+        Some(buf[byte_range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let buf = self.active_text_input()?;
+        let end = buf.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let buf = self.active_text_input()?;
+        let r = self.clamped_marked_byte_range(buf)?;
+        let start = utf8_offset_to_utf16(buf, r.start);
+        let end = utf8_offset_to_utf16(buf, r.end);
+        Some(start..end)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_range.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_url = self.url_dialog_active;
+        let is_rename = !is_url && self.rename_active;
+        if !is_url && !is_rename {
+            return;
+        }
+        let max_chars: usize = if is_url { 2048 } else { 200 };
+        let marked = self.ime_marked_range.take();
+        let buf = if is_url {
+            &mut self.url_dialog_input
+        } else {
+            &mut self.rename_stem
+        };
+        let byte_range = if let Some(r16) = range {
+            utf16_range_to_utf8(buf, r16)
+        } else if let Some(mr) = marked
+            && mr.start <= mr.end
+            && mr.end <= buf.len()
+            && buf.is_char_boundary(mr.start)
+            && buf.is_char_boundary(mr.end)
+        {
+            mr
+        } else {
+            buf.len()..buf.len()
+        };
+        let kept_chars =
+            buf[..byte_range.start].chars().count() + buf[byte_range.end..].chars().count();
+        let budget = max_chars.saturating_sub(kept_chars);
+        let cleaned = filter_dialog_text(text, is_rename, budget);
+        buf.replace_range(byte_range, &cleaned);
+        if is_url {
+            self.url_dialog_error = None;
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_url = self.url_dialog_active;
+        let is_rename = !is_url && self.rename_active;
+        if !is_url && !is_rename {
+            return;
+        }
+        let max_chars: usize = if is_url { 2048 } else { 200 };
+        let marked = self.ime_marked_range.take();
+        let buf = if is_url {
+            &mut self.url_dialog_input
+        } else {
+            &mut self.rename_stem
+        };
+        let byte_range = if let Some(r16) = range {
+            utf16_range_to_utf8(buf, r16)
+        } else if let Some(mr) = marked
+            && mr.start <= mr.end
+            && mr.end <= buf.len()
+            && buf.is_char_boundary(mr.start)
+            && buf.is_char_boundary(mr.end)
+        {
+            mr
+        } else {
+            buf.len()..buf.len()
+        };
+        let kept_chars =
+            buf[..byte_range.start].chars().count() + buf[byte_range.end..].chars().count();
+        let budget = max_chars.saturating_sub(kept_chars);
+        let cleaned = filter_dialog_text(new_text, is_rename, budget);
+        let start = byte_range.start;
+        buf.replace_range(byte_range, &cleaned);
+        let end = start + cleaned.len();
+        self.ime_marked_range = if cleaned.is_empty() {
+            None
+        } else {
+            Some(start..end)
+        };
+        if is_url {
+            self.url_dialog_error = None;
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        if !self.url_dialog_active && !self.rename_active {
+            return None;
+        }
+        let line_h = (f32::from(element_bounds.size.height) - 8.0).max(16.0);
+        Some(Bounds {
+            origin: point(
+                element_bounds.origin.x + px(10.0),
+                element_bounds.origin.y + px(4.0),
+            ),
+            size: size(px(2.0), px(line_h)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let buf = self.active_text_input()?;
+        Some(buf.encode_utf16().count())
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let buf = self.active_text_input()?;
+        Some(buf.encode_utf16().count())
+    }
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::*;
+
+    #[test]
+    fn utf16_utf8_roundtrip_handles_cjk_and_surrogates() {
+        let s = "照片_📷_test";
+        // '照'(1), '片'(1), '_'(1), '📷'(2), '_'(1), 't'(1), 'e'(1), 's'(1), 't'(1) = 10 UTF-16 units
+        assert_eq!(utf8_offset_to_utf16(s, s.len()), 10);
+        assert_eq!(utf16_offset_to_utf8(s, 0), 0);
+        assert_eq!(utf16_offset_to_utf8(s, 2), "照片".len());
+        assert_eq!(utf16_offset_to_utf8(s, 3), "照片_".len());
+        // Mid-surrogate (4) safely advances past the surrogate pair without panicking.
+        let at_emoji_end = utf16_offset_to_utf8(s, 5);
+        assert_eq!(&s[..at_emoji_end], "照片_📷");
+        assert_eq!(utf16_offset_to_utf8(s, 999), s.len());
     }
 }
